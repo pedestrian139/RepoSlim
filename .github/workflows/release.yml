@@ -9,7 +9,6 @@ permissions:
   contents: write
 
 jobs:
-  # 1. 预先确保 Release 存在，防止多平台并发创建冲突，并自动生成更新日志
   create-release:
     runs-on: ubuntu-latest
     steps:
@@ -27,7 +26,6 @@ jobs:
             gh release create "$TAG" --title "RepoSlim $TAG" $FLAGS
           fi
 
-  # 2. 并发编译 Windows (安装包 + 便携版) 与 macOS (Apple Silicon + Intel)
   build:
     needs: create-release
     strategy:
@@ -38,11 +36,8 @@ jobs:
             rust_target: ""
             args: ""
           - platform: macos-latest
-            rust_target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            rust_target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
+            args: "--target universal-apple-darwin"
 
     runs-on: ${{ matrix.platform }}
 
@@ -68,7 +63,6 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      # 构建并上传标准安装包（Windows NSIS/MSI、macOS .dmg）
       - name: Build and upload installers
         uses: tauri-apps/tauri-action@v1
         env:
@@ -80,7 +74,6 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
 
-      # 额外提取 Windows 单文件绿色便携版并上传到同一 Release
       - name: Upload Windows portable exe
         if: matrix.platform == 'windows-latest'
         shell: pwsh
