@@ -4,8 +4,8 @@
 
 | Milestone | Theme | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
-| **v0.1 Alpha** | T1 构建产物 + 沙盒闭环 | Tauri v2 脚手架、T1 规则引擎、只读扫描、安全清理、沙盒全链路验证 | `In Progress (Day 3 Done)` |
-| **v0.5 Beta** | 现代 UI + 安全兜底 + 公开测试 | 现代仪表盘 UI、回收站优先与二次校验兜底、误删防护加固、早期用户公测 | `Planned` |
+| **v0.1 Alpha** | T1 构建产物 + 沙盒闭环 | Tauri v2 脚手架、T1 规则引擎、只读扫描、安全清理、沙盒全链路验证 | `v0.1 Alpha 已完成` |
+| **v0.5 Beta** | 现代 UI + 安全兜底 + 公开测试 | 现代仪表盘 UI、回收站优先与二次校验兜底、误删防护加固、早期用户公测 | `Next (Step 1: 冻结接口契约)` |
 | **v0.8 RC** | 双端 CI + T2 全局缓存 + T3 AI 模型扫描 | GitHub Actions (Win/macOS) 自动构建打包、T2 包管理器全局缓存、T3 本地 AI 模型（Ollama/HF/LM Studio）扫描 | `Planned` |
 | **v1.0 正式版** | AI 模型无痛外接盘迁移 + i18n | AI 模型安全迁移至外接盘（软链/配置接管与回滚）、中英双语 i18n、正式发布 | `Planned` |
 
@@ -38,13 +38,15 @@
   - **验收标准**：`cargo test` 与 `npx tsc --noEmit` 均通过，前后端字段与序列化格式完全一致。
   - **完成记录**：在 `src-tauri/src/commands/mod.rs` 实现 `get_rules`、`scan_directory`、`clean_items`（扫描与清理均通过 `tauri::async_runtime::spawn_blocking` 异步卸载，统一返回 `Result<T, String>`）并注册至 `src-tauri/src/lib.rs`；在 `src/types/cleaner.ts`、`src/types/index.ts` 建立 1:1 前端类型契约，在 `src/lib/tauri.ts` 封装 `getRules`/`scanDirectory`/`cleanItems`；`cargo test` 与 `npx tsc --noEmit` 均通过。
 
-- [ ] **Day 6: Alpha 最小可用前端界面（扫描 → 勾选 → 清理闭环）**
+- [x] **Day 6: Alpha 最小可用前端界面（扫描 → 勾选 → 清理闭环）** *(合并为新 Day 4 完成)*
   - **目标**：搭建单页 Alpha 界面，接通原生目录选择、扫描触发与列表展示（路径、规则标签、体积、锚点依据）、多选/全选及带风险提示的二次确认清理流程，实时展示释放空间结果。
   - **验收标准**：`npm run build` 无报错；启动桌面端在假数据沙盒目录跑通「选择 → 扫描 → 清理 → 结果反馈」全流程。
+  - **完成记录**：在 `src-tauri/src/lib.rs` 注册 `tauri_plugin_dialog::init()` 并在 `src-tauri/capabilities/default.json` 补全 `"dialog:default"` 权限；完成 `src/App.tsx`、`src/components/ConfirmCleanModal.tsx`、`src/lib/format.ts`，实现原生目录选择 + 路径粘贴、扫描概览条、含生态标签与锚点依据的结果列表、回收站/彻底删除模式切换、完整路径 Dry-Run 二次确认弹窗，以及成功移除列表与失败详情保留反馈。
 
-- [ ] **Day 7: 边界集成测试与 v0.1 Alpha 冻结**
+- [x] **Day 7: 边界集成测试与 v0.1 Alpha 冻结** *(合并为新 Day 4 完成)*
   - **目标**：补全沙盒端到端集成测试（空目录、权限拒绝、并发请求、软链接逃逸防护），补充基础 `README.md` 与安全说明，整理交付清单并准备 `v0.1.0-alpha` 标签。
   - **验收标准**：`cargo test` 全绿、`npm run build` 通过，沙盒全链路手工复核无缺陷。
+  - **完成记录**：补全根目录 `README.md`（定位、8 条 T1 规则与锚点、5 条安全红线、本地开发与沙盒命令）；完成 15 项手工安全边界实测并全部通过（涵盖无锚点 0 误报、系统禁区拦截、进程文件占用容错、只读与特殊字符路径、超长路径、回收站与永久删除双模式、以及嵌套 Junction 绝不穿透验证），v0.1 Alpha 正式收官。
 
 ---
 
@@ -77,21 +79,24 @@
   - `scan_directory(root_path: String) -> Result<ScanResult, String>` (Tauri v2 JS arg: `{ rootPath }`; runs via `spawn_blocking`)
   - `clean_items(items: Vec<CleanRequestItem>, mode: CleanMode) -> Result<CleanResult, String>` (Tauri v2 JS arg: `{ items, mode }`; runs via `spawn_blocking`)
 
-### Frontend Types (`src/types/`) & IPC Wrapper (`src/lib/`)
+### Frontend Types (`src/types/`), IPC Wrapper (`src/lib/`), & Alpha UI (`src/`)
 - `src/types/cleaner.ts` (re-exported by `src/types/index.ts`): `Ecosystem`, `AnchorSpec`, `CleanRule`, `ScanItem`, `ScanResult`, `CleanMode`, `CleanRequestItem`, `CleanItemResult`, `CleanResult`
 - `src/lib/tauri.ts`: `getRules()`, `scanDirectory(rootPath)`, `cleanItems(items, mode = 'trash')`
+- `src/lib/format.ts`: `formatBytes`, `formatDuration`, `stripExtendedPrefix`, `getAnchorLabel`, `ECOSYSTEM_META`
+- `src/App.tsx` & `src/components/ConfirmCleanModal.tsx`: Alpha MVP 单页界面（集成 `@tauri-apps/plugin-dialog`，后端 `src-tauri/src/lib.rs` 注册 `tauri_plugin_dialog::init()`、`src-tauri/capabilities/default.json` 开启 `"dialog:default"`）
 
 ---
 
 ## Next Session Handoff
 
-- **Current Target**: **新 Day 4（原 Day 6 + Day 7）— Alpha 最小可用前端界面 + 沙盒全链路验证 + 发布 `v0.1.0-alpha`**
-- **Prerequisites**: 核心后端（`rules`、`scanner`、`cleaner`、`commands`）与前端 TS 契约/IPC 封装已完成且 `cargo test`、`npx tsc --noEmit` 全绿；`sandbox-mock/` 可通过 `npm run sandbox:reset` 随时重建。
+- **Current Target**: **v0.5 Beta 第一步 — 冻结 Beta 新增接口契约**
+- **Prerequisites**: v0.1 Alpha 已收官并通过 15 项手工安全边界实测；现有 `rules`、`scanner`、`cleaner`、`commands` 与 `src/types/cleaner.ts` 契约稳定。
 - **Scope**:
-  - `src/App.tsx`（及少量拆分组件/样式）：搭建单页 Alpha 界面，接通目录输入/选择、`scanDirectory` 触发与结果列表展示（路径、规则标签、体积、锚点依据）、多选/全选、`Trash`/`Permanent` 模式切换与带风险提示的二次确认清理流程，实时展示 `CleanResult` 释放空间与逐项成功/失败反馈。
-  - 若需原生文件夹选择对话框，确认并按需接入 `@tauri-apps/plugin-dialog`（或先提供路径输入 + 原生选择平滑降级）。
-  - 沙盒全链路验证（空目录、权限拒绝、软链接/无锚点/黑名单防误删、`npm run sandbox:reset` 重置复测），补全基础 `README.md` 与安全说明，准备打 `v0.1.0-alpha` 标签。
+  - 在不破坏 v0.1 Alpha 已有字段的前提下，设计并冻结 v0.5 Beta 新增前后端接口契约（Rust DTO + Tauri Commands + `src/types/` TypeScript 类型与 IPC 封装占位/定义）：
+    1. **源码活跃度天数**：计算项目（排除目标缓存目录后的源码）最近活跃距今天数（如 `lastModifiedDays` / `activityDays`），用于辅助判断“近期活跃 vs 长期沉睡”项目。
+    2. **默认勾选建议**：基于活跃度与规则策略输出推荐勾选标记及原因（如 `recommendedClean` / `suggestionReason`），兼顾“活跃项目默认谨慎、沉睡项目优先推荐”。
+    3. **本地 JSON 清理审计日志**：定义清理审计记录结构体与读写 Command 契约（时间、模式、目标路径、释放字节、成功/失败状态等，写入应用本地数据目录），记录每次清理可追溯凭据。
+  - 明确前后端目录隔离边界（`src-tauri/` 后端引擎/命令 vs `src/` 前端仪表盘 UI），为后续多会话或并行开发做好契约锁定。
 - **Verification**:
-  - `cargo test --manifest-path src-tauri/Cargo.toml` 全绿。
-  - `npx tsc --noEmit && npm run build` 无报错。
-  - `npm run sandbox:reset` 后启动 `npm run tauri dev`，在 `sandbox-mock/` 完成「选择目录 → 扫描 → 勾选 → 清理 → 结果反馈」端到端闭环验证，确认陷阱目录与 `precious-external-data` 完好无损。
+  - 契约文档（`DEV_LOG.md` `Implemented Contracts`）与 `src/types/`、`src-tauri/src/` 结构体序列化命名（`camelCase`）及可选字段默认值（`#[serde(default)]`）完全对齐。
+  - `cargo test --manifest-path src-tauri/Cargo.toml` 与 `npx tsc --noEmit` 保持全绿。
