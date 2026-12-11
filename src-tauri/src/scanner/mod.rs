@@ -126,6 +126,11 @@ pub fn scan_directory(root: &Path) -> Result<ScanResult, ScanError> {
     scan_directory_with_rules(root, default_rules())
 }
 
+/// Measures total regular-file bytes inside `dir`, strictly skipping symlinks and reparse points.
+pub fn measure_directory_size(dir: &Path) -> u64 {
+    measure_dir_fs(&to_fs_path(dir)).size_bytes
+}
+
 /// Scans `root` concurrently using a custom rule set.
 pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
