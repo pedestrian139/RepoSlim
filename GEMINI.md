@@ -27,3 +27,5 @@
    - Mark the current Day `[x]` with brief completion notes.
    - Append/update `Implemented Contracts` (Rust Structs, Tauri Commands, TS Types).
    - Advance `Next Session Handoff` to the next Day with exact target files and checks.
+
+- Tool Discipline: Only write/edit code. Do NOT run `cargo`, `npm`, or `git` commands unless explicitly asked; list verification commands for the user to run manually.

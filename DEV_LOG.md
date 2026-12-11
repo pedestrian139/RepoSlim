@@ -4,7 +4,7 @@
 
 | Milestone | Theme | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
-| **v0.1 Alpha** | T1 构建产物 + 沙盒闭环 | Tauri v2 脚手架、T1 规则引擎、只读扫描、安全清理、沙盒全链路验证 | `In Progress (Planning)` |
+| **v0.1 Alpha** | T1 构建产物 + 沙盒闭环 | Tauri v2 脚手架、T1 规则引擎、只读扫描、安全清理、沙盒全链路验证 | `In Progress (Day 1/7)` |
 | **v0.5 Beta** | 现代 UI + 安全兜底 + 公开测试 | 现代仪表盘 UI、回收站优先与二次校验兜底、误删防护加固、早期用户公测 | `Planned` |
 | **v0.8 RC** | 双端 CI + T2 全局缓存 + T3 AI 模型扫描 | GitHub Actions (Win/macOS) 自动构建打包、T2 包管理器全局缓存、T3 本地 AI 模型（Ollama/HF/LM Studio）扫描 | `Planned` |
 | **v1.0 正式版** | AI 模型无痛外接盘迁移 + i18n | AI 模型安全迁移至外接盘（软链/配置接管与回滚）、中英双语 i18n、正式发布 | `Planned` |
@@ -13,9 +13,10 @@
 
 ## v0.1 Alpha — 7-Day Micro-Task Plan
 
-- [ ] **Day 1: 项目脚手架与假数据沙盒脚本**
+- [x] **Day 1: 项目脚手架与假数据沙盒脚本**
   - **目标**：初始化 Tauri v2 + React + TypeScript + Tailwind CSS 工程，建立 `src-tauri/src/{rules,scanner,cleaner,commands}` 与 `src/types/` 目录骨架；编写跨平台假数据沙盒生成脚本（含合法 T1 产物、无锚点同名目录、软链接/Windows Junction、`.git`/`.env` 敏感目录、超长路径用例）。
   - **验收标准**：`cargo check` 与 `npm run build` 均通过；运行沙盒脚本可一键生成并重置测试目录。
+  - **完成记录**：已完成 `docs: init GEMINI.md and DEV_LOG.md` 初始提交（`8d96f44`）；初始化 Tauri v2 (`2.13`) + React 19 + TS + Tailwind v4 脚手架与四模块骨架；完成 `scripts/create-sandbox.mjs`（Windows 使用 `junction` 联接，超长路径 438 字符，含只读文件与黑名单陷阱，`sandbox-mock/` 已加入 `.gitignore`）；`npm run build`、`npm run sandbox:reset`（双次幂等验证）与 `cargo check` 均零错通过。
 
 - [ ] **Day 2: T1 规则引擎与安全卫士（`rules` 模块）**
   - **目标**：实现 T1 清理规则注册表（Node `node_modules`、Rust `target`、Python `.venv`/`__pycache__`、Java/Gradle/Next 等常见构建产物）、强制锚点校验、硬编码系统/敏感目录黑名单及 Windows `\\?\` 超长路径规范化。
@@ -60,13 +61,12 @@
 
 ## Next Session Handoff
 
-- **Current Target**: **Day 1 — 项目脚手架与假数据沙盒脚本**
-- **Prerequisites**: 等待用户确认 7 天 Alpha 清单。
+- **Current Target**: **Day 2 — T1 规则引擎与安全卫士（`rules` 模块）**
+- **Prerequisites**: Day 1 脚手架与 `sandbox-mock/` 已就绪（运行 `npm run sandbox:reset` 可随时重置）。
 - **Scope**:
-  - 初始化 Tauri v2 + React + TypeScript + Tailwind CSS 项目结构。
-  - 创建 `src-tauri/src/{rules,scanner,cleaner,commands}/mod.rs` 与 `src/types/index.ts` 空壳模块。
-  - 创建假数据沙盒生成脚本（如 `scripts/create-sandbox.mjs` 或 Rust integration fixture），覆盖 5 条安全红线的正反测试用例。
+  - 仅改动 `src-tauri/src/rules/`（可拆分子模块或单文件起步）及必要依赖（如 `src-tauri/Cargo.toml`）。
+  - 实现 T1 规则注册表（Node `node_modules` / `.next`、Rust `target`、Python `.venv` / `__pycache__`、Gradle `build` 等）与强制锚点校验（同级/内部锚点文件）。
+  - 实现硬编码系统与敏感目录黑名单（`.git`、`.env`、`.ssh`、`C:\Windows`、`C:\Program Files`、`C:\ProgramData`、`/System`、`/usr`、`/bin`、`/sbin`、`/etc`、`/Library`、用户主目录根路径）。
+  - 实现路径规范化与 Windows `\\?\` 超长路径处理（确保 `\\?\` 前缀不会绕过黑名单或破坏锚点检查）。
 - **Verification**:
-  - `cargo check`（在 `src-tauri/`）
-  - `npm run build`
-  - 运行沙盒生成脚本并验证目录结构与软链接/陷阱用例已就绪
+  - `cargo test --manifest-path src-tauri/Cargo.toml rules` 全绿，覆盖合法命中、缺锚点拒绝、黑名单拦截与 `\\?\` 超长路径用例。
