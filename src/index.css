@@ -1,1 +1,421 @@
 @import "tailwindcss";
+
+/* Semantic Tailwind tokens backed by per-OS / per-theme CSS variables (90% shared components). */
+@theme inline {
+  --color-app: var(--rs-bg);
+  --color-card: var(--rs-card);
+  --color-side: var(--rs-sidebar);
+  --color-line: var(--rs-border);
+  --color-fg: var(--rs-text);
+  --color-muted: var(--rs-text-2);
+  --color-hover: var(--rs-hover);
+  --color-accent: var(--rs-accent-active);
+  --color-on-accent: var(--rs-on-accent);
+  --color-coral: var(--rs-coral-active);
+  --color-danger: var(--rs-danger);
+  --color-danger-solid: var(--rs-danger-solid);
+  --color-success: var(--rs-success);
+  --color-warn: var(--rs-warn);
+  --font-sans: var(--rs-font-sans);
+  --radius-ctl: var(--rs-radius-ctl);
+  --radius-card: var(--rs-radius-card);
+}
+
+/* ---------- Windows (Fluent 2) — default, also used for linux ---------- */
+:root {
+  color-scheme: light;
+  --rs-font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --rs-accent: #0067c0;
+  --rs-accent-hover: #005a9e;
+  --rs-accent-dark: #60cdff;
+  --rs-brand-coral: #f05232;
+  --rs-brand-coral-hover: #d94224;
+  --rs-brand-coral-dark: #ff6b4a;
+  --rs-titlebar-safe-top: 0px;
+
+  --rs-bg: #f3f3f3;
+  --rs-card: #ffffff;
+  --rs-sidebar: #ebebeb;
+  --rs-border: rgba(0, 0, 0, 0.08);
+  --rs-text: #1b1b1b;
+  --rs-text-2: #616161;
+  --rs-hover: rgba(0, 0, 0, 0.045);
+  --rs-accent-active: var(--rs-accent);
+  --rs-on-accent: #ffffff;
+  --rs-coral-active: var(--rs-brand-coral);
+  --rs-danger: #c42b1c;
+  --rs-danger-solid: #c42b1c;
+  --rs-success: #0f7b0f;
+  --rs-warn: #9d5d00;
+  --rs-radius-ctl: 4px;
+  --rs-radius-card: 8px;
+  --rs-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+
+  --rs-stack-rust: var(--rs-coral-active);
+  --rs-stack-node: #10b981;
+  --rs-stack-python: #f59e0b;
+  --rs-stack-java: #8b5cf6;
+  --rs-stack-other: #9ca3af;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --rs-bg: #202020;
+  --rs-card: #2b2b2b;
+  --rs-sidebar: #1c1c1c;
+  --rs-border: rgba(255, 255, 255, 0.08);
+  --rs-text: #ffffff;
+  --rs-text-2: #a0a0a0;
+  --rs-hover: rgba(255, 255, 255, 0.06);
+  --rs-accent-active: var(--rs-accent-dark);
+  --rs-on-accent: #000000;
+  --rs-coral-active: var(--rs-brand-coral-dark);
+  --rs-danger: #ff99a4;
+  --rs-danger-solid: #c42b1c;
+  --rs-success: #6ccb5f;
+  --rs-warn: #fce100;
+  --rs-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --rs-stack-node: #34d399;
+  --rs-stack-python: #fbbf24;
+  --rs-stack-java: #a78bfa;
+  --rs-stack-other: #8a8a8a;
+}
+
+/* ---------- macOS (Apple HIG) ---------- */
+:root[data-os="macos"] {
+  --rs-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", sans-serif;
+  --rs-accent: #007aff;
+  --rs-accent-hover: #0063d1;
+  --rs-accent-dark: #0a84ff;
+  --rs-titlebar-safe-top: 38px;
+
+  --rs-bg: #f5f5f7;
+  --rs-card: #ffffff;
+  --rs-sidebar: rgba(232, 232, 237, 0.72);
+  --rs-border: rgba(0, 0, 0, 0.1);
+  --rs-text: #1d1d1f;
+  --rs-text-2: #6e6e73;
+  --rs-hover: rgba(0, 0, 0, 0.05);
+  --rs-on-accent: #ffffff;
+  --rs-danger: #ff3b30;
+  --rs-danger-solid: #ff3b30;
+  --rs-success: #248a3d;
+  --rs-warn: #c93400;
+  --rs-radius-ctl: 7px;
+  --rs-radius-card: 12px;
+}
+
+:root[data-os="macos"][data-theme="dark"] {
+  --rs-bg: #1e1e1e;
+  --rs-card: #2c2c2e;
+  --rs-sidebar: rgba(40, 40, 42, 0.72);
+  --rs-border: rgba(255, 255, 255, 0.1);
+  --rs-text: #f5f5f7;
+  --rs-text-2: #98989d;
+  --rs-hover: rgba(255, 255, 255, 0.07);
+  --rs-on-accent: #ffffff;
+  --rs-danger: #ff453a;
+  --rs-danger-solid: #ff453a;
+  --rs-success: #30d158;
+  --rs-warn: #ff9f0a;
+}
+
+/* ---------- Base ---------- */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--rs-font-sans);
+  font-size: 14px;
+  background: var(--rs-bg);
+  color: var(--rs-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--rs-accent-active);
+  outline-offset: 2px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* ---------- Layout ---------- */
+.rs-sidebar {
+  background: var(--rs-sidebar);
+  border-right: 1px solid var(--rs-border);
+  padding-top: calc(var(--rs-titlebar-safe-top) + 14px);
+}
+
+/* Translucent material only on macOS; Windows stays solid (no Acrylic → no Win10 drag lag). */
+:root[data-os="macos"] .rs-sidebar {
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+}
+
+.rs-page {
+  padding: calc(var(--rs-titlebar-safe-top) + 20px) 24px 24px;
+}
+
+/* ---------- Navigation ---------- */
+.rs-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--rs-radius-ctl);
+  color: var(--rs-text);
+  text-align: left;
+  transition: background-color 0.12s ease;
+}
+
+.rs-nav-item:hover {
+  background: var(--rs-hover);
+}
+
+.rs-nav-item[aria-current="page"] {
+  background: var(--rs-hover);
+  font-weight: 600;
+}
+
+:root:not([data-os="macos"]) .rs-nav-item[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 3px;
+  transform: translateY(-50%);
+  background: var(--rs-accent-active);
+}
+
+:root[data-os="macos"] .rs-nav-item {
+  height: 30px;
+  border-radius: 999px;
+}
+
+:root[data-os="macos"] .rs-nav-item[aria-current="page"] {
+  background: var(--rs-accent-active);
+  color: var(--rs-on-accent);
+}
+
+/* ---------- Controls ---------- */
+.rs-card {
+  background: var(--rs-card);
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-card);
+  box-shadow: var(--rs-shadow);
+}
+
+.rs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-ctl);
+  background: var(--rs-card);
+  color: var(--rs-text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.rs-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--rs-card), var(--rs-text) 6%);
+}
+
+.rs-btn:disabled {
+  opacity: 0.45;
+}
+
+.rs-btn-primary {
+  border-color: transparent;
+  background: var(--rs-accent-active);
+  color: var(--rs-on-accent);
+}
+
+.rs-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--rs-accent-active), #000 12%);
+}
+
+.rs-btn-danger {
+  border-color: transparent;
+  background: var(--rs-danger-solid);
+  color: #ffffff;
+}
+
+.rs-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--rs-danger-solid), #000 12%);
+}
+
+.rs-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.rs-btn-ghost:hover:not(:disabled) {
+  background: var(--rs-hover);
+}
+
+.rs-btn-sm {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.rs-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-ctl);
+  background: var(--rs-card);
+  color: var(--rs-text);
+  font-size: 13px;
+  outline: none;
+}
+
+.rs-input:focus {
+  box-shadow: inset 0 -2px 0 var(--rs-accent-active);
+}
+
+:root[data-os="macos"] .rs-input:focus {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rs-accent-active) 35%, transparent);
+}
+
+.rs-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  accent-color: var(--rs-accent-active);
+  cursor: pointer;
+}
+
+.rs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+/* Segmented control: Fluent button group on Windows, HIG segmented on macOS. */
+.rs-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-ctl);
+  background: var(--rs-hover);
+}
+
+.rs-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: calc(var(--rs-radius-ctl) - 1px);
+  color: var(--rs-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rs-seg button[aria-pressed="true"] {
+  background: var(--rs-card);
+  color: var(--rs-text);
+  box-shadow: inset 0 -2px 0 var(--rs-accent-active), 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+:root[data-os="macos"] .rs-seg button[aria-pressed="true"] {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
+.rs-seg button[data-danger][aria-pressed="true"] {
+  color: var(--rs-danger);
+  box-shadow: inset 0 -2px 0 var(--rs-danger), 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+:root[data-os="macos"] .rs-seg button[data-danger][aria-pressed="true"] {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
+.rs-seg button:disabled {
+  opacity: 0.45;
+}
+
+/* Switch */
+.rs-switch {
+  position: relative;
+  width: 40px;
+  height: 20px;
+  flex-shrink: 0;
+  border: 1px solid var(--rs-text-2);
+  border-radius: 999px;
+  background: transparent;
+  transition: background-color 0.15s ease;
+}
+
+.rs-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--rs-text-2);
+  transition: transform 0.15s ease;
+}
+
+.rs-switch[aria-checked="true"] {
+  border-color: transparent;
+  background: var(--rs-accent-active);
+}
+
+.rs-switch[aria-checked="true"]::after {
+  background: var(--rs-on-accent);
+  transform: translateX(20px);
+}
+
+:root[data-os="macos"] .rs-switch {
+  width: 38px;
+  height: 22px;
+  border: none;
+  background: color-mix(in srgb, var(--rs-text) 18%, transparent);
+}
+
+:root[data-os="macos"] .rs-switch::after {
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+:root[data-os="macos"] .rs-switch[aria-checked="true"]::after {
+  background: #ffffff;
+  transform: translateX(16px);
+}

@@ -27,6 +27,21 @@ export function stripExtendedPrefix(path: string): string {
   return path;
 }
 
+/** Comparable path key: no `\\?\` prefix, `/` separators, no trailing slash, case-folded. */
+export function pathKey(path: string): string {
+  return stripExtendedPrefix(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export function toErrorMessage(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
 export function getAnchorLabel(anchorPath: string): string {
   const clean = stripExtendedPrefix(anchorPath).replace(/[\\/]+$/, '');
   const parts = clean.split(/[\\/]/);
