@@ -1,6 +1,8 @@
 //! Read-only concurrent directory traversal, rule matching, pruning, and size aggregation.
 //! Never modifies the filesystem.
 
+pub mod v05;
+
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

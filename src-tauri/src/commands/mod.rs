@@ -42,13 +42,31 @@ pub async fn clean_items(
 /// Frozen v0.5 Beta Tauri command signatures (Step 1 contract stubs).
 /// Kept isolated from v0.1 commands (`scan_directory` / `clean_items`) until backend & UI switch over.
 pub mod v05 {
-    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, ScanResult};
+    use std::path::Path;
 
-    /// Scans `path` and returns project-aggregated cleanable items.
-    #[allow(unused_variables)]
+    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, ScanResult};
+    use crate::scanner::v05::{self as v05_scanner, ScanSessionState};
+
+    /// Scans `path` and returns project-aggregated cleanable items while refreshing session state.
     #[tauri::command]
-    pub async fn scan_workspace(path: String) -> Result<ScanResult, String> {
-        Err("scan_workspace is a v0.5 Step 1 contract stub".to_string())
+    pub async fn scan_workspace(
+        path: String,
+        state: tauri::State<'_, ScanSessionState>,
+    ) -> Result<ScanResult, String> {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Scan workspace path cannot be empty.".to_string());
+        }
+
+        let (result, cached_targets) = tauri::async_runtime::spawn_blocking(move || {
+            v05_scanner::scan_workspace_with_cache(Path::new(&trimmed))
+                .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("Workspace scan task failed: {err}"))??;
+
+        state.replace_all(cached_targets);
+        Ok(result)
     }
 
     /// Re-verifies and cleans requested items with optional Rust release protection and audit logging.
@@ -67,20 +85,13 @@ pub mod v05 {
         Err("get_audit_logs is a v0.5 Step 1 contract stub".to_string())
     }
 
-    /// Returns the compile-time runtime OS identifier (`"windows" | "macos" | "linux"`).
+    /// Returns the runtime OS identifier (`"windows" | "macos" | "linux"`).
     #[tauri::command]
     pub fn get_runtime_os() -> String {
-        #[cfg(target_os = "windows")]
-        {
-            "windows".to_string()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            "macos".to_string()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            "linux".to_string()
+        match std::env::consts::OS {
+            "windows" => "windows".to_string(),
+            "macos" => "macos".to_string(),
+            _ => "linux".to_string(),
         }
     }
 }
