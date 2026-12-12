@@ -1,0 +1,176 @@
+/**
+ * Frozen RepoSlim v0.5 Beta frontend/backend contract & visual theme tokens.
+ * Mirrors `src-tauri/src/models.rs` (`#[serde(rename_all = "camelCase")]`) 1:1.
+ */
+
+export type RuntimeOS = 'windows' | 'macos' | 'linux';
+
+/**
+ * Dual-OS native blue accent tokens (primary UI controls & selection).
+ */
+export const OS_ACCENT_COLORS = {
+  windows: {
+    accent: '#0067C0',
+    accentHover: '#005A9E',
+    accentDark: '#60CDFF',
+  },
+  macos: {
+    accent: '#007AFF',
+    accentHover: '#0063D1',
+    accentDark: '#0A84FF',
+  },
+  linux: {
+    accent: '#0067C0',
+    accentHover: '#005A9E',
+    accentDark: '#60CDFF',
+  },
+} as const;
+
+/**
+ * RepoSlim Coral Orange tokens — strictly scoped to Logo branding and Rust tags only.
+ */
+export const BRAND_COLORS = {
+  coral: '#F05232',
+  coralHover: '#D94224',
+  coralDark: '#FF6B4A',
+} as const;
+
+/**
+ * CSS custom property keys shared across Windows (Fluent 2) and macOS (Apple HIG) themes.
+ */
+export const THEME_CSS_VARS = {
+  osAttr: 'data-os',
+  accent: '--rs-accent',
+  accentHover: '--rs-accent-hover',
+  accentDark: '--rs-accent-dark',
+  brandCoral: '--rs-brand-coral',
+  brandCoralHover: '--rs-brand-coral-hover',
+  brandCoralDark: '--rs-brand-coral-dark',
+  fontSans: '--rs-font-sans',
+  sidebarMaterial: '--rs-sidebar-material',
+  titlebarSafeTop: '--rs-titlebar-safe-top',
+  navIndicatorStyle: '--rs-nav-indicator',
+} as const;
+
+/**
+ * Platform-specific 10% native UI differentiation constants (paired with `html[data-os]`).
+ */
+export const OS_THEME_PRESETS = {
+  windows: {
+    os: 'windows' as const,
+    designSystem: 'fluent-2',
+    colors: OS_ACCENT_COLORS.windows,
+    allowAcrylicBlur: false,
+    navIndicator: 'left-bar-3px',
+    titlebarSafeTopPx: 0,
+    fontFamily: '"Segoe UI Variable", "Segoe UI", system-ui, sans-serif',
+  },
+  macos: {
+    os: 'macos' as const,
+    designSystem: 'apple-hig',
+    colors: OS_ACCENT_COLORS.macos,
+    allowAcrylicBlur: true,
+    navIndicator: 'pill',
+    titlebarSafeTopPx: 38,
+    fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif',
+  },
+  linux: {
+    os: 'linux' as const,
+    designSystem: 'neutral',
+    colors: OS_ACCENT_COLORS.linux,
+    allowAcrylicBlur: false,
+    navIndicator: 'left-bar-3px',
+    titlebarSafeTopPx: 0,
+    fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+  },
+} as const;
+
+export interface SlimItem {
+  id: string;
+  path: string;
+  relativePath: string;
+  category: string;
+  sizeBytes: number;
+  anchorFile: string;
+  hasRustRelease: boolean;
+}
+
+export interface ProjectGroup {
+  id: string;
+  name: string;
+  rootPath: string;
+  /** Days since latest non-build, non-hidden source file mtime; `null` if no source files exist. */
+  sourceActiveDays: number | null;
+  /** Latest source file mtime in Unix epoch milliseconds; `null` if no source files exist. */
+  lastModifiedTs: number | null;
+  techTags: string[];
+  totalBloatBytes: number;
+  items: SlimItem[];
+  recommendedToClean: boolean;
+}
+
+export interface ScanResult {
+  workspacePath: string;
+  projects: ProjectGroup[];
+  totalBloatBytes: number;
+  totalItems: number;
+  elapsedMs: number;
+}
+
+export type CleanMode = 'recycle' | 'permanent';
+
+export interface CleanRequest {
+  /** Selected item IDs (or verified target paths) to clean; re-verified server-side before deletion. */
+  itemIds: string[];
+  mode: CleanMode;
+  keepRustRelease: boolean;
+}
+
+export interface CleanFailure {
+  path: string;
+  reason: string;
+}
+
+export interface CleanReport {
+  freedBytes: number;
+  succeededCount: number;
+  failedItems: CleanFailure[];
+  auditLogId: string | null;
+}
+
+export type AuditStatus = 'success' | 'partial' | 'failed';
+
+export interface AuditLogEntry {
+  id: string;
+  /** Creation timestamp in Unix epoch milliseconds. */
+  timestamp: number;
+  projectName: string;
+  projectRoot: string;
+  cleanedItems: string[];
+  freedBytes: number;
+  mode: CleanMode;
+  status: AuditStatus;
+  errorMsg: string | null;
+}
+
+/**
+ * Frozen v0.5 Beta Tauri command contract map.
+ */
+export interface TauriCommandsV05 {
+  scan_workspace: {
+    args: { path: string };
+    returns: ScanResult;
+  };
+  clean_items: {
+    args: { request: CleanRequest };
+    returns: CleanReport;
+  };
+  get_audit_logs: {
+    args: { limit?: number };
+    returns: AuditLogEntry[];
+  };
+  get_runtime_os: {
+    args: Record<string, never>;
+    returns: RuntimeOS;
+  };
+}

@@ -39,6 +39,52 @@ pub async fn clean_items(
         .map_err(|err| format!("Clean task failed: {err}"))
 }
 
+/// Frozen v0.5 Beta Tauri command signatures (Step 1 contract stubs).
+/// Kept isolated from v0.1 commands (`scan_directory` / `clean_items`) until backend & UI switch over.
+pub mod v05 {
+    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, ScanResult};
+
+    /// Scans `path` and returns project-aggregated cleanable items.
+    #[allow(unused_variables)]
+    #[tauri::command]
+    pub async fn scan_workspace(path: String) -> Result<ScanResult, String> {
+        Err("scan_workspace is a v0.5 Step 1 contract stub".to_string())
+    }
+
+    /// Re-verifies and cleans requested items with optional Rust release protection and audit logging.
+    ///
+    /// Target `#[tauri::command]` signature; the attribute is deferred until this replaces v0.1's
+    /// `commands::clean_items` (two `#[tauri::command]` functions with the same name collide in Tauri's macro namespace).
+    #[allow(unused_variables)]
+    pub async fn clean_items(request: CleanRequest) -> Result<CleanReport, String> {
+        Err("v0.5 clean_items is a Step 1 contract stub".to_string())
+    }
+
+    /// Reads persisted cleanup audit logs from `<AppData>/audit_logs.json`.
+    #[allow(unused_variables)]
+    #[tauri::command]
+    pub async fn get_audit_logs(limit: Option<usize>) -> Result<Vec<AuditLogEntry>, String> {
+        Err("get_audit_logs is a v0.5 Step 1 contract stub".to_string())
+    }
+
+    /// Returns the compile-time runtime OS identifier (`"windows" | "macos" | "linux"`).
+    #[tauri::command]
+    pub fn get_runtime_os() -> String {
+        #[cfg(target_os = "windows")]
+        {
+            "windows".to_string()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "macos".to_string()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            "linux".to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
