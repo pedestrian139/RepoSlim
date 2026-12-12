@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod cleaner;
 pub mod commands;
 pub mod models;
@@ -12,8 +13,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
             commands::scan_directory,
-            commands::clean_items,
             commands::v05::scan_workspace,
+            commands::v05::clean_items,
+            commands::v05::get_audit_logs,
             commands::v05::get_runtime_os,
         ])
         .run(tauri::generate_context!())

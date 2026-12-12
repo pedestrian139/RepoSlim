@@ -29,7 +29,8 @@ pub async fn scan_directory(root_path: String) -> Result<ScanResult, String> {
 }
 
 /// Cleans the requested items on a blocking worker thread after mandatory pre-delete re-verification.
-#[tauri::command]
+/// Retained as a legacy v0.1 helper; `#[tauri::command]` moved to `commands::v05::clean_items`
+/// because Tauri exports command macros into the crate root namespace.
 pub async fn clean_items(
     items: Vec<CleanRequestItem>,
     mode: CleanMode,
@@ -39,11 +40,14 @@ pub async fn clean_items(
         .map_err(|err| format!("Clean task failed: {err}"))
 }
 
-/// Frozen v0.5 Beta Tauri command signatures (Step 1 contract stubs).
-/// Kept isolated from v0.1 commands (`scan_directory` / `clean_items`) until backend & UI switch over.
+/// Frozen v0.5 Beta Tauri command handlers.
 pub mod v05 {
     use std::path::Path;
 
+    use tauri::Manager;
+
+    use crate::audit::{self, AUDIT_LOG_FILENAME};
+    use crate::cleaner::v05 as v05_cleaner;
     use crate::models::{AuditLogEntry, CleanReport, CleanRequest, ScanResult};
     use crate::scanner::v05::{self as v05_scanner, ScanSessionState};
 
@@ -70,19 +74,41 @@ pub mod v05 {
     }
 
     /// Re-verifies and cleans requested items with optional Rust release protection and audit logging.
-    ///
-    /// Target `#[tauri::command]` signature; the attribute is deferred until this replaces v0.1's
-    /// `commands::clean_items` (two `#[tauri::command]` functions with the same name collide in Tauri's macro namespace).
-    #[allow(unused_variables)]
-    pub async fn clean_items(request: CleanRequest) -> Result<CleanReport, String> {
-        Err("v0.5 clean_items is a Step 1 contract stub".to_string())
+    #[tauri::command]
+    pub async fn clean_items(
+        request: CleanRequest,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, ScanSessionState>,
+    ) -> Result<CleanReport, String> {
+        let session = state.inner().clone();
+        let audit_path = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join(AUDIT_LOG_FILENAME));
+
+        tauri::async_runtime::spawn_blocking(move || {
+            v05_cleaner::clean_items_v05(&request, &session, audit_path.as_deref())
+        })
+        .await
+        .map_err(|err| format!("Workspace clean task failed: {err}"))
     }
 
     /// Reads persisted cleanup audit logs from `<AppData>/audit_logs.json`.
-    #[allow(unused_variables)]
     #[tauri::command]
-    pub async fn get_audit_logs(limit: Option<usize>) -> Result<Vec<AuditLogEntry>, String> {
-        Err("get_audit_logs is a v0.5 Step 1 contract stub".to_string())
+    pub async fn get_audit_logs(
+        limit: Option<usize>,
+        app: tauri::AppHandle,
+    ) -> Result<Vec<AuditLogEntry>, String> {
+        let audit_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
+            .join(AUDIT_LOG_FILENAME);
+
+        tauri::async_runtime::spawn_blocking(move || audit::read_audit_logs(&audit_path, limit))
+            .await
+            .map_err(|err| format!("Audit log read task failed: {err}"))?
     }
 
     /// Returns the runtime OS identifier (`"windows" | "macos" | "linux"`).

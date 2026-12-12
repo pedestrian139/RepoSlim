@@ -1,5 +1,7 @@
 //! Safe deletion executor (Trash-first + permanent delete) with mandatory pre-delete re-verification.
 
+pub mod v05;
+
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -56,17 +58,17 @@ pub struct CleanResult {
     pub duration_ms: u64,
 }
 
-struct VerifiedTarget {
-    fs_path: PathBuf,
-    display_path: PathBuf,
-    meta: Metadata,
-    rule_id: &'static str,
+pub(crate) struct VerifiedTarget {
+    pub(crate) fs_path: PathBuf,
+    pub(crate) display_path: PathBuf,
+    pub(crate) meta: Metadata,
+    pub(crate) rule_id: &'static str,
 }
 
 #[derive(Default)]
-struct DeleteOutcome {
-    freed_bytes: u64,
-    first_error: Option<String>,
+pub(crate) struct DeleteOutcome {
+    pub(crate) freed_bytes: u64,
+    pub(crate) first_error: Option<String>,
 }
 
 impl DeleteOutcome {
@@ -164,7 +166,7 @@ fn clean_single_item(
 /// 3. Inspects `symlink_metadata` only and rejects symlinks / Windows reparse points (junctions).
 /// 4. Requires target to be an existing directory.
 /// 5. Re-validates against T1 rules and mandatory anchor files (and optional caller `rule_id`).
-fn verify_target_before_delete(
+pub(crate) fn verify_target_before_delete(
     item: &CleanRequestItem,
     rules: &[CleanRule],
 ) -> Result<VerifiedTarget, (PathBuf, String)> {
@@ -290,7 +292,7 @@ fn execute_permanent_delete(target: &VerifiedTarget) -> CleanItemResult {
 /// - Expects `dir_fs` to already be normalized (`\\?\` on Windows) so deep paths succeed.
 /// - Clears Read-Only attributes on real files and directories before deletion.
 /// - Never traverses internal symlinks or Windows directory junctions; unlinks only the link itself.
-fn remove_dir_recursive(dir_fs: &Path, dir_meta: &Metadata) -> DeleteOutcome {
+pub(crate) fn remove_dir_recursive(dir_fs: &Path, dir_meta: &Metadata) -> DeleteOutcome {
     clear_readonly(dir_fs, dir_meta);
 
     let entries = match std::fs::read_dir(dir_fs) {
@@ -383,7 +385,7 @@ fn remove_dir_recursive(dir_fs: &Path, dir_meta: &Metadata) -> DeleteOutcome {
 
 /// Clears the read-only flag on a verified non-symlink file or directory.
 #[allow(clippy::permissions_set_readonly_false)]
-fn clear_readonly(path: &Path, meta: &Metadata) {
+pub(crate) fn clear_readonly(path: &Path, meta: &Metadata) {
     let mut perms = meta.permissions();
     if perms.readonly() {
         perms.set_readonly(false);
@@ -392,7 +394,7 @@ fn clear_readonly(path: &Path, meta: &Metadata) {
 }
 
 /// Removes a symlink or Windows directory junction without following it.
-fn remove_symlink_or_reparse(path: &Path, meta: &Metadata) -> std::io::Result<()> {
+pub(crate) fn remove_symlink_or_reparse(path: &Path, meta: &Metadata) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

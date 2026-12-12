@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -79,9 +79,9 @@ pub struct CachedSlimTarget {
 }
 
 /// Thread-safe Tauri state caching verified `item_id -> CachedSlimTarget` from the latest scan.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ScanSessionState {
-    targets: Mutex<HashMap<String, CachedSlimTarget>>,
+    targets: Arc<Mutex<HashMap<String, CachedSlimTarget>>>,
 }
 
 impl ScanSessionState {
@@ -100,6 +100,12 @@ impl ScanSessionState {
     pub fn get(&self, item_id: &str) -> Option<CachedSlimTarget> {
         let guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(item_id).cloned()
+    }
+
+    /// Removes a cleaned target from the session cache to prevent duplicate deletion attempts.
+    pub fn remove(&self, item_id: &str) -> Option<CachedSlimTarget> {
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(item_id)
     }
 
     /// Returns the number of cached targets.
