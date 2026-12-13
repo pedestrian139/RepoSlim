@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Semantic Tailwind tokens backed by per-OS / per-theme CSS variables (90% shared components). */
+/* Tailwind tokens resolve to per-OS / per-theme variables so components stay platform-agnostic. */
 @theme inline {
   --color-app: var(--rs-bg);
   --color-card: var(--rs-card);
@@ -31,7 +31,7 @@
   --rs-brand-coral: #f05232;
   --rs-brand-coral-hover: #d94224;
   --rs-brand-coral-dark: #ff6b4a;
-  --rs-titlebar-safe-top: 0px;
+  --rs-titlebar-h: 38px;
 
   --rs-bg: #f3f3f3;
   --rs-card: #ffffff;
@@ -50,6 +50,7 @@
   --rs-radius-ctl: 4px;
   --rs-radius-card: 8px;
   --rs-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --border-subtle: var(--rs-border);
 
   --rs-stack-rust: var(--rs-coral-active);
   --rs-stack-node: #10b981;
@@ -87,7 +88,6 @@
   --rs-accent: #007aff;
   --rs-accent-hover: #0063d1;
   --rs-accent-dark: #0a84ff;
-  --rs-titlebar-safe-top: 38px;
 
   --rs-bg: #f5f5f7;
   --rs-card: #ffffff;
@@ -153,7 +153,45 @@ button:disabled {
 .rs-sidebar {
   background: var(--rs-sidebar);
   border-right: 1px solid var(--rs-border);
-  padding-top: calc(var(--rs-titlebar-safe-top) + 14px);
+}
+
+.rs-titlebar {
+  height: var(--rs-titlebar-h);
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.rs-frame-border {
+  border: 1px solid var(--border-subtle);
+}
+
+/* Fluent 2 caption buttons: 46px wide, full caption height, Segoe icon glyphs. */
+.rs-winbtn {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: var(--rs-titlebar-h);
+  border: 0;
+  background: transparent;
+  color: var(--rs-text);
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  font-size: 10px;
+  cursor: default;
+}
+
+.rs-winbtn:hover {
+  background: var(--rs-hover);
+}
+
+.rs-winbtn:active {
+  background: color-mix(in srgb, var(--rs-text) 9%, transparent);
+}
+
+.rs-winbtn-close:hover,
+.rs-winbtn-close:active {
+  background: #c42b1c;
+  color: #ffffff;
 }
 
 /* Translucent material only on macOS; Windows stays solid (no Acrylic → no Win10 drag lag). */
@@ -163,7 +201,7 @@ button:disabled {
 }
 
 .rs-page {
-  padding: calc(var(--rs-titlebar-safe-top) + 20px) 24px 24px;
+  padding: 4px 24px 24px;
 }
 
 /* ---------- Navigation ---------- */

@@ -12,10 +12,16 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "RepoSlim",
         "width": 1024,
         "height": 720,
-        "resizable": true
+        "resizable": true,
+        "decorations": true,
+        "shadow": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "visible": false
       }
     ],
     "security": {

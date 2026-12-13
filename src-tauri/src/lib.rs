@@ -5,10 +5,22 @@ pub mod models;
 pub mod rules;
 pub mod scanner;
 
+use tauri::Manager;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                // Windows draws its own Fluent caption buttons in the webview; macOS keeps native traffic lights via Overlay.
+                #[cfg(target_os = "windows")]
+                let _ = window.set_decorations(false);
+                // Window starts hidden to avoid a first-frame flash of the native title bar.
+                let _ = window.show();
+            }
+            Ok(())
+        })
         .manage(scanner::v05::ScanSessionState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,

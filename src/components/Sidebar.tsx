@@ -11,20 +11,36 @@ const NAV = [
 type Props = {
   view: ViewKey;
   theme: 'light' | 'dark';
+  isMac: boolean;
   onNavigate: (view: ViewKey) => void;
   onToggleTheme: () => void;
 };
 
-export function Sidebar({ view, theme, onNavigate, onToggleTheme }: Props) {
+function Brand() {
+  // pointer-events-none lets drags pass through to the drag region underneath.
   return (
-    <aside className="rs-sidebar flex w-56 shrink-0 flex-col px-3 pb-3">
-      <div className="flex items-center gap-2 px-2 pb-5">
-        <span className="grid size-7 place-items-center rounded-lg bg-coral text-sm font-bold text-white">R</span>
-        <span className="text-[15px] font-semibold tracking-tight text-coral">RepoSlim</span>
-        <span className="rs-pill bg-hover text-muted">v0.5 Beta</span>
-      </div>
+    <div className="pointer-events-none flex items-center gap-2">
+      <span className="grid size-6 place-items-center rounded-md bg-coral text-xs font-bold text-white">R</span>
+      <span className="text-[14px] font-semibold tracking-tight text-coral">RepoSlim</span>
+      <span className="rs-pill bg-hover text-muted">v0.5 Beta</span>
+    </div>
+  );
+}
 
-      <nav className="flex flex-col gap-0.5" aria-label="主导航">
+export function Sidebar({ view, theme, isMac, onNavigate, onToggleTheme }: Props) {
+  return (
+    <aside className="rs-sidebar flex w-56 shrink-0 flex-col pb-3">
+      {/* macOS: empty strip is the traffic-light safe area; Windows: brand sits in the caption row. */}
+      <div data-tauri-drag-region className="rs-titlebar flex items-center px-5">
+        {!isMac && <Brand />}
+      </div>
+      {isMac && (
+        <div className="px-5 pb-3">
+          <Brand />
+        </div>
+      )}
+
+      <nav className="mt-2 flex flex-col gap-0.5 px-3" aria-label="主导航">
         {NAV.map(({ key, label, Icon }) => (
           <button
             key={key}
@@ -39,7 +55,7 @@ export function Sidebar({ view, theme, onNavigate, onToggleTheme }: Props) {
         ))}
       </nav>
 
-      <div className="mt-auto">
+      <div className="mt-auto px-3">
         <button type="button" className="rs-nav-item text-muted" onClick={onToggleTheme}>
           {theme === 'dark' ? <Sun size={16} strokeWidth={1.75} /> : <Moon size={16} strokeWidth={1.75} />}
           {theme === 'dark' ? '浅色模式' : '深色模式'}

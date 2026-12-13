@@ -1,5 +1,5 @@
 //! v0.5 Beta project-aggregated workspace scanning, source activity calculation,
-//! and in-memory scan session cache for safe Step 2B cleanup re-verification.
+//! and in-memory scan session cache for safe cleanup re-verification.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -64,7 +64,7 @@ const SOURCE_FILE_EXTENSIONS: &[&str] = &[
     "gql", "sol", "nim", "r", "jl", "clj", "cljs", "erl", "fs", "fsx", "ml", "mli",
 ];
 
-/// Verified target metadata cached by `scan_workspace` for Step 2B `clean_items` lookup.
+/// Verified target metadata cached by `scan_workspace` for `clean_items` lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedSlimTarget {
     pub id: String,
@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(p0.items[1].anchor_file, "package.json");
         assert!(!p0.items[1].has_rust_release);
 
-        // Verify cache contains matching metadata for Step 2B lookup
+        // Cache must hold matching metadata for `clean_items` lookup
         let cached_rust = cache.get(&p0.items[0].id).expect("cached item must exist");
         assert_eq!(cached_rust.project_name, "reposlim-demo");
         assert!(cached_rust.has_rust_release);

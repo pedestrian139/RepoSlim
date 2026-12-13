@@ -7,7 +7,6 @@ type Props = {
   onChange: (next: boolean) => void;
 };
 
-/** Native tri-state checkbox (accent-colored via CSS `accent-color`). */
 export function Checkbox({ checked, indeterminate = false, label, onChange }: Props) {
   const ref = useRef<HTMLInputElement>(null);
 

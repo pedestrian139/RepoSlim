@@ -17,7 +17,6 @@ const LAST_PATH_KEY = 'reposlim.lastPath';
 type GroupMode = 'project' | 'size';
 type Entry = { item: SlimItem; project: ProjectGroup };
 
-/** Drops cleaned items, then empty projects, and recomputes totals. */
 function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
   const projects = r.projects
     .map((p) => {
@@ -118,7 +117,8 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
     setCleanError(null);
     try {
       const rep = await cleanItems({ itemIds: pending, mode, keepRustRelease });
-      // An item counts as cleaned unless a failure path is the item itself or lies inside it.
+      // CleanReport only lists failures, and with keepRustRelease a failure may be a child (e.g. target/debug),
+      // so an item counts as cleaned unless a failure path equals it or lies inside it.
       const failed = rep.failedItems.map((f) => pathKey(f.path));
       const succeeded = new Set(
         pending.filter((id) => {

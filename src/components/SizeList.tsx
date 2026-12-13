@@ -11,7 +11,6 @@ type Props = {
   onToggleItems: (ids: string[], next: boolean) => void;
 };
 
-/** Flat list of every SlimItem, largest first. */
 export function SizeList({ projects, selected, onToggleItems }: Props) {
   const rows = useMemo(
     () =>

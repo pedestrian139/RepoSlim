@@ -462,7 +462,6 @@ mod tests {
             4096 + expected_node_bytes + expected_py_bytes
         );
 
-        // Verify JSON serialization works cleanly for future Tauri IPC
         let json = serde_json::to_value(&result).expect("ScanResult must serialize");
         assert_eq!(json["totalReclaimableBytes"], result.total_reclaimable_bytes);
         assert_eq!(json["items"].as_array().unwrap().len(), 3);
