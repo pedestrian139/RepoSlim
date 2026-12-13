@@ -1,5 +1,11 @@
 # RepoSlim — Development Log & Session Handoff
 
+## v0.5.0-beta.1 里程碑（2026-12-13）
+
+- **品牌视觉**：替换全新珊瑚橙极简几何 `R` 图标（全套 Windows / macOS 尺寸）。
+- **后端引擎**：按项目聚合扫描（`ProjectGroup`）；源码真实活跃天数统计（`sourceActiveDays`，排除构建/隐藏目录）；Rust `target/release` 保护（`keepRustRelease`）；AppData 本地原子写入 JSON 审计日志（`audit_logs.json`，保留最近 200 条）。
+- **双端前端**：基于 `get_runtime_os` 自动适配 Windows Fluent 2 / macOS Apple HIG 样式；一体化沉浸顶栏（Windows 自绘三键 + macOS 原生交通灯）；空间占比仪表盘；按项目 / 按体积双视图；Dry-Run 二次确认弹窗。
+
 ## Roadmap & Milestones
 
 | Milestone | Theme | Core Scope | Status |
