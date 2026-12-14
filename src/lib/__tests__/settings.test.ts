@@ -98,4 +98,56 @@ describe('settings', () => {
       expect(resolveEffectiveTheme(mode, prefersDark)).toBe(expected);
     }
   });
+
+  it('sanitizes migration settings and stays backward compatible with legacy configs', () => {
+    expect(
+      sanitizeSettings({
+        advancedMigrationAccepted: true,
+        defaultMigrationRoot: '  D:\\RepoSlim-Moved  ',
+      }),
+    ).toEqual({
+      ...DEFAULT_SETTINGS,
+      advancedMigrationAccepted: true,
+      defaultMigrationRoot: 'D:\\RepoSlim-Moved',
+    });
+
+    expect(
+      sanitizeSettings({
+        advancedMigrationAccepted: 'true',
+        defaultMigrationRoot: 123,
+      }),
+    ).toEqual(DEFAULT_SETTINGS);
+
+    expect(
+      sanitizeSettings({
+        advancedMigrationAccepted: null,
+        defaultMigrationRoot: {},
+      }),
+    ).toEqual(DEFAULT_SETTINGS);
+
+    vi.stubGlobal(
+      'localStorage',
+      createMemoryStorage({
+        [SETTINGS_STORAGE_KEY]: JSON.stringify({
+          themeMode: 'dark',
+          inactiveDaysThreshold: 14,
+          startupPathBehavior: 'empty',
+          defaultViewMode: 'size',
+          defaultCleanMode: 'permanent',
+          keepRustRelease: false,
+        }),
+      }),
+    );
+
+    expect(loadSettings()).toEqual({
+      themeMode: 'dark',
+      inactiveDaysThreshold: 14,
+      startupPathBehavior: 'empty',
+      defaultViewMode: 'size',
+      defaultCleanMode: 'permanent',
+      keepRustRelease: false,
+      advancedMigrationAccepted: false,
+      defaultMigrationRoot: '',
+    });
+  });
 });

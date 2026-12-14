@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
 import type { CleanRule } from '../types';
 import type {
   AuditLogEntry,
@@ -221,4 +222,20 @@ export function onMigrationProgress(
   return listen<MigrationProgress>(MIGRATION_PROGRESS_EVENT, (event) => {
     handler(event.payload);
   });
+}
+
+export async function pickDirectory(options?: {
+  title?: string;
+  defaultPath?: string;
+}): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error('当前为浏览器预览模式，无法打开系统目录选择器');
+  }
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: options?.title,
+    defaultPath: options?.defaultPath?.trim() || undefined,
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
 }

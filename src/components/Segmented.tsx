@@ -4,6 +4,7 @@ export type SegmentedOption<T extends string> = {
   value: T;
   label: string;
   icon?: ReactNode;
+  badge?: number;
   danger?: boolean;
 };
 
@@ -28,7 +29,8 @@ export function Segmented<T extends string>({ value, options, label, disabled, o
           onClick={() => onChange(o.value)}
         >
           {o.icon}
-          {o.label}
+          <span>{o.label}</span>
+          {o.badge !== undefined && <span className="rs-tab-badge tabular-nums">{o.badge}</span>}
         </button>
       ))}
     </div>

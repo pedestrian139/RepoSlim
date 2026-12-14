@@ -6,6 +6,7 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { ScanView } from './components/ScanView';
 import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { Sidebar, type ViewKey } from './components/Sidebar';
@@ -17,6 +18,7 @@ import {
   removeHistoryItem,
   savePathHistory,
 } from './lib/pathHistory';
+import { formatJournalRecoveryMessage } from './lib/migrator';
 import {
   loadSettings,
   resetSettings,
@@ -26,9 +28,11 @@ import {
   type AppSettings,
 } from './lib/settings';
 import {
+  checkAndRecoverMigrationJournal,
   getIgnoredProjects,
   getRuntimeOS,
   ignoreProjects,
+  listMigratedRecords,
   restoreIgnoredProjects,
 } from './lib/tauri';
 import type { IgnoreProjectInput, IgnoredProjectEntry, RuntimeOS } from './types/contract';
@@ -42,6 +46,9 @@ export default function App() {
   );
   const [view, setView] = useState<ViewKey>('scan');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
+  const [migratorMounted, setMigratorMounted] = useState(false);
+  const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [pathHistory, setPathHistory] = useState<string[]>(() => loadPathHistory());
   const [ignoredProjects, setIgnoredProjects] = useState<IgnoredProjectEntry[]>([]);
@@ -51,6 +58,7 @@ export default function App() {
   const [logsVersion, setLogsVersion] = useState(0);
   const [toast, setToast] = useState<ToastItem | null>(null);
   const nextToastId = useRef(1);
+  const startupMigrationChecked = useRef(false);
   const maximized = useWindowMaximized();
 
   const theme = resolveEffectiveTheme(settings.themeMode, prefersDark);
@@ -162,14 +170,67 @@ export default function App() {
     setToast((prev) => (prev && prev.id === id ? null : prev));
   }, []);
 
+  const refreshMigratedCount = useCallback(async () => {
+    try {
+      const entries = await listMigratedRecords();
+      setMigratedCount(entries.length);
+    } catch {
+      /* ignore background count refresh failure */
+    }
+  }, []);
+
+  const openMigratedList = useCallback(() => {
+    if (os !== 'windows') return;
+    setMigratorTab('migrated');
+    setMigratorMounted(true);
+    setView('migrator');
+  }, [os]);
+
   const isWindows = os === 'windows';
+
+  useEffect(() => {
+    if (!isWindows && view === 'migrator') {
+      setView('scan');
+    } else if (isWindows && view === 'migrator' && !migratorMounted) {
+      setMigratorMounted(true);
+    }
+  }, [isWindows, view, migratorMounted]);
+
+  useEffect(() => {
+    if (!isWindows || startupMigrationChecked.current) return;
+    startupMigrationChecked.current = true;
+    let alive = true;
+    (async () => {
+      try {
+        const report = await checkAndRecoverMigrationJournal();
+        if (alive && report) {
+          notify({
+            type: 'warning',
+            message: formatJournalRecoveryMessage(report),
+          });
+        }
+      } catch {
+        /* silent startup journal check failure */
+      }
+      try {
+        const entries = await listMigratedRecords();
+        if (alive) setMigratedCount(entries.length);
+      } catch {
+        /* silent startup count failure */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [isWindows, notify]);
+
   // Undecorated Windows window: hairline edge keeps dark UI from melting into dark wallpapers.
   const framed = isWindows && !maximized;
 
   return (
     <div className={`flex h-screen overflow-hidden bg-app text-fg ${framed ? 'rs-frame-border' : ''}`}>
       <DynamicIslandToast toast={toast} onDismiss={handleDismissToast} />
-      <Sidebar view={view} isMac={os === 'macos'} onNavigate={setView} />
+      <Sidebar view={view} isMac={os === 'macos'} showMigrator={isWindows} onNavigate={setView} />
       <main className="flex min-w-0 flex-1 flex-col">
         <Titlebar showControls={isWindows} maximized={maximized} />
         <div className="min-h-0 flex-1">
@@ -188,6 +249,20 @@ export default function App() {
               onNotify={notify}
             />
           </div>
+          {isWindows && migratorMounted && (
+            <div className="h-full" hidden={view !== 'migrator'}>
+              <MigratorView
+                active={view === 'migrator'}
+                activeTab={migratorTab}
+                onTabChange={setMigratorTab}
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
+                migratedCount={migratedCount}
+                onMigratedCountChange={setMigratedCount}
+                onNotify={notify}
+              />
+            </div>
+          )}
           {view === 'logs' && <AuditLogsView refreshKey={logsVersion} onNotify={notify} />}
           {view === 'settings' && (
             <SettingsView
@@ -197,11 +272,14 @@ export default function App() {
               settings={settings}
               pathHistoryCount={pathHistory.length}
               ignoredProjects={ignoredProjects}
+              migratedCount={migratedCount}
               onUpdateSettings={handleUpdateSettings}
               onResetSettings={handleResetSettings}
               onClearPathHistory={handleClearHistory}
               onLogsCleared={() => setLogsVersion((v) => v + 1)}
               onRestoreIgnoredProjects={handleRestoreIgnoredProjects}
+              onOpenMigratedList={openMigratedList}
+              onRefreshMigratedCount={refreshMigratedCount}
               onNotify={notify}
             />
           )}

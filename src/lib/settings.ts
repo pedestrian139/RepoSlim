@@ -16,6 +16,8 @@ export interface AppSettings {
   defaultViewMode: DefaultViewMode;
   defaultCleanMode: DefaultCleanMode;
   keepRustRelease: boolean;
+  advancedMigrationAccepted: boolean;
+  defaultMigrationRoot: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -25,6 +27,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultViewMode: 'project',
   defaultCleanMode: 'trash',
   keepRustRelease: true,
+  advancedMigrationAccepted: false,
+  defaultMigrationRoot: '',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -72,6 +76,16 @@ export function sanitizeSettings(raw: unknown): AppSettings {
       ? raw.keepRustRelease
       : DEFAULT_SETTINGS.keepRustRelease;
 
+  const advancedMigrationAccepted =
+    typeof raw.advancedMigrationAccepted === 'boolean'
+      ? raw.advancedMigrationAccepted
+      : DEFAULT_SETTINGS.advancedMigrationAccepted;
+
+  const defaultMigrationRoot =
+    typeof raw.defaultMigrationRoot === 'string'
+      ? raw.defaultMigrationRoot.trim()
+      : DEFAULT_SETTINGS.defaultMigrationRoot;
+
   return {
     themeMode,
     inactiveDaysThreshold,
@@ -79,6 +93,8 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     defaultViewMode,
     defaultCleanMode,
     keepRustRelease,
+    advancedMigrationAccepted,
+    defaultMigrationRoot,
   };
 }
 
