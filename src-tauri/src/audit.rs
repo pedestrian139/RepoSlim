@@ -89,6 +89,23 @@ pub fn read_audit_logs(file_path: &Path, limit: Option<usize>) -> Result<Vec<Aud
     Ok(entries)
 }
 
+/// Resets `file_path` to an empty JSON array `[]` atomically using the shared audit file lock.
+pub fn clear_audit_logs_in_file(file_path: &Path) -> Result<(), String> {
+    let _guard = AUDIT_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let target_fs = to_fs_path(file_path);
+
+    if let Some(parent) = target_fs.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create audit log directory: {err}"))?;
+        }
+    }
+
+    let payload = serde_json::to_vec_pretty(&Vec::<AuditLogEntry>::new())
+        .map_err(|err| format!("failed to serialize empty audit logs: {err}"))?;
+    atomic_write_bytes(&target_fs, &payload)
+}
+
 fn load_existing_lenient(target_fs: &Path) -> Vec<AuditLogEntry> {
     let raw = match fs::read_to_string(target_fs) {
         Ok(content) => content,
@@ -210,5 +227,18 @@ mod tests {
         let recovered = read_audit_logs(&log_path, None).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, "audit-0042");
+    }
+
+    #[test]
+    fn clear_audit_logs_in_file_resets_history_to_empty() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("nested/audit_logs.json");
+
+        append_audit_logs(&log_path, vec![sample_entry(1), sample_entry(2)]).unwrap();
+        assert_eq!(read_audit_logs(&log_path, None).unwrap().len(), 2);
+
+        clear_audit_logs_in_file(&log_path).unwrap();
+        assert!(read_audit_logs(&log_path, None).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&log_path).unwrap().trim(), "[]");
     }
 }

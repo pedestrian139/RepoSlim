@@ -2,6 +2,7 @@ pub mod audit;
 pub mod cleaner;
 pub mod commands;
 pub mod fs_browser;
+pub mod ignored;
 pub mod models;
 pub mod rules;
 pub mod scanner;
@@ -32,6 +33,11 @@ pub fn run() {
             commands::v05::list_subdirectories,
             commands::v05::resolve_existing_dir,
             commands::v05::open_in_file_manager,
+            commands::v05::get_ignored_projects,
+            commands::v05::ignore_projects,
+            commands::v05::restore_ignored_projects,
+            commands::v05::open_app_data_dir,
+            commands::v05::clear_audit_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

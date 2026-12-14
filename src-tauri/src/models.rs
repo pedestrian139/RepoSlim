@@ -62,6 +62,31 @@ pub struct ScanResult {
     pub total_items: usize,
     /// Total scan duration in milliseconds.
     pub elapsed_ms: u64,
+    /// Number of projects filtered out because they matched the permanent ignore list.
+    #[serde(default)]
+    pub ignored_project_count: usize,
+}
+
+/// Persisted entry in `<AppData>/ignored_projects.json` for permanently ignored projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredProjectEntry {
+    /// Display name of the ignored project.
+    pub project_name: String,
+    /// Normalized project root path.
+    pub project_path: String,
+    /// Unix epoch timestamp in milliseconds when the project was ignored.
+    pub ignored_at: u64,
+}
+
+/// Request payload entry for adding a project to the permanent ignore list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoreProjectInput {
+    /// Display name of the project.
+    pub project_name: String,
+    /// Project root path to ignore.
+    pub project_path: String,
 }
 
 /// Deletion mode for v0.5 cleanup requests.
@@ -200,13 +225,38 @@ mod tests {
             total_bloat_bytes: 1024,
             total_items: 1,
             elapsed_ms: 12,
+            ignored_project_count: 2,
         };
 
         let scan_json = serde_json::to_value(&scan).unwrap();
         assert_eq!(scan_json["workspacePath"], "/workspace");
+        assert_eq!(scan_json["ignoredProjectCount"], 2);
         assert_eq!(scan_json["projects"][0]["sourceActiveDays"], 45);
         assert_eq!(scan_json["projects"][0]["recommendedToClean"], true);
         assert_eq!(scan_json["projects"][0]["items"][0]["hasRustRelease"], true);
+
+        let legacy_scan: ScanResult = serde_json::from_str(
+            r#"{"workspacePath":"/workspace","projects":[],"totalBloatBytes":0,"totalItems":0,"elapsedMs":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_scan.ignored_project_count, 0);
+
+        let ignored_entry = IgnoredProjectEntry {
+            project_name: "demo".to_string(),
+            project_path: "/workspace/demo".to_string(),
+            ignored_at: 1_700_000_000_000,
+        };
+        let ignored_json = serde_json::to_value(&ignored_entry).unwrap();
+        assert_eq!(ignored_json["projectName"], "demo");
+        assert_eq!(ignored_json["projectPath"], "/workspace/demo");
+        assert_eq!(ignored_json["ignoredAt"], 1_700_000_000_000u64);
+
+        let ignore_input: IgnoreProjectInput = serde_json::from_str(
+            r#"{"projectName":"demo","projectPath":"/workspace/demo"}"#,
+        )
+        .unwrap();
+        assert_eq!(ignore_input.project_name, "demo");
+        assert_eq!(ignore_input.project_path, "/workspace/demo");
 
         let req: CleanRequest = serde_json::from_str(
             r#"{"itemIds":["item-1"],"mode":"recycle","keepRustRelease":true}"#,

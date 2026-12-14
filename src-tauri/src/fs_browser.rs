@@ -285,21 +285,32 @@ fn resolve_file_manager_target_with_home(path: Option<&str>, home: Option<&Path>
 /// without invoking a shell.
 pub fn open_in_file_manager(path: Option<&str>) -> Result<(), String> {
     let target = resolve_file_manager_target_with_home(path, detect_home_dir().as_deref());
+    spawn_file_manager(target.as_deref())
+}
 
+/// Ensures `dir` exists on disk and opens it in the OS native file manager without invoking a shell.
+pub fn open_dir_ensuring_exists(dir: &Path) -> Result<(), String> {
+    let target_fs = to_fs_path(dir);
+    fs::create_dir_all(&target_fs).map_err(|err| format!("创建目录失败: {err}"))?;
+    let display_path = strip_verbatim_prefix_str(&dir.to_string_lossy());
+    spawn_file_manager(Some(display_path.as_str()))
+}
+
+fn spawn_file_manager(target: Option<&str>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let spawn_result = match target {
-        Some(dir) => Command::new("explorer").arg(&dir).spawn(),
+        Some(dir) => Command::new("explorer").arg(dir).spawn(),
         None => Command::new("explorer").spawn(),
     };
 
     #[cfg(target_os = "macos")]
     let spawn_result = Command::new("open")
-        .arg(target.as_deref().unwrap_or("/"))
+        .arg(target.unwrap_or("/"))
         .spawn();
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let spawn_result = Command::new("xdg-open")
-        .arg(target.as_deref().unwrap_or("/"))
+        .arg(target.unwrap_or("/"))
         .spawn();
 
     spawn_result

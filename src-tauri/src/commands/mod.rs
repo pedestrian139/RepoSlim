@@ -11,6 +11,7 @@ pub fn get_rules() -> Result<Vec<CleanRule>, String> {
 
 /// Frozen v0.5 Beta Tauri command handlers.
 pub mod v05 {
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     use tauri::Manager;
@@ -18,13 +19,18 @@ pub mod v05 {
     use crate::audit::{self, AUDIT_LOG_FILENAME};
     use crate::cleaner::v05 as v05_cleaner;
     use crate::fs_browser;
-    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, DirBrowseResult, ScanResult};
+    use crate::ignored::{self, IGNORED_PROJECTS_FILENAME};
+    use crate::models::{
+        AuditLogEntry, CleanReport, CleanRequest, DirBrowseResult, IgnoreProjectInput,
+        IgnoredProjectEntry, ScanResult,
+    };
     use crate::scanner::v05::{self as v05_scanner, ScanSessionState};
 
     /// Scans `path` and returns project-aggregated cleanable items while refreshing session state.
     #[tauri::command]
     pub async fn scan_workspace(
         path: String,
+        app: tauri::AppHandle,
         state: tauri::State<'_, ScanSessionState>,
     ) -> Result<ScanResult, String> {
         let trimmed = path.trim().to_string();
@@ -41,8 +47,27 @@ pub mod v05 {
             PathBuf::from(&trimmed)
         };
 
+        let ignored_path = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join(IGNORED_PROJECTS_FILENAME));
+
         let (result, cached_targets) = tauri::async_runtime::spawn_blocking(move || {
-            v05_scanner::scan_workspace_with_cache(&target_path).map_err(|err| err.to_string())
+            let ignored_keys = match ignored_path.as_deref() {
+                Some(path) => match ignored::load_ignored_keys_from_file(path) {
+                    Ok(keys) => keys,
+                    Err(err) => {
+                        eprintln!(
+                            "[RepoSlim] warning: failed to load ignored projects, proceeding without ignore filter: {err}"
+                        );
+                        HashSet::new()
+                    }
+                },
+                None => HashSet::new(),
+            };
+            v05_scanner::scan_workspace_with_cache_and_ignored(&target_path, &ignored_keys)
+                .map_err(|err| err.to_string())
         })
         .await
         .map_err(|err| format!("Workspace scan task failed: {err}"))??;
@@ -129,6 +154,89 @@ pub mod v05 {
         })
         .await
         .map_err(|err| format!("Open file manager task failed: {err}"))?
+    }
+
+    /// Reads all permanently ignored projects from `<AppData>/ignored_projects.json`.
+    #[tauri::command]
+    pub async fn get_ignored_projects(
+        app: tauri::AppHandle,
+    ) -> Result<Vec<IgnoredProjectEntry>, String> {
+        let ignored_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
+            .join(IGNORED_PROJECTS_FILENAME);
+
+        tauri::async_runtime::spawn_blocking(move || ignored::load_ignored_from_file(&ignored_path))
+            .await
+            .map_err(|err| format!("Ignored projects read task failed: {err}"))?
+    }
+
+    /// Adds or updates permanently ignored projects in `<AppData>/ignored_projects.json`.
+    #[tauri::command]
+    pub async fn ignore_projects(
+        projects: Vec<IgnoreProjectInput>,
+        app: tauri::AppHandle,
+    ) -> Result<Vec<IgnoredProjectEntry>, String> {
+        let ignored_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
+            .join(IGNORED_PROJECTS_FILENAME);
+
+        tauri::async_runtime::spawn_blocking(move || {
+            ignored::add_ignored_to_file(&ignored_path, projects)
+        })
+        .await
+        .map_err(|err| format!("Ignore projects task failed: {err}"))?
+    }
+
+    /// Removes ignored projects matching `paths` from `<AppData>/ignored_projects.json`.
+    #[tauri::command]
+    pub async fn restore_ignored_projects(
+        paths: Vec<String>,
+        app: tauri::AppHandle,
+    ) -> Result<Vec<IgnoredProjectEntry>, String> {
+        let ignored_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
+            .join(IGNORED_PROJECTS_FILENAME);
+
+        tauri::async_runtime::spawn_blocking(move || {
+            ignored::remove_ignored_from_file(&ignored_path, paths)
+        })
+        .await
+        .map_err(|err| format!("Restore ignored projects task failed: {err}"))?
+    }
+
+    /// Ensures the application data directory exists and opens it in the OS native file manager.
+    #[tauri::command]
+    pub async fn open_app_data_dir(app: tauri::AppHandle) -> Result<(), String> {
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            fs_browser::open_dir_ensuring_exists(&app_data_dir)
+        })
+        .await
+        .map_err(|err| format!("Open AppData directory task failed: {err}"))?
+    }
+
+    /// Clears persisted cleanup audit logs in `<AppData>/audit_logs.json` to an empty array.
+    #[tauri::command]
+    pub async fn clear_audit_logs(app: tauri::AppHandle) -> Result<(), String> {
+        let audit_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
+            .join(AUDIT_LOG_FILENAME);
+
+        tauri::async_runtime::spawn_blocking(move || audit::clear_audit_logs_in_file(&audit_path))
+            .await
+            .map_err(|err| format!("Audit log clear task failed: {err}"))?
     }
 }
 

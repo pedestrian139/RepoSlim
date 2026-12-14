@@ -1,13 +1,14 @@
 //! v0.5 Beta project-aggregated workspace scanning, source activity calculation,
 //! and in-memory scan session cache for safe cleanup re-verification.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
+use crate::ignored::is_project_ignored;
 use crate::models::{ProjectGroup, ScanResult, SlimItem};
 use crate::rules::{
     is_blacklisted, is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path, Ecosystem,
@@ -128,13 +129,30 @@ struct ProjectAccumulator {
 /// Scans `workspace_path`, aggregates verified T1 artifacts into [`ProjectGroup`]s,
 /// computes source activity metrics, and returns the [`ScanResult`].
 pub fn scan_workspace(workspace_path: &Path) -> Result<ScanResult, ScanError> {
-    scan_workspace_with_cache(workspace_path).map(|(result, _)| result)
+    scan_workspace_with_ignored(workspace_path, &HashSet::new())
+}
+
+/// Scans `workspace_path` while filtering out any project matching `ignored_keys`.
+pub fn scan_workspace_with_ignored(
+    workspace_path: &Path,
+    ignored_keys: &HashSet<String>,
+) -> Result<ScanResult, ScanError> {
+    scan_workspace_with_cache_and_ignored(workspace_path, ignored_keys).map(|(result, _)| result)
 }
 
 /// Scans `workspace_path` and returns both the [`ScanResult`] and the [`CachedSlimTarget`] map
 /// for refreshing [`ScanSessionState`].
 pub fn scan_workspace_with_cache(
     workspace_path: &Path,
+) -> Result<(ScanResult, HashMap<String, CachedSlimTarget>), ScanError> {
+    scan_workspace_with_cache_and_ignored(workspace_path, &HashSet::new())
+}
+
+/// Scans `workspace_path` while excluding projects matching `ignored_keys`, returning both the
+/// [`ScanResult`] and a filtered [`CachedSlimTarget`] map with ignored items completely omitted.
+pub fn scan_workspace_with_cache_and_ignored(
+    workspace_path: &Path,
+    ignored_keys: &HashSet<String>,
 ) -> Result<(ScanResult, HashMap<String, CachedSlimTarget>), ScanError> {
     let started = Instant::now();
     let raw_scan = scanner::scan_directory(workspace_path)?;
@@ -156,11 +174,22 @@ pub fn scan_workspace_with_cache(
             .push((slim, item.ecosystem));
     }
 
+    let mut active_groups = Vec::with_capacity(groups.len());
+    let mut ignored_project_count = 0usize;
+    for (_, acc) in groups {
+        let root_str = acc.root_path.display().to_string();
+        if is_project_ignored(&root_str, ignored_keys) {
+            ignored_project_count = ignored_project_count.saturating_add(1);
+            continue;
+        }
+        active_groups.push(acc);
+    }
+
     let now_ms = system_time_to_unix_ms(SystemTime::now()).unwrap_or(0);
 
-    let built_groups: Vec<(ProjectGroup, Vec<CachedSlimTarget>)> = groups
+    let built_groups: Vec<(ProjectGroup, Vec<CachedSlimTarget>)> = active_groups
         .into_par_iter()
-        .map(|(_, acc)| build_project_group(acc, now_ms))
+        .map(|acc| build_project_group(acc, now_ms))
         .collect();
 
     let mut projects = Vec::with_capacity(built_groups.len());
@@ -189,6 +218,7 @@ pub fn scan_workspace_with_cache(
         total_bloat_bytes,
         total_items,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        ignored_project_count,
     };
 
     Ok((result, cache))
@@ -753,5 +783,64 @@ mod tests {
 
         let _ = fs::remove_dir(&release_link);
         let _ = fs::remove_dir(&linked_src);
+    }
+
+    #[test]
+    fn scan_workspace_with_ignored_filters_projects_and_purges_session_cache() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+
+        let ignored_app = workspace.join("ignored-app");
+        write_bytes(&ignored_app.join("package.json"), br#"{"name":"ignored"}"#);
+        write_bytes(&ignored_app.join("node_modules/pkg/a.js"), &[b'a'; 1000]);
+
+        let ignored_group = workspace.join("ignored-group");
+        let nested_ignored = ignored_group.join("sub-rust");
+        write_bytes(&nested_ignored.join("Cargo.toml"), b"[package]\nname=\"n\"\n");
+        write_bytes(&nested_ignored.join("target/debug/n.bin"), &[b'b'; 2000]);
+
+        let kept_app = workspace.join("kept-app");
+        write_bytes(&kept_app.join("Cargo.toml"), b"[package]\nname=\"kept\"\n");
+        write_bytes(&kept_app.join("target/debug/kept.bin"), &[b'k'; 512]);
+
+        // Unfiltered scan establishes the exact item IDs that must later be purged from cache.
+        let (baseline, baseline_cache) = scan_workspace_with_cache(workspace).unwrap();
+        assert_eq!(baseline.projects.len(), 3);
+        assert_eq!(baseline_cache.len(), 3);
+
+        let ignored_item_ids: Vec<String> = baseline
+            .projects
+            .iter()
+            .filter(|p| p.name == "ignored-app" || p.name == "sub-rust")
+            .flat_map(|p| p.items.iter().map(|i| i.id.clone()))
+            .collect();
+        assert_eq!(ignored_item_ids.len(), 2);
+
+        let ignored_keys: HashSet<String> = [
+            crate::ignored::ignored_path_key(&ignored_app.to_string_lossy()),
+            crate::ignored::ignored_path_key(&ignored_group.to_string_lossy()),
+        ]
+        .into_iter()
+        .collect();
+
+        let (filtered, filtered_cache) =
+            scan_workspace_with_cache_and_ignored(workspace, &ignored_keys).unwrap();
+        let session = ScanSessionState::new();
+        session.replace_all(filtered_cache);
+
+        assert_eq!(filtered.ignored_project_count, 2);
+        assert_eq!(filtered.projects.len(), 1);
+        assert_eq!(filtered.projects[0].name, "kept-app");
+        assert_eq!(filtered.total_items, 1);
+        assert_eq!(filtered.total_bloat_bytes, 512);
+        assert_eq!(session.len(), 1);
+
+        for id in &ignored_item_ids {
+            assert!(
+                session.get(id).is_none(),
+                "ignored item {id} must never remain in ScanSessionState"
+            );
+        }
+        assert!(session.get(&filtered.projects[0].items[0].id).is_some());
     }
 }

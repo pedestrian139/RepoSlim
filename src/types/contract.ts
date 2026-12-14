@@ -115,6 +115,18 @@ export interface ScanResult {
   totalBloatBytes: number;
   totalItems: number;
   elapsedMs: number;
+  ignoredProjectCount?: number;
+}
+
+export interface IgnoredProjectEntry {
+  projectName: string;
+  projectPath: string;
+  ignoredAt: number;
+}
+
+export interface IgnoreProjectInput {
+  projectName: string;
+  projectPath: string;
 }
 
 export type CleanMode = 'recycle' | 'permanent';
@@ -191,6 +203,26 @@ export interface TauriCommandsV05 {
   };
   open_in_file_manager: {
     args: { path: string };
+    returns: void;
+  };
+  get_ignored_projects: {
+    args: Record<string, never>;
+    returns: IgnoredProjectEntry[];
+  };
+  ignore_projects: {
+    args: { projects: IgnoreProjectInput[] };
+    returns: IgnoredProjectEntry[];
+  };
+  restore_ignored_projects: {
+    args: { paths: string[] };
+    returns: IgnoredProjectEntry[];
+  };
+  open_app_data_dir: {
+    args: Record<string, never>;
+    returns: void;
+  };
+  clear_audit_logs: {
+    args: Record<string, never>;
     returns: void;
   };
 }
