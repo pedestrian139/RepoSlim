@@ -35,9 +35,7 @@ pub fn ignored_path_key(raw: &str) -> String {
     let mut prev_slash = false;
     for (idx, ch) in slashed.char_indices() {
         if ch == '/' {
-            if is_unc && idx < 2 {
-                collapsed.push('/');
-            } else if !prev_slash {
+            if (is_unc && idx < 2) || !prev_slash {
                 collapsed.push('/');
             }
             prev_slash = true;
@@ -139,7 +137,7 @@ pub fn add_ignored_to_file(
         }
     }
 
-    entries.sort_by(|a, b| b.ignored_at.cmp(&a.ignored_at));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.ignored_at));
     save_ignored_unlocked(&target_fs, &entries)?;
     Ok(entries)
 }
@@ -164,7 +162,7 @@ pub fn remove_ignored_from_file(
         entries.retain(|entry| !remove_keys.contains(&ignored_path_key(&entry.project_path)));
     }
 
-    entries.sort_by(|a, b| b.ignored_at.cmp(&a.ignored_at));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.ignored_at));
     save_ignored_unlocked(&target_fs, &entries)?;
     Ok(entries)
 }
@@ -226,7 +224,7 @@ fn load_ignored_unlocked(target_fs: &Path) -> Result<Vec<IgnoredProjectEntry>, S
 
     let mut entries = serde_json::from_str::<Vec<IgnoredProjectEntry>>(&raw)
         .map_err(|err| format!("failed to parse ignored projects JSON: {err}"))?;
-    entries.sort_by(|a, b| b.ignored_at.cmp(&a.ignored_at));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.ignored_at));
     Ok(entries)
 }
 

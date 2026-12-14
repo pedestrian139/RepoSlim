@@ -45,7 +45,7 @@ pub fn append_audit_logs(file_path: &Path, new_entries: Vec<AuditLogEntry>) -> R
     combined.extend(new_entries);
     combined.append(&mut existing);
 
-    combined.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    combined.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     combined.truncate(MAX_AUDIT_LOGS);
 
     let payload = serde_json::to_vec_pretty(&combined)
@@ -81,7 +81,7 @@ pub fn read_audit_logs(file_path: &Path, limit: Option<usize>) -> Result<Vec<Aud
         }
     };
 
-    entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     if let Some(max) = limit {
         entries.truncate(max);
     }

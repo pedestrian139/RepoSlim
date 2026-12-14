@@ -252,7 +252,7 @@ pub fn resolve_existing_dir_with_home(path: Option<&str>, home: Option<&Path>) -
     let mut cur = normalize_bare_drive(expanded);
 
     loop {
-        if fs::metadata(&to_fs_path(&cur)).is_ok_and(|m| m.is_dir()) {
+        if fs::metadata(to_fs_path(&cur)).is_ok_and(|m| m.is_dir()) {
             return Some(strip_verbatim_prefix_str(&cur.to_string_lossy()));
         }
         match cur.parent() {

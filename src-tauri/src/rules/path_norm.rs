@@ -106,15 +106,13 @@ fn format_drive_path(path: &str, base_dir: &str, allow_base_join: bool) -> Strin
     let rest = &path[2..];
 
     // Drive-relative path like `C:foo\bar` (missing separator after `:`)
-    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
-        if allow_base_join {
-            let clean_base = strip_verbatim_prefix_str(base_dir);
-            if has_drive_prefix(&clean_base)
-                && clean_base.as_bytes()[0].eq_ignore_ascii_case(&path.as_bytes()[0])
-            {
-                let joined = format!(r"{clean_base}\{rest}");
-                return format_drive_path(&joined, "", false);
-            }
+    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') && allow_base_join {
+        let clean_base = strip_verbatim_prefix_str(base_dir);
+        if has_drive_prefix(&clean_base)
+            && clean_base.as_bytes()[0].eq_ignore_ascii_case(&path.as_bytes()[0])
+        {
+            let joined = format!(r"{clean_base}\{rest}");
+            return format_drive_path(&joined, "", false);
         }
     }
 

@@ -8,8 +8,14 @@ import {
   LoaderCircle,
   Sparkles,
 } from 'lucide-react';
-import { formatBytes, pathKey, stripExtendedPrefix, toErrorMessage } from '../lib/format';
+import { formatBytes, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import { normalizeHistoryPath } from '../lib/pathHistory';
+import {
+  applyIgnoredProjects,
+  collectUniqueProjectsForItems,
+  pruneCleanedResult,
+  resolveSucceededCleanIds,
+} from '../lib/scanHelpers';
 import type { AppSettings, DefaultCleanMode, DefaultViewMode } from '../lib/settings';
 import { cleanItems, openInFileManager, scanWorkspace } from '../lib/tauri';
 import type {
@@ -36,23 +42,6 @@ type Entry = { item: SlimItem; project: ProjectGroup };
 
 function toCleanMode(defaultMode: DefaultCleanMode): CleanMode {
   return defaultMode === 'permanent' ? 'permanent' : 'recycle';
-}
-
-function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
-  const projects = r.projects
-    .map((p) => {
-      const items = p.items.filter((i) => !removed.has(i.id));
-      return items.length === p.items.length
-        ? p
-        : { ...p, items, totalBloatBytes: items.reduce((s, i) => s + i.sizeBytes, 0) };
-    })
-    .filter((p) => p.items.length > 0);
-  return {
-    ...r,
-    projects,
-    totalBloatBytes: projects.reduce((s, p) => s + p.totalBloatBytes, 0),
-    totalItems: projects.reduce((s, p) => s + p.items.length, 0),
-  };
 }
 
 type Props = {
@@ -194,20 +183,8 @@ export function ScanView({
   }
 
   function openIgnoreSelected() {
-    if (selected.size === 0 || cleaning || ignoring) return;
-    const seen = new Set<string>();
-    const list: IgnoreProjectInput[] = [];
-    for (const id of selected) {
-      const entry = index.get(id);
-      if (!entry) continue;
-      const key = pathKey(entry.project.rootPath);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      list.push({
-        projectName: entry.project.name,
-        projectPath: entry.project.rootPath,
-      });
-    }
+    if (selected.size === 0 || cleaning || ignoring || !result) return;
+    const list = collectUniqueProjectsForItems(selected, result.projects);
     if (list.length === 0) return;
     setIgnoreError(null);
     setPendingIgnore(list);
@@ -219,45 +196,23 @@ export function ScanView({
     setIgnoreError(null);
     try {
       await onIgnoreProjects(pendingIgnore);
-      const ignoredKeys = new Set(pendingIgnore.map((p) => pathKey(p.projectPath)));
-      const removedItemIds = new Set<string>();
-      const removedProjectIds = new Set<string>();
-      let matchedCount = 0;
+      const outcome = result ? applyIgnoredProjects(result, pendingIgnore) : null;
+      const effectiveCount =
+        outcome && outcome.matchedCount > 0 ? outcome.matchedCount : pendingIgnore.length;
 
-      if (result) {
-        for (const p of result.projects) {
-          if (ignoredKeys.has(pathKey(p.rootPath))) {
-            matchedCount += 1;
-            removedProjectIds.add(p.id);
-            for (const item of p.items) removedItemIds.add(item.id);
-          }
-        }
+      setResult((prev) => (prev ? applyIgnoredProjects(prev, pendingIgnore).nextResult : prev));
+      if (outcome) {
+        setSelected((prev) => {
+          const next = new Set(prev);
+          for (const id of outcome.removedItemIds) next.delete(id);
+          return next;
+        });
+        setExpanded((prev) => {
+          const next = new Set(prev);
+          for (const id of outcome.removedProjectIds) next.delete(id);
+          return next;
+        });
       }
-
-      const effectiveCount = matchedCount > 0 ? matchedCount : pendingIgnore.length;
-
-      setResult((prev) => {
-        if (!prev) return prev;
-        const projects = prev.projects.filter((p) => !ignoredKeys.has(pathKey(p.rootPath)));
-        const delta = prev.projects.length - projects.length;
-        return {
-          ...prev,
-          projects,
-          totalBloatBytes: projects.reduce((s, p) => s + p.totalBloatBytes, 0),
-          totalItems: projects.reduce((s, p) => s + p.items.length, 0),
-          ignoredProjectCount: (prev.ignoredProjectCount ?? 0) + delta,
-        };
-      });
-      setSelected((prev) => {
-        const next = new Set(prev);
-        for (const id of removedItemIds) next.delete(id);
-        return next;
-      });
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        for (const id of removedProjectIds) next.delete(id);
-        return next;
-      });
       setPendingIgnore(null);
       onNotify({
         type: 'success',
@@ -276,18 +231,10 @@ export function ScanView({
     setCleanError(null);
     try {
       const rep = await cleanItems({ itemIds: pending, mode, keepRustRelease });
-      // CleanReport only lists failures, and with keepRustRelease a failure may be a child (e.g. target/debug),
-      // so an item counts as cleaned unless a failure path equals it or lies inside it.
-      const failed = rep.failedItems.map((f) => pathKey(f.path));
-      const succeeded = new Set(
-        pending.filter((id) => {
-          const entry = index.get(id);
-          if (!entry) return false;
-          const p = pathKey(entry.item.path);
-          return !failed.some((f) => f === p || f.startsWith(`${p}/`));
-        }),
-      );
-      setResult((prev) => (prev ? pruneResult(prev, succeeded) : prev));
+      const succeeded = result
+        ? resolveSucceededCleanIds(pending, result, rep.failedItems)
+        : new Set<string>();
+      setResult((prev) => (prev ? pruneCleanedResult(prev, succeeded) : prev));
       setSelected(new Set());
       setPending(null);
       if (rep.failedItems.length > 0) {
