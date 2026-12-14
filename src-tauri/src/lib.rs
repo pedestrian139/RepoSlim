@@ -3,6 +3,7 @@ pub mod cleaner;
 pub mod commands;
 pub mod fs_browser;
 pub mod ignored;
+pub mod migrator;
 pub mod models;
 pub mod rules;
 pub mod scanner;

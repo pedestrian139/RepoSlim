@@ -1,0 +1,981 @@
+//! Layer 1 static safety red-line pre-flight validation.
+//!
+//! Runs completely read-only before copying a single byte and produces a structured
+//! [`PreflightReport`] explaining every blocking violation.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::migrator::{
+    clean_display_path, normalize_comparable_path, path_is_same_or_descendant, MigrationOptions,
+    MigrationRequest,
+};
+use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
+
+/// Windows `FILE_ATTRIBUTE_OFFLINE` (`0x00001000`).
+pub const FILE_ATTRIBUTE_OFFLINE_FLAG: u32 = 0x0000_1000;
+/// Windows `FILE_ATTRIBUTE_RECALL_ON_OPEN` (`0x00040000`).
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
+/// Windows `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` (`0x00400000`).
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+
+#[cfg(windows)]
+const _: () = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    };
+    assert!(FILE_ATTRIBUTE_OFFLINE_FLAG == FILE_ATTRIBUTE_OFFLINE);
+    assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG == FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
+};
+
+const MAX_NESTED_ISSUES: usize = 20;
+
+/// Machine-readable classification for a pre-flight validation failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreflightErrorCode {
+    SourceNotFound,
+    SourceNotDirectory,
+    TargetAlreadyExists,
+    ProtectedSystemPath,
+    SelfOrAppDataPath,
+    SourceIsReparsePoint,
+    NestedReparsePoint,
+    CloudPlaceholderDetected,
+    NestedParentChildPath,
+    SourceNotNtfs,
+    TargetNotFixedDrive,
+    SameVolumeNotAllowed,
+    InsufficientDiskSpace,
+    InspectionError,
+}
+
+/// Single blocking issue recorded in a [`PreflightReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightIssue {
+    pub code: PreflightErrorCode,
+    pub path: Option<String>,
+    pub message: String,
+}
+
+/// Complete structured pre-flight report returned prior to migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub passed: bool,
+    pub source_path: String,
+    pub target_path: String,
+    pub source_bytes: u64,
+    pub source_files: u64,
+    pub target_free_bytes: Option<u64>,
+    pub required_free_bytes: u64,
+    pub issues: Vec<PreflightIssue>,
+}
+
+/// Returns `true` if Windows file attributes indicate a cloud-backed placeholder (e.g. OneDrive
+/// Files On-Demand) that must not be migrated blindly.
+pub fn has_cloud_placeholder_attributes(file_attributes: u32) -> bool {
+    const CLOUD_MASK: u32 = FILE_ATTRIBUTE_OFFLINE_FLAG
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG;
+    (file_attributes & CLOUD_MASK) != 0
+}
+
+/// Runs all Layer 1 static safety red-line checks without modifying the filesystem.
+pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
+    let source_display = clean_display_path(&request.source_path);
+    let target_display = clean_display_path(&request.target_path);
+    let mut issues = Vec::new();
+
+    // 1. System / high-risk / self / AppData path checks on both source and target.
+    check_protected_path(
+        &request.source_path,
+        "source",
+        &request.app_data_dir,
+        &mut issues,
+    );
+    check_protected_path(
+        &request.target_path,
+        "target",
+        &request.app_data_dir,
+        &mut issues,
+    );
+
+    // 2. Parent-child nesting prohibition.
+    if path_is_same_or_descendant(&request.source_path, &request.target_path)
+        || path_is_same_or_descendant(&request.target_path, &request.source_path)
+    {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::NestedParentChildPath,
+            path: Some(target_display.clone()),
+            message: format!(
+                "source ({source_display}) and target ({target_display}) cannot be identical or parent/child paths"
+            ),
+        });
+    }
+
+    // 3. Target must NOT exist yet (never overwrite an existing directory or file).
+    let target_fs = to_fs_path(&request.target_path);
+    match fs::symlink_metadata(&target_fs) {
+        Ok(_) => issues.push(PreflightIssue {
+            code: PreflightErrorCode::TargetAlreadyExists,
+            path: Some(target_display.clone()),
+            message: format!("target path already exists and will not be overwritten: {target_display}"),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => issues.push(PreflightIssue {
+            code: PreflightErrorCode::InspectionError,
+            path: Some(target_display.clone()),
+            message: format!("failed to inspect target path {target_display}: {err}"),
+        }),
+    }
+
+    // 4. Source existence, directory type, and top-level reparse-point check.
+    let source_fs = to_fs_path(&request.source_path);
+    let mut source_can_scan = false;
+    match fs::symlink_metadata(&source_fs) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::SourceIsReparsePoint,
+                    path: Some(source_display.clone()),
+                    message: format!(
+                        "source path is already a symlink, junction, or reparse point: {source_display}"
+                    ),
+                });
+            } else if !meta.is_dir() {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::SourceNotDirectory,
+                    path: Some(source_display.clone()),
+                    message: format!("source path is not a directory: {source_display}"),
+                });
+            } else {
+                source_can_scan = true;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::SourceNotFound,
+                path: Some(source_display.clone()),
+                message: format!("source directory does not exist: {source_display}"),
+            });
+        }
+        Err(err) => {
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(source_display.clone()),
+                message: format!("failed to inspect source directory {source_display}: {err}"),
+            });
+        }
+    }
+
+    // 5. Recursive non-following source pre-scan (size, file count, nested reparse & cloud placeholders).
+    // Never crawl protected system roots (e.g. C:\, C:\Windows) or AppData/self directories.
+    let source_blocked_early = issues.iter().any(|issue| {
+        matches!(
+            issue.code,
+            PreflightErrorCode::ProtectedSystemPath | PreflightErrorCode::SelfOrAppDataPath
+        )
+    });
+    let (source_files, source_bytes) = if source_can_scan && !source_blocked_early {
+        scan_source_tree_readonly(&source_fs, &mut issues)
+    } else {
+        (0, 0)
+    };
+
+    // 6. Volume filesystem, drive type, cross-volume, and destination free-space checks.
+    let required_free_bytes = request.options.required_free_bytes(source_bytes);
+    let target_free_bytes = check_volumes_and_space(
+        &request.source_path,
+        &request.target_path,
+        required_free_bytes,
+        &request.options,
+        &mut issues,
+    );
+
+    PreflightReport {
+        passed: issues.is_empty(),
+        source_path: source_display,
+        target_path: target_display,
+        source_bytes,
+        source_files,
+        target_free_bytes,
+        required_free_bytes,
+        issues,
+    }
+}
+
+/// Scans `root_fs` iteratively without following symlinks/junctions, counting regular files & bytes
+/// and reporting nested reparse points or Windows cloud placeholders.
+pub(crate) fn scan_source_tree_readonly(
+    root_fs: &Path,
+    issues: &mut Vec<PreflightIssue>,
+) -> (u64, u64) {
+    let mut stack = vec![root_fs.to_path_buf()];
+    let mut file_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut nested_issue_count = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::InspectionError,
+                    path: Some(clean_display_path(&dir)),
+                    message: format!(
+                        "failed to read directory {} during preflight scan: {err}",
+                        clean_display_path(&dir)
+                    ),
+                });
+                continue;
+            }
+        };
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::InspectionError,
+                        path: Some(clean_display_path(&dir)),
+                        message: format!(
+                            "failed to read directory entry in {}: {err}",
+                            clean_display_path(&dir)
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            let child_fs = to_fs_path(&entry.path());
+            let child_display = clean_display_path(&child_fs);
+            let meta = match fs::symlink_metadata(&child_fs) {
+                Ok(m) => m,
+                Err(err) => {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::InspectionError,
+                        path: Some(child_display.clone()),
+                        message: format!("failed to inspect {child_display}: {err}"),
+                    });
+                    continue;
+                }
+            };
+
+            if is_symlink_or_reparse(&meta) {
+                if nested_issue_count < MAX_NESTED_ISSUES {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::NestedReparsePoint,
+                        path: Some(child_display.clone()),
+                        message: format!(
+                            "nested symlink, junction, or reparse point is not allowed inside source: {child_display}"
+                        ),
+                    });
+                    nested_issue_count += 1;
+                }
+                continue;
+            }
+
+            if metadata_is_cloud_placeholder(&meta) {
+                if nested_issue_count < MAX_NESTED_ISSUES {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::CloudPlaceholderDetected,
+                        path: Some(child_display.clone()),
+                        message: format!(
+                            "cloud-synced placeholder file/directory detected (OneDrive/cloud recall attribute): {child_display}"
+                        ),
+                    });
+                    nested_issue_count += 1;
+                }
+                continue;
+            }
+
+            if meta.is_dir() {
+                stack.push(child_fs);
+            } else if meta.is_file() {
+                file_count = file_count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    (file_count, total_bytes)
+}
+
+fn metadata_is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        has_cloud_placeholder_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn check_protected_path(
+    path: &Path,
+    role: &str,
+    app_data_dir: &Path,
+    issues: &mut Vec<PreflightIssue>,
+) {
+    let display = clean_display_path(path);
+
+    if is_protected_system_path(path) {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::ProtectedSystemPath,
+            path: Some(display.clone()),
+            message: format!(
+                "{role} path points to a protected system or volume-root directory: {display}"
+            ),
+        });
+    }
+
+    if !app_data_dir.as_os_str().is_empty()
+        && (path_is_same_or_descendant(path, app_data_dir)
+            || path_is_same_or_descendant(app_data_dir, path))
+    {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::SelfOrAppDataPath,
+            path: Some(display.clone()),
+            message: format!(
+                "{role} path overlaps with RepoSlim AppData directory ({}): {display}",
+                clean_display_path(app_data_dir)
+            ),
+        });
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if !exe_dir.as_os_str().is_empty()
+                && (path_is_same_or_descendant(path, exe_dir)
+                    || path_is_same_or_descendant(exe_dir, path))
+            {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::SelfOrAppDataPath,
+                    path: Some(display),
+                    message: format!(
+                        "{role} path overlaps with current executable directory ({})",
+                        clean_display_path(exe_dir)
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Checks whether `path` is a volume root, protected OS directory, or blocked system container.
+pub(crate) fn is_protected_system_path(path: &Path) -> bool {
+    let raw = strip_verbatim_prefix(path).to_string_lossy().to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let unified = trimmed.replace('/', r"\");
+    let lower = unified.to_ascii_lowercase();
+
+    // Volume roots: `C:\`, `C:`, `/`
+    if lower == "/" || lower == r"\" {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &lower[2..];
+        let trimmed_rest = rest.trim_matches('\\');
+        if trimmed_rest.is_empty() {
+            return true;
+        }
+
+        // Exact top-level container directories that must never be migrated as a whole.
+        if matches!(
+            trimmed_rest,
+            "program files" | "program files (x86)" | "programdata" | "users"
+        ) {
+            return true;
+        }
+
+        // Entirely forbidden Windows system subtrees (exact match or any descendant).
+        const FORBIDDEN_SUBTREES: &[&str] = &[
+            "windows",
+            r"programdata\microsoft",
+            r"program files\windowsapps",
+            "system volume information",
+            "$recycle.bin",
+        ];
+        for forbidden in FORBIDDEN_SUBTREES {
+            if trimmed_rest == *forbidden
+                || trimmed_rest
+                    .strip_prefix(forbidden)
+                    .is_some_and(|tail| tail.starts_with('\\'))
+            {
+                return true;
+            }
+        }
+
+        // Block any path segment named `WindowsApps` regardless of drive or nesting.
+        if trimmed_rest.split('\\').any(|seg| seg == "windowsapps") {
+            return true;
+        }
+    }
+
+    // Unix / macOS system paths (exact match or descendant), checked cross-platform.
+    let slash_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let slash_trimmed = slash_lower.trim_end_matches('/');
+    const UNIX_FORBIDDEN: &[&str] = &[
+        "/system",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/library",
+        "/private/etc",
+    ];
+    for forbidden in UNIX_FORBIDDEN {
+        if slash_trimmed == *forbidden
+            || slash_trimmed
+                .strip_prefix(forbidden)
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return true;
+        }
+    }
+
+    // User home root itself must never be migrated.
+    if let Some(home) = detect_user_home_dir() {
+        if normalize_comparable_path(path) == normalize_comparable_path(&home) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn detect_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Finds the nearest existing directory ancestor of `path` (used to query free space / volume
+/// info for a destination path that does not yet exist).
+#[cfg(windows)]
+pub(crate) fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let clean = strip_verbatim_prefix(path);
+    let mut cur = clean.as_path();
+    loop {
+        let fs_cur = to_fs_path(cur);
+        if let Ok(meta) = fs::symlink_metadata(&fs_cur) {
+            if meta.is_dir() {
+                return Some(cur.to_path_buf());
+            }
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// Queries available free bytes on the volume containing `path` (or its nearest existing ancestor).
+pub(crate) fn query_available_free_bytes(
+    path: &Path,
+    override_for_test: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if let Some(v) = override_for_test {
+        return Ok(Some(v));
+    }
+    #[cfg(windows)]
+    {
+        let existing = nearest_existing_dir(path).ok_or_else(|| {
+            format!(
+                "unable to locate an existing ancestor directory for {}",
+                clean_display_path(path)
+            )
+        })?;
+        windows_volume::disk_free_bytes(&existing).map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn check_volumes_and_space(
+    source_path: &Path,
+    target_path: &Path,
+    required_free_bytes: u64,
+    options: &MigrationOptions,
+    issues: &mut Vec<PreflightIssue>,
+) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let source_vol = windows_volume::volume_root(source_path);
+        let target_anchor = nearest_existing_dir(target_path);
+        let target_vol = target_anchor
+            .as_deref()
+            .and_then(|p| windows_volume::volume_root(p).ok())
+            .or_else(|| windows_volume::fallback_drive_root(target_path));
+
+        if let Ok(ref src_root) = source_vol {
+            match windows_volume::filesystem_name(src_root) {
+                Ok(fs_name) if fs_name.eq_ignore_ascii_case("NTFS") => {}
+                Ok(fs_name) => {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::SourceNotNtfs,
+                        path: Some(clean_display_path(source_path)),
+                        message: format!(
+                            "source volume {src_root} uses {fs_name}; NTFS is required for directory junctions"
+                        ),
+                    });
+                }
+                Err(err) => {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::InspectionError,
+                        path: Some(clean_display_path(source_path)),
+                        message: format!("failed to query source volume filesystem: {err}"),
+                    });
+                }
+            }
+        }
+
+        if let Some(ref dst_root) = target_vol {
+            if !windows_volume::is_fixed_drive(dst_root) {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::TargetNotFixedDrive,
+                    path: Some(clean_display_path(target_path)),
+                    message: format!(
+                        "target volume {dst_root} is not a local fixed drive (DRIVE_FIXED required)"
+                    ),
+                });
+            }
+        } else {
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::TargetNotFixedDrive,
+                path: Some(clean_display_path(target_path)),
+                message: format!(
+                    "unable to determine local fixed drive for target path {}",
+                    clean_display_path(target_path)
+                ),
+            });
+        }
+
+        if !options.allow_same_volume_for_test {
+            if let (Ok(ref src_root), Some(ref dst_root)) = (&source_vol, &target_vol) {
+                if src_root.eq_ignore_ascii_case(dst_root) {
+                    issues.push(PreflightIssue {
+                        code: PreflightErrorCode::SameVolumeNotAllowed,
+                        path: Some(clean_display_path(target_path)),
+                        message: format!(
+                            "source and target reside on the same volume ({src_root}); cross-volume target is required"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = source_path;
+    }
+
+    let free_bytes = match query_available_free_bytes(
+        target_path,
+        options.override_target_free_bytes_for_test,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(clean_display_path(target_path)),
+                message: err,
+            });
+            None
+        }
+    };
+
+    if let Some(avail) = free_bytes {
+        if avail < required_free_bytes {
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::InsufficientDiskSpace,
+                path: Some(clean_display_path(target_path)),
+                message: format!(
+                    "insufficient free space on target volume: available {avail} bytes, required {required_free_bytes} bytes"
+                ),
+            });
+        }
+    }
+
+    free_bytes
+}
+
+#[cfg(windows)]
+mod windows_volume {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+
+    use crate::rules::strip_verbatim_prefix;
+
+    const DRIVE_FIXED: u32 = 3;
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_wide_null(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    pub(super) fn fallback_drive_root(path: &Path) -> Option<String> {
+        let clean = strip_verbatim_prefix(path).to_string_lossy().to_string();
+        let b = clean.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let letter = (b[0] as char).to_ascii_uppercase();
+            return Some(format!(r"{letter}:\"));
+        }
+        None
+    }
+
+    pub(super) fn volume_root(path: &Path) -> Result<String, String> {
+        let clean = strip_verbatim_prefix(path);
+        let wide_in = to_wide_null(clean.as_os_str());
+        let mut buf = vec![0u16; 260];
+        let ok = unsafe {
+            GetVolumePathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if ok != 0 {
+            let root = from_wide_null(&buf);
+            if !root.is_empty() {
+                return Ok(root);
+            }
+        }
+        fallback_drive_root(path)
+            .ok_or_else(|| format!("GetVolumePathNameW failed for {}", clean.display()))
+    }
+
+    pub(super) fn filesystem_name(volume_root: &str) -> Result<String, String> {
+        let wide_root = to_wide_null(OsStr::new(volume_root));
+        let mut fs_name_buf = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name_buf.as_mut_ptr(),
+                fs_name_buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "GetVolumeInformationW failed for {volume_root}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(from_wide_null(&fs_name_buf))
+    }
+
+    pub(super) fn is_fixed_drive(volume_root: &str) -> bool {
+        let wide_root = to_wide_null(OsStr::new(volume_root));
+        let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+        drive_type == DRIVE_FIXED
+    }
+
+    pub(super) fn disk_free_bytes(existing_dir: &Path) -> Result<u64, String> {
+        let clean = strip_verbatim_prefix(existing_dir);
+        let wide_dir = to_wide_null(clean.as_os_str());
+        let mut free_available = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide_dir.as_ptr(),
+                &mut free_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "GetDiskFreeSpaceExW failed for {}: {}",
+                clean.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(free_available)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_options() -> MigrationOptions {
+        MigrationOptions {
+            allow_same_volume_for_test: true,
+            extra_free_space_margin_bytes: 1024,
+            ..MigrationOptions::default()
+        }
+    }
+
+    #[test]
+    fn cloud_placeholder_attribute_bitmask_detects_all_three_flags() {
+        assert!(!has_cloud_placeholder_attributes(0));
+        assert!(has_cloud_placeholder_attributes(FILE_ATTRIBUTE_OFFLINE_FLAG));
+        assert!(has_cloud_placeholder_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
+        ));
+        assert!(has_cloud_placeholder_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
+    }
+
+    #[test]
+    fn blocks_protected_system_paths_and_volume_roots() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let dst = tmp.path().join("dst");
+
+        for blocked in [
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\ProgramData\Microsoft\Windows",
+            r"C:\Program Files\WindowsApps\Foo",
+            r"D:\System Volume Information",
+            r"C:\$Recycle.Bin",
+            "/System/Library",
+            "/usr/local",
+        ] {
+            let req = MigrationRequest {
+                app_name: "Blocked".to_string(),
+                source_path: PathBuf::from(blocked),
+                target_path: dst.clone(),
+                app_data_dir: app_data.clone(),
+                options: test_options(),
+            };
+            let report = run_preflight(&req);
+            assert!(!report.passed, "expected {blocked} to fail preflight");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == PreflightErrorCode::ProtectedSystemPath),
+                "expected ProtectedSystemPath for {blocked}, got {:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_appdata_and_current_exe_directory() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        fs::create_dir_all(&app_data).unwrap();
+        let dst = tmp.path().join("dst");
+
+        let req_appdata = MigrationRequest {
+            app_name: "AppData".to_string(),
+            source_path: app_data.clone(),
+            target_path: dst.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+        let report_appdata = run_preflight(&req_appdata);
+        assert!(!report_appdata.passed);
+        assert!(report_appdata
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::SelfOrAppDataPath));
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let req_exe = MigrationRequest {
+                    app_name: "SelfExe".to_string(),
+                    source_path: exe_dir.to_path_buf(),
+                    target_path: dst,
+                    app_data_dir: app_data,
+                    options: test_options(),
+                };
+                let report_exe = run_preflight(&req_exe);
+                assert!(!report_exe.passed);
+                assert!(report_exe
+                    .issues
+                    .iter()
+                    .any(|i| i.code == PreflightErrorCode::SelfOrAppDataPath));
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_existing_target_parent_child_nesting_and_insufficient_space() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let src = tmp.path().join("app_src");
+        let existing_dst = tmp.path().join("app_dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&existing_dst).unwrap();
+        fs::write(src.join("data.bin"), vec![42u8; 4096]).unwrap();
+
+        // Target already exists.
+        let report_exists = run_preflight(&MigrationRequest {
+            app_name: "Exists".to_string(),
+            source_path: src.clone(),
+            target_path: existing_dst,
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        });
+        assert!(!report_exists.passed);
+        assert!(report_exists
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::TargetAlreadyExists));
+
+        // Target nested inside source.
+        let report_nested = run_preflight(&MigrationRequest {
+            app_name: "Nested".to_string(),
+            source_path: src.clone(),
+            target_path: src.join("sub_target"),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        });
+        assert!(!report_nested.passed);
+        assert!(report_nested
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::NestedParentChildPath));
+
+        // Insufficient disk space (deterministic via override + huge margin).
+        let mut tight_opts = test_options();
+        tight_opts.override_target_free_bytes_for_test = Some(128);
+        let report_space = run_preflight(&MigrationRequest {
+            app_name: "LowSpace".to_string(),
+            source_path: src,
+            target_path: tmp.path().join("fresh_dst"),
+            app_data_dir: app_data,
+            options: tight_opts,
+        });
+        assert!(!report_space.passed);
+        assert!(report_space
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::InsufficientDiskSpace));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocks_source_junction_and_nested_junction_on_windows() {
+        use crate::migrator::create_junction;
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let real_target = tmp.path().join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::write(real_target.join("a.txt"), b"hello").unwrap();
+
+        // Source itself is a junction.
+        let src_junction = tmp.path().join("src_junction");
+        create_junction(&real_target, &src_junction).unwrap();
+
+        let report_top = run_preflight(&MigrationRequest {
+            app_name: "TopJunction".to_string(),
+            source_path: src_junction.clone(),
+            target_path: tmp.path().join("dst_1"),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        });
+        assert!(!report_top.passed);
+        assert!(report_top
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::SourceIsReparsePoint));
+
+        // Nested junction inside source directory.
+        let src_with_nested = tmp.path().join("src_with_nested");
+        fs::create_dir_all(&src_with_nested).unwrap();
+        let nested_link = src_with_nested.join("inner_link");
+        create_junction(&real_target, &nested_link).unwrap();
+
+        let report_nested = run_preflight(&MigrationRequest {
+            app_name: "NestedJunction".to_string(),
+            source_path: src_with_nested,
+            target_path: tmp.path().join("dst_2"),
+            app_data_dir: app_data,
+            options: test_options(),
+        });
+        assert!(!report_nested.passed);
+        let nested_issue = report_nested
+            .issues
+            .iter()
+            .find(|i| i.code == PreflightErrorCode::NestedReparsePoint)
+            .expect("expected NestedReparsePoint issue");
+        assert!(nested_issue
+            .path
+            .as_deref()
+            .unwrap_or_default()
+            .contains("inner_link"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_source_symlink_and_nested_symlink_on_unix() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let real_target = tmp.path().join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+
+        let src_link = tmp.path().join("src_link");
+        symlink(&real_target, &src_link).unwrap();
+        let report_top = run_preflight(&MigrationRequest {
+            app_name: "TopLink".to_string(),
+            source_path: src_link,
+            target_path: tmp.path().join("dst_1"),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        });
+        assert!(report_top
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::SourceIsReparsePoint));
+
+        let src_nested = tmp.path().join("src_nested");
+        fs::create_dir_all(&src_nested).unwrap();
+        symlink(&real_target, src_nested.join("inner_link")).unwrap();
+        let report_nested = run_preflight(&MigrationRequest {
+            app_name: "NestedLink".to_string(),
+            source_path: src_nested,
+            target_path: tmp.path().join("dst_2"),
+            app_data_dir: app_data,
+            options: test_options(),
+        });
+        assert!(report_nested
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::NestedReparsePoint));
+    }
+}

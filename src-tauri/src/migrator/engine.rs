@@ -1,0 +1,1274 @@
+//! Layers 3 & 5 transactional migration and lossless restore state machine.
+//!
+//! Guarantees:
+//! - WAL journal written atomically before every stage transition (`Copying -> Verifying -> Swapping -> Cleaning`).
+//! - Cooperative cancellation via `&AtomicBool` with complete staging & journal rollback.
+//! - Live post-copy verification of file counts, total bytes, and source modification timestamps.
+//! - Atomic rename swap + NTFS junction creation with short retries and automatic rollback on failure.
+//! - Equal-grade transactional restore that never touches target contents until the restored copy is verified.
+
+#[cfg(windows)]
+use std::fs::{self, File};
+#[cfg(windows)]
+use std::io::{Read, Write};
+use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::migrator::journal::{load_migrations, read_journal};
+#[cfg(windows)]
+use crate::migrator::journal::{
+    remove_journal, remove_migration_record, upsert_migration_record, write_journal_atomic,
+    JournalStage, MigrationJournal,
+};
+use crate::migrator::preflight::run_preflight;
+#[cfg(windows)]
+use crate::migrator::preflight::{
+    query_available_free_bytes, scan_source_tree_readonly, PreflightErrorCode, PreflightIssue,
+    PreflightReport,
+};
+use crate::migrator::{
+    clean_display_path, MigrationLock, MigrationOptions, MigrationPhase, MigrationProgress,
+    MigrationRecord, MigrationRequest, MigratorError, GLOBAL_MIGRATION_LOCK,
+};
+#[cfg(windows)]
+use crate::migrator::{
+    append_path_suffix, create_junction, current_unix_ms, is_valid_junction_to, next_tx_id,
+    remove_dir_all_safe, remove_junction_only, retry_io, BACKUP_DIR_SUFFIX, RESTORE_DIR_SUFFIX,
+    STAGING_DIR_SUFFIX,
+};
+#[cfg(windows)]
+use crate::rules::{is_symlink_or_reparse, to_fs_path};
+
+#[cfg(windows)]
+const COPY_CHUNK_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const PROGRESS_BYTE_INTERVAL: u64 = 4 * 1024 * 1024;
+
+/// Request payload for Layer 5 lossless transactional restore.
+#[derive(Debug, Clone)]
+pub struct RestoreRequest {
+    /// Identifier of the persisted [`MigrationRecord`] in `migrations.json`.
+    pub record_id: String,
+    /// RepoSlim AppData directory hosting `migration_journal.json` and `migrations.json`.
+    pub app_data_dir: PathBuf,
+    /// Free-space margin and retry options.
+    pub options: MigrationOptions,
+}
+
+/// Summary returned after a migrated directory has been losslessly restored to its original path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReport {
+    pub record: MigrationRecord,
+    pub restored_files: u64,
+    pub restored_bytes: u64,
+}
+
+#[cfg(test)]
+pub(crate) type AfterCopyHook = Box<dyn Fn(&Path, &Path) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct EngineHooks {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub after_copy_before_verify: Option<AfterCopyHook>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fail_junction_create: bool,
+}
+
+#[cfg(not(test))]
+pub(crate) struct EngineHooks;
+
+impl EngineHooks {
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        Self::default()
+    }
+
+    #[cfg(not(test))]
+    pub(crate) const fn noop() -> Self {
+        Self
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+struct TreeStats {
+    files: u64,
+    bytes: u64,
+}
+
+/// Executes a full transactional cross-volume directory migration using the process-wide lock.
+pub fn migrate_directory<F>(
+    request: &MigrationRequest,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<MigrationRecord, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    migrate_directory_internal(
+        request,
+        cancel_flag,
+        on_progress,
+        &GLOBAL_MIGRATION_LOCK,
+        &EngineHooks::noop(),
+    )
+}
+
+pub(crate) fn migrate_directory_internal<F>(
+    request: &MigrationRequest,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+    lock: &MigrationLock,
+    hooks: &EngineHooks,
+) -> Result<MigrationRecord, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let _guard = lock.try_acquire()?;
+
+    // Refuse to start a new transaction if an unresolved crash journal exists.
+    if let Some(existing) = read_journal(&request.app_data_dir)? {
+        return Err(MigratorError::JournalError(format!(
+            "incomplete migration journal found (tx_id={}, stage={:?}); run crash recovery first",
+            existing.tx_id, existing.stage
+        )));
+    }
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Preflight,
+        copied_bytes: 0,
+        total_bytes: 0,
+        copied_files: 0,
+        total_files: 0,
+        current_file: clean_display_path(&request.source_path),
+    });
+
+    let preflight = run_preflight(request);
+    if !preflight.passed {
+        return Err(MigratorError::PreflightFailed(preflight));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (cancel_flag, hooks);
+        return Err(MigratorError::UnsupportedPlatform(
+            "NTFS junction migration is only supported on Windows".to_string(),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        execute_migration_windows(request, &preflight, cancel_flag, &mut on_progress, hooks)
+    }
+}
+
+#[cfg(windows)]
+fn execute_migration_windows<F>(
+    request: &MigrationRequest,
+    preflight: &PreflightReport,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+    hooks: &EngineHooks,
+) -> Result<MigrationRecord, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let tx_id = next_tx_id();
+    let started_at_sys = SystemTime::now();
+    let started_at_ms = current_unix_ms();
+
+    let source = &request.source_path;
+    let target = &request.target_path;
+    let staging = append_path_suffix(target, STAGING_DIR_SUFFIX);
+    let backup = append_path_suffix(source, BACKUP_DIR_SUFFIX);
+
+    let mut journal = MigrationJournal {
+        tx_id: tx_id.clone(),
+        app_name: request.app_name.clone(),
+        source_path: clean_display_path(source),
+        target_path: clean_display_path(target),
+        staging_path: clean_display_path(&staging),
+        backup_path: clean_display_path(&backup),
+        stage: JournalStage::Copying,
+        started_at: started_at_ms,
+        total_files: preflight.source_files,
+        total_bytes: preflight.source_bytes,
+    };
+
+    // Stage 1: Copying -> isolated `<target>.__reposlim_staging__`.
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    if let Some(target_parent) = target.parent() {
+        if !target_parent.as_os_str().is_empty() {
+            fs::create_dir_all(to_fs_path(target_parent)).map_err(|err| MigratorError::Io {
+                context: format!(
+                    "failed to create target parent directory {}",
+                    clean_display_path(target_parent)
+                ),
+                message: err.to_string(),
+            })?;
+        }
+    }
+
+    // Ensure no stale staging leftover exists before copy begins.
+    let _ = remove_dir_all_safe(&staging, 3, 100);
+
+    let copy_result = copy_tree_cancellable(
+        source,
+        &staging,
+        preflight.source_files,
+        preflight.source_bytes,
+        MigrationPhase::Copying,
+        cancel_flag,
+        on_progress,
+    );
+
+    if let Err(err) = copy_result {
+        let _ = remove_dir_all_safe(&staging, 5, 150);
+        let _ = remove_journal(&request.app_data_dir);
+        return Err(err);
+    }
+
+    #[cfg(test)]
+    if let Some(ref hook) = hooks.after_copy_before_verify {
+        hook(source, &staging);
+    }
+
+    // Stage 2: Verifying -> exact file/byte match + source unmodified since copy started.
+    journal.stage = JournalStage::Verifying;
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = remove_dir_all_safe(&staging, 5, 150);
+        let _ = remove_journal(&request.app_data_dir);
+        return Err(MigratorError::Cancelled);
+    }
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Verifying,
+        copied_bytes: preflight.source_bytes,
+        total_bytes: preflight.source_bytes,
+        copied_files: preflight.source_files,
+        total_files: preflight.source_files,
+        current_file: clean_display_path(source),
+    });
+
+    let verified_stats = match verify_copy_and_source_integrity(source, &staging, started_at_sys) {
+        Ok(stats) => stats,
+        Err(err) => {
+            let _ = remove_dir_all_safe(&staging, 5, 150);
+            let _ = remove_journal(&request.app_data_dir);
+            return Err(err);
+        }
+    };
+
+    journal.total_files = verified_stats.files;
+    journal.total_bytes = verified_stats.bytes;
+
+    // Stage 3: Swapping -> atomic rename + NTFS junction + readability verification.
+    journal.stage = JournalStage::Swapping;
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Swapping,
+        copied_bytes: verified_stats.bytes,
+        total_bytes: verified_stats.bytes,
+        copied_files: verified_stats.files,
+        total_files: verified_stats.files,
+        current_file: clean_display_path(source),
+    });
+
+    let retries = request.options.swap_retry_count;
+    let delay_ms = request.options.swap_retry_delay_ms;
+    let source_fs = to_fs_path(source);
+    let target_fs = to_fs_path(target);
+    let staging_fs = to_fs_path(&staging);
+    let backup_fs = to_fs_path(&backup);
+
+    // 3a. Rename staging -> target.
+    if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&staging_fs, &target_fs)) {
+        let _ = remove_dir_all_safe(&staging, 5, 150);
+        let _ = remove_journal(&request.app_data_dir);
+        return Err(MigratorError::SwapFailed {
+            stage: "rename_staging_to_target".to_string(),
+            reason: err.to_string(),
+            rolled_back: true,
+            rollback_error: None,
+        });
+    }
+
+    // 3b. Atomically rename source -> source.__reposlim_bak__ (OS handle-lock gate).
+    if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&source_fs, &backup_fs)) {
+        let _ = remove_dir_all_safe(target, 5, 150);
+        let _ = remove_journal(&request.app_data_dir);
+        return Err(MigratorError::SwapFailed {
+            stage: "rename_source_to_backup".to_string(),
+            reason: format!("source directory is locked or busy: {err}"),
+            rolled_back: true,
+            rollback_error: None,
+        });
+    }
+
+    // 3c. Create NTFS Junction at `<source>` pointing to `<target>`.
+    let junction_res = create_junction_with_hook(target, source, retries, delay_ms, hooks);
+    if let Err(err) = junction_res {
+        let (rolled_back, rollback_error) =
+            rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
+        if rolled_back {
+            let _ = remove_journal(&request.app_data_dir);
+        }
+        return Err(MigratorError::SwapFailed {
+            stage: "create_junction".to_string(),
+            reason: err.to_string(),
+            rolled_back,
+            rollback_error,
+        });
+    }
+
+    // 3d. Verify `<source>` junction opens cleanly and points to readable `<target>`.
+    if let Err(reason) = verify_live_junction(source, target) {
+        let (rolled_back, rollback_error) =
+            rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
+        if rolled_back {
+            let _ = remove_journal(&request.app_data_dir);
+        }
+        return Err(MigratorError::SwapFailed {
+            stage: "verify_junction".to_string(),
+            reason,
+            rolled_back,
+            rollback_error,
+        });
+    }
+
+    // Stage 4: Cleaning -> persist ledger FIRST, then delete backup, then clear journal.
+    journal.stage = JournalStage::Cleaning;
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Cleaning,
+        copied_bytes: verified_stats.bytes,
+        total_bytes: verified_stats.bytes,
+        copied_files: verified_stats.files,
+        total_files: verified_stats.files,
+        current_file: clean_display_path(&backup),
+    });
+
+    let record = MigrationRecord {
+        id: tx_id,
+        app_name: request.app_name.clone(),
+        source_path: clean_display_path(source),
+        target_path: clean_display_path(target),
+        total_bytes: verified_stats.bytes,
+        total_files: verified_stats.files,
+        migrated_at: current_unix_ms(),
+    };
+    upsert_migration_record(&request.app_data_dir, record.clone())?;
+
+    remove_dir_all_safe(&backup, retries, delay_ms).map_err(|err| MigratorError::Io {
+        context: format!(
+            "migration succeeded and was recorded, but failed to clean backup {}",
+            clean_display_path(&backup)
+        ),
+        message: err,
+    })?;
+
+    remove_journal(&request.app_data_dir)?;
+    Ok(record)
+}
+
+#[cfg(windows)]
+fn create_junction_with_hook(
+    target: &Path,
+    link: &Path,
+    retries: usize,
+    delay_ms: u64,
+    hooks: &EngineHooks,
+) -> Result<(), MigratorError> {
+    #[cfg(test)]
+    if hooks.fail_junction_create {
+        return Err(MigratorError::Io {
+            context: "injected junction creation failure".to_string(),
+            message: "simulated DeviceIoControl failure".to_string(),
+        });
+    }
+    #[cfg(not(test))]
+    let _ = hooks;
+
+    let attempts = retries.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match create_junction(target, link) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < attempts && delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| MigratorError::Io {
+        context: "create_junction".to_string(),
+        message: "unknown junction creation failure".to_string(),
+    }))
+}
+
+#[cfg(windows)]
+fn verify_live_junction(source: &Path, target: &Path) -> Result<(), String> {
+    match is_valid_junction_to(source, target) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "junction at {} does not resolve to {}",
+                clean_display_path(source),
+                clean_display_path(target)
+            ));
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+
+    fs::read_dir(to_fs_path(source))
+        .map_err(|err| format!("unable to open junction directory {}: {err}", clean_display_path(source)))?;
+    fs::read_dir(to_fs_path(target))
+        .map_err(|err| format!("unable to open target directory {}: {err}", clean_display_path(target)))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rollback_after_source_renamed(
+    source: &Path,
+    backup: &Path,
+    target: &Path,
+    retries: usize,
+    delay_ms: u64,
+) -> (bool, Option<String>) {
+    // 1. Remove any partial junction/reparse point at source (never touches target contents).
+    if let Ok(meta) = fs::symlink_metadata(to_fs_path(source)) {
+        if is_symlink_or_reparse(&meta) {
+            if let Err(err) = remove_junction_only(source) {
+                return (
+                    false,
+                    Some(format!("failed to remove partial junction during rollback: {err}")),
+                );
+            }
+        }
+    }
+
+    // 2. Atomically restore `<source>.__reposlim_bak__` -> `<source>`.
+    let backup_fs = to_fs_path(backup);
+    let source_fs = to_fs_path(source);
+    if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&backup_fs, &source_fs)) {
+        return (
+            false,
+            Some(format!(
+                "failed to rename backup {} back to {}: {err}",
+                clean_display_path(backup),
+                clean_display_path(source)
+            )),
+        );
+    }
+
+    // 3. Only after original source is safely restored, clean up the copied `<target>`.
+    let _ = remove_dir_all_safe(target, retries, delay_ms);
+    (true, None)
+}
+
+/// Layer 5 equal-grade transactional lossless restore using the process-wide lock.
+pub fn restore_migrated_dir<F>(
+    request: &RestoreRequest,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<RestoreReport, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    restore_migrated_dir_internal(request, cancel_flag, on_progress, &GLOBAL_MIGRATION_LOCK)
+}
+
+pub(crate) fn restore_migrated_dir_internal<F>(
+    request: &RestoreRequest,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+    lock: &MigrationLock,
+) -> Result<RestoreReport, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let _guard = lock.try_acquire()?;
+
+    if let Some(existing) = read_journal(&request.app_data_dir)? {
+        return Err(MigratorError::JournalError(format!(
+            "incomplete migration journal found (tx_id={}); run crash recovery before restoring",
+            existing.tx_id
+        )));
+    }
+
+    let records = load_migrations(&request.app_data_dir)?;
+    let record = records
+        .into_iter()
+        .find(|r| r.id == request.record_id)
+        .ok_or_else(|| MigratorError::RecordNotFound(request.record_id.clone()))?;
+
+    #[cfg(not(windows))]
+    {
+        let _ = (cancel_flag, &mut on_progress, record);
+        return Err(MigratorError::UnsupportedPlatform(
+            "NTFS junction restore is only supported on Windows".to_string(),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        execute_restore_windows(request, record, cancel_flag, &mut on_progress)
+    }
+}
+
+#[cfg(windows)]
+fn execute_restore_windows<F>(
+    request: &RestoreRequest,
+    record: MigrationRecord,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<RestoreReport, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let source = PathBuf::from(&record.source_path);
+    let target = PathBuf::from(&record.target_path);
+    let restore_staging = append_path_suffix(&source, RESTORE_DIR_SUFFIX);
+
+    // 1. Validate source is currently a valid junction pointing to target, and target exists.
+    if !is_valid_junction_to(&source, &target)? {
+        return Err(MigratorError::RestoreFailed {
+            stage: "validate_junction".to_string(),
+            reason: format!(
+                "{} is not an active NTFS junction pointing to {}",
+                record.source_path, record.target_path
+            ),
+        });
+    }
+
+    let target_fs = to_fs_path(&target);
+    let target_meta = fs::symlink_metadata(&target_fs).map_err(|err| MigratorError::RestoreFailed {
+        stage: "validate_target".to_string(),
+        reason: format!("target directory {} is inaccessible: {err}", record.target_path),
+    })?;
+    if !target_meta.is_dir() || is_symlink_or_reparse(&target_meta) {
+        return Err(MigratorError::RestoreFailed {
+            stage: "validate_target".to_string(),
+            reason: format!(
+                "target path {} is not a real non-reparse directory",
+                record.target_path
+            ),
+        });
+    }
+
+    // 2. Pre-scan target without following links and verify free space on source volume.
+    let mut scan_issues: Vec<PreflightIssue> = Vec::new();
+    let (target_files, target_bytes) = scan_source_tree_readonly(&target_fs, &mut scan_issues);
+    if !scan_issues.is_empty() {
+        return Err(MigratorError::PreflightFailed(PreflightReport {
+            passed: false,
+            source_path: record.target_path.clone(),
+            target_path: record.source_path.clone(),
+            source_bytes: target_bytes,
+            source_files: target_files,
+            target_free_bytes: None,
+            required_free_bytes: request.options.required_free_bytes(target_bytes),
+            issues: scan_issues,
+        }));
+    }
+
+    let required_bytes = request.options.required_free_bytes(target_bytes);
+    let source_parent = source.parent().unwrap_or(&source);
+    let source_free = query_available_free_bytes(
+        source_parent,
+        request.options.override_target_free_bytes_for_test,
+    )
+    .map_err(|err| MigratorError::RestoreFailed {
+        stage: "check_source_space".to_string(),
+        reason: err,
+    })?;
+
+    if let Some(avail) = source_free {
+        if avail < required_bytes {
+            return Err(MigratorError::PreflightFailed(PreflightReport {
+                passed: false,
+                source_path: record.target_path.clone(),
+                target_path: record.source_path.clone(),
+                source_bytes: target_bytes,
+                source_files: target_files,
+                target_free_bytes: Some(avail),
+                required_free_bytes: required_bytes,
+                issues: vec![PreflightIssue {
+                    code: PreflightErrorCode::InsufficientDiskSpace,
+                    path: Some(record.source_path.clone()),
+                    message: format!(
+                        "insufficient free space on source volume for restore: available {avail} bytes, required {required_bytes} bytes"
+                    ),
+                }],
+            }));
+        }
+    }
+
+    // 3. Copy `<target>` -> `<source>.__reposlim_restore__` with progress & cancellation.
+    let _ = remove_dir_all_safe(&restore_staging, 3, 100);
+    if let Err(err) = copy_tree_cancellable(
+        &target,
+        &restore_staging,
+        target_files,
+        target_bytes,
+        MigrationPhase::Restoring,
+        cancel_flag,
+        on_progress,
+    ) {
+        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        return Err(err);
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        return Err(MigratorError::Cancelled);
+    }
+
+    // 4. Verify restored copy matches `<target>` file count and byte size exactly.
+    let live_target = scan_tree_stats(&target, None)?;
+    let live_restore = scan_tree_stats(&restore_staging, None)?;
+    if live_target.files != live_restore.files || live_target.bytes != live_restore.bytes {
+        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        return Err(MigratorError::VerificationFailed {
+            expected_files: live_target.files,
+            actual_files: live_restore.files,
+            expected_bytes: live_target.bytes,
+            actual_bytes: live_restore.bytes,
+        });
+    }
+
+    let retries = request.options.swap_retry_count;
+    let delay_ms = request.options.swap_retry_delay_ms;
+
+    // 5. Remove ONLY the junction at `<source>` (never penetrates `<target>`).
+    remove_junction_only(&source)?;
+
+    // 6. Atomically rename `<source>.__reposlim_restore__` -> `<source>`.
+    let restore_fs = to_fs_path(&restore_staging);
+    let source_fs = to_fs_path(&source);
+    if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&restore_fs, &source_fs)) {
+        // Emergency fallback: recreate original junction so the application keeps working.
+        let _ = create_junction(&target, &source);
+        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        return Err(MigratorError::RestoreFailed {
+            stage: "rename_restore_to_source".to_string(),
+            reason: format!("failed to rename restored directory into place: {err}"),
+        });
+    }
+
+    // 7. Verify `<source>` is a readable real directory.
+    let restored_meta =
+        fs::symlink_metadata(&source_fs).map_err(|err| MigratorError::RestoreFailed {
+            stage: "verify_restored_source".to_string(),
+            reason: format!("failed to inspect restored directory: {err}"),
+        })?;
+    if !restored_meta.is_dir() || is_symlink_or_reparse(&restored_meta) {
+        return Err(MigratorError::RestoreFailed {
+            stage: "verify_restored_source".to_string(),
+            reason: "restored path is not a regular directory".to_string(),
+        });
+    }
+    fs::read_dir(&source_fs).map_err(|err| MigratorError::RestoreFailed {
+        stage: "verify_restored_source".to_string(),
+        reason: format!("restored directory is not readable: {err}"),
+    })?;
+
+    // 8. Remove entry from `migrations.json` FIRST, then delete `<target>`.
+    let _ = remove_migration_record(&request.app_data_dir, &record.id)?;
+
+    remove_dir_all_safe(&target, retries, delay_ms).map_err(|err| MigratorError::RestoreFailed {
+        stage: "cleanup_target".to_string(),
+        reason: format!(
+            "source directory was restored and ledger updated, but cleaning {} failed: {err}",
+            record.target_path
+        ),
+    })?;
+
+    Ok(RestoreReport {
+        record,
+        restored_files: live_restore.files,
+        restored_bytes: live_restore.bytes,
+    })
+}
+
+#[cfg(windows)]
+fn copy_tree_cancellable<F>(
+    src_root: &Path,
+    dst_root: &Path,
+    total_files: u64,
+    total_bytes: u64,
+    phase: MigrationPhase,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<TreeStats, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let src_root_fs = to_fs_path(src_root);
+    let dst_root_fs = to_fs_path(dst_root);
+    fs::create_dir_all(&dst_root_fs).map_err(|err| MigratorError::Io {
+        context: format!("failed to create staging root {}", clean_display_path(dst_root)),
+        message: err.to_string(),
+    })?;
+
+    let mut stack = vec![(src_root_fs, dst_root_fs)];
+    let mut copied_files = 0u64;
+    let mut copied_bytes = 0u64;
+    let mut bytes_since_progress = 0u64;
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(MigratorError::Cancelled);
+        }
+
+        let entries = fs::read_dir(&src_dir).map_err(|err| MigratorError::Io {
+            context: format!("failed to read source directory {}", clean_display_path(&src_dir)),
+            message: err.to_string(),
+        })?;
+
+        for entry_res in entries {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(MigratorError::Cancelled);
+            }
+
+            let entry = entry_res.map_err(|err| MigratorError::Io {
+                context: format!("failed to iterate {}", clean_display_path(&src_dir)),
+                message: err.to_string(),
+            })?;
+
+            let src_child = to_fs_path(&entry.path());
+            let dst_child = to_fs_path(&dst_dir.join(entry.file_name()));
+            let meta = fs::symlink_metadata(&src_child).map_err(|err| MigratorError::Io {
+                context: format!("failed to inspect {}", clean_display_path(&src_child)),
+                message: err.to_string(),
+            })?;
+
+            if is_symlink_or_reparse(&meta) {
+                return Err(MigratorError::Io {
+                    context: format!(
+                        "unexpected symlink or reparse point encountered during copy: {}",
+                        clean_display_path(&src_child)
+                    ),
+                    message: "refusing to follow reparse point".to_string(),
+                });
+            }
+
+            if meta.is_dir() {
+                fs::create_dir_all(&dst_child).map_err(|err| MigratorError::Io {
+                    context: format!(
+                        "failed to create destination directory {}",
+                        clean_display_path(&dst_child)
+                    ),
+                    message: err.to_string(),
+                })?;
+                stack.push((src_child, dst_child));
+            } else if meta.is_file() {
+                let mut reader = File::open(&src_child).map_err(|err| MigratorError::Io {
+                    context: format!("failed to open source file {}", clean_display_path(&src_child)),
+                    message: err.to_string(),
+                })?;
+                let mut writer = File::create(&dst_child).map_err(|err| MigratorError::Io {
+                    context: format!(
+                        "failed to create destination file {}",
+                        clean_display_path(&dst_child)
+                    ),
+                    message: err.to_string(),
+                })?;
+
+                let file_display = clean_display_path(&src_child);
+                loop {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        drop(writer);
+                        return Err(MigratorError::Cancelled);
+                    }
+                    let n = reader.read(&mut buf).map_err(|err| MigratorError::Io {
+                        context: format!("failed to read {file_display}"),
+                        message: err.to_string(),
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n]).map_err(|err| MigratorError::Io {
+                        context: format!("failed to write {}", clean_display_path(&dst_child)),
+                        message: err.to_string(),
+                    })?;
+                    copied_bytes = copied_bytes.saturating_add(n as u64);
+                    bytes_since_progress = bytes_since_progress.saturating_add(n as u64);
+                    if bytes_since_progress >= PROGRESS_BYTE_INTERVAL {
+                        bytes_since_progress = 0;
+                        on_progress(MigrationProgress {
+                            phase,
+                            copied_bytes,
+                            total_bytes,
+                            copied_files,
+                            total_files,
+                            current_file: file_display.clone(),
+                        });
+                    }
+                }
+
+                drop(writer);
+                // Preserve read-only permission after closing the file handle.
+                let src_perms = meta.permissions();
+                if src_perms.readonly() {
+                    let _ = fs::set_permissions(&dst_child, src_perms);
+                }
+
+                copied_files = copied_files.saturating_add(1);
+                on_progress(MigrationProgress {
+                    phase,
+                    copied_bytes,
+                    total_bytes,
+                    copied_files,
+                    total_files,
+                    current_file: file_display,
+                });
+            }
+        }
+    }
+
+    Ok(TreeStats {
+        files: copied_files,
+        bytes: copied_bytes,
+    })
+}
+
+#[cfg(windows)]
+fn verify_copy_and_source_integrity(
+    source: &Path,
+    staging: &Path,
+    started_at: SystemTime,
+) -> Result<TreeStats, MigratorError> {
+    let source_stats = scan_tree_stats(source, Some(started_at))?;
+    let staging_stats = scan_tree_stats(staging, None)?;
+
+    if source_stats.files != staging_stats.files || source_stats.bytes != staging_stats.bytes {
+        return Err(MigratorError::VerificationFailed {
+            expected_files: source_stats.files,
+            actual_files: staging_stats.files,
+            expected_bytes: source_stats.bytes,
+            actual_bytes: staging_stats.bytes,
+        });
+    }
+
+    Ok(staging_stats)
+}
+
+#[cfg(windows)]
+fn scan_tree_stats(
+    root: &Path,
+    reject_modified_after: Option<SystemTime>,
+) -> Result<TreeStats, MigratorError> {
+    let root_fs = to_fs_path(root);
+    if let Some(cutoff) = reject_modified_after {
+        if let Ok(root_meta) = fs::symlink_metadata(&root_fs) {
+            if let Ok(modified) = root_meta.modified() {
+                if modified > cutoff {
+                    return Err(MigratorError::SourceModifiedDuringCopy {
+                        path: clean_display_path(&root_fs),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut stack = vec![root_fs];
+    let mut stats = TreeStats::default();
+
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| MigratorError::Io {
+            context: format!("failed to read directory {} during verify", clean_display_path(&dir)),
+            message: err.to_string(),
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| MigratorError::Io {
+                context: format!("failed to iterate {} during verify", clean_display_path(&dir)),
+                message: err.to_string(),
+            })?;
+            let child_fs = to_fs_path(&entry.path());
+            let meta = fs::symlink_metadata(&child_fs).map_err(|err| MigratorError::Io {
+                context: format!("failed to inspect {} during verify", clean_display_path(&child_fs)),
+                message: err.to_string(),
+            })?;
+
+            if let Some(cutoff) = reject_modified_after {
+                if let Ok(modified) = meta.modified() {
+                    if modified > cutoff {
+                        return Err(MigratorError::SourceModifiedDuringCopy {
+                            path: clean_display_path(&child_fs),
+                        });
+                    }
+                }
+            }
+
+            if is_symlink_or_reparse(&meta) {
+                return Err(MigratorError::Io {
+                    context: format!(
+                        "reparse point found during verification: {}",
+                        clean_display_path(&child_fs)
+                    ),
+                    message: "reparse points are forbidden".to_string(),
+                });
+            }
+
+            if meta.is_dir() {
+                stack.push(child_fs);
+            } else if meta.is_file() {
+                stats.files = stats.files.saturating_add(1);
+                stats.bytes = stats.bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    use tempfile::TempDir;
+
+    #[cfg(windows)]
+    use crate::migrator::journal::{inspect_migration_health, MigrationHealthStatus};
+
+    #[cfg(windows)]
+    fn test_options() -> MigrationOptions {
+        MigrationOptions {
+            allow_same_volume_for_test: true,
+            extra_free_space_margin_bytes: 1024,
+            swap_retry_count: 3,
+            swap_retry_delay_ms: 50,
+            ..MigrationOptions::default()
+        }
+    }
+
+    #[cfg(windows)]
+    fn seed_sample_app(dir: &Path) {
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("assets/nested/empty_dir")).unwrap();
+        fs::write(dir.join("bin/app.exe"), b"MZ-binary-payload-1234567890").unwrap();
+        fs::write(dir.join("assets/nested/config.json"), b"{\"version\":1}").unwrap();
+
+        // Include a read-only file to verify preservation & safe backup cleanup.
+        let ro_path = dir.join("assets/readonly.lock");
+        fs::write(&ro_path, b"readonly-content-verified").unwrap();
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms).unwrap();
+    }
+
+    #[test]
+    fn migration_lock_rejects_concurrent_acquisition_and_releases_on_drop() {
+        let lock = MigrationLock::new();
+        assert!(!lock.is_locked());
+
+        let guard = lock.try_acquire().expect("first acquire should succeed");
+        assert!(lock.is_locked());
+        assert!(matches!(lock.try_acquire(), Err(MigratorError::Busy)));
+
+        drop(guard);
+        assert!(!lock.is_locked());
+        assert!(lock.try_acquire().is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_migration_returns_unsupported_platform_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("MyApp");
+        let target = tmp.path().join("Migrated/MyApp");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("file.txt"), b"hello").unwrap();
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let req = MigrationRequest {
+            app_name: "MyApp".to_string(),
+            source_path: source,
+            target_path: target,
+            app_data_dir: app_data,
+            options: MigrationOptions {
+                allow_same_volume_for_test: true,
+                extra_free_space_margin_bytes: 1024,
+                ..MigrationOptions::default()
+            },
+        };
+
+        let err = migrate_directory_internal(&req, &cancel, |_| {}, &lock, &EngineHooks::noop())
+            .expect_err("non-Windows should return UnsupportedPlatform");
+        assert!(matches!(err, MigratorError::UnsupportedPlatform(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_forward_migration_and_lossless_restore_roundtrip_on_windows() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("MyApp");
+        let target = tmp.path().join("Migrated/MyApp");
+        seed_sample_app(&source);
+
+        // Give file timestamps a small margin before transaction start.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let mut phases_seen = Vec::new();
+
+        let req = MigrationRequest {
+            app_name: "MyApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+
+        let record = migrate_directory_internal(
+            &req,
+            &cancel,
+            |p| phases_seen.push(p.phase),
+            &lock,
+            &EngineHooks::default(),
+        )
+        .expect("forward migration should succeed");
+
+        assert_eq!(record.total_files, 3);
+        assert!(phases_seen.contains(&MigrationPhase::Copying));
+        assert!(phases_seen.contains(&MigrationPhase::Verifying));
+        assert!(phases_seen.contains(&MigrationPhase::Swapping));
+        assert!(phases_seen.contains(&MigrationPhase::Cleaning));
+
+        // Verify source is now an NTFS Junction pointing to target and all files (incl. readonly) read back.
+        assert!(is_valid_junction_to(&source, &target).unwrap());
+        assert_eq!(
+            fs::read(source.join("bin/app.exe")).unwrap(),
+            b"MZ-binary-payload-1234567890"
+        );
+        assert_eq!(
+            fs::read(source.join("assets/nested/config.json")).unwrap(),
+            b"{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read(source.join("assets/readonly.lock")).unwrap(),
+            b"readonly-content-verified"
+        );
+        assert!(source.join("assets/nested/empty_dir").is_dir());
+
+        // Backup, staging, and WAL journal must be cleaned; ledger persisted and healthy.
+        assert!(!append_path_suffix(&source, BACKUP_DIR_SUFFIX).exists());
+        assert!(!append_path_suffix(&target, STAGING_DIR_SUFFIX).exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+
+        let ledger = load_migrations(&app_data).unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].id, record.id);
+
+        let health = inspect_migration_health(&app_data).unwrap();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].status, MigrationHealthStatus::Healthy);
+
+        // Now execute Layer 5 one-click lossless restore.
+        let restore_req = RestoreRequest {
+            record_id: record.id.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+        let mut restore_events = 0usize;
+        let restore_report = restore_migrated_dir_internal(
+            &restore_req,
+            &cancel,
+            |_| restore_events += 1,
+            &lock,
+        )
+        .expect("lossless restore should succeed");
+
+        assert_eq!(restore_report.restored_files, 3);
+        assert!(restore_events > 0);
+
+        // Source is once again a real non-reparse directory; content matches byte-for-byte; target & ledger cleared.
+        let restored_meta = fs::symlink_metadata(&source).unwrap();
+        assert!(restored_meta.is_dir());
+        assert!(!is_symlink_or_reparse(&restored_meta));
+        assert!(!target.exists());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        assert_eq!(
+            fs::read(source.join("bin/app.exe")).unwrap(),
+            b"MZ-binary-payload-1234567890"
+        );
+        assert_eq!(
+            fs::read(source.join("assets/nested/config.json")).unwrap(),
+            b"{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read(source.join("assets/readonly.lock")).unwrap(),
+            b"readonly-content-verified"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_mid_copy_leaves_source_intact_and_cleans_staging_and_journal() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("CancelApp");
+        let target = tmp.path().join("Migrated/CancelApp");
+        seed_sample_app(&source);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+
+        let req = MigrationRequest {
+            app_name: "CancelApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+
+        let err = migrate_directory_internal(
+            &req,
+            &cancel,
+            |p| {
+                if p.phase == MigrationPhase::Copying && p.copied_files >= 1 {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+            &lock,
+            &EngineHooks::default(),
+        )
+        .expect_err("migration should abort on cancel");
+
+        assert!(matches!(err, MigratorError::Cancelled));
+        let src_meta = fs::symlink_metadata(&source).unwrap();
+        assert!(src_meta.is_dir() && !is_symlink_or_reparse(&src_meta));
+        assert!(!append_path_suffix(&target, STAGING_DIR_SUFFIX).exists());
+        assert!(!target.exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        assert_eq!(
+            fs::read(source.join("bin/app.exe")).unwrap(),
+            b"MZ-binary-payload-1234567890"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_source_modification_during_copy_and_rolls_back_staging() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("LiveWriteApp");
+        let target = tmp.path().join("Migrated/LiveWriteApp");
+        seed_sample_app(&source);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let hooks = EngineHooks {
+            after_copy_before_verify: Some(Box::new(|src, _stg| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                fs::write(src.join("bin/runtime_new.log"), b"app wrote during copy").unwrap();
+            })),
+            fail_junction_create: false,
+        };
+
+        let req = MigrationRequest {
+            app_name: "LiveWriteApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+
+        let err = migrate_directory_internal(&req, &cancel, |_| {}, &lock, &hooks)
+            .expect_err("verification should catch live writes to source");
+
+        assert!(matches!(
+            err,
+            MigratorError::SourceModifiedDuringCopy { .. }
+        ));
+        assert!(!append_path_suffix(&target, STAGING_DIR_SUFFIX).exists());
+        assert!(!target.exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+        assert_eq!(
+            fs::read(source.join("bin/runtime_new.log")).unwrap(),
+            b"app wrote during copy"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapping_junction_failure_automatically_rolls_back_backup_to_source() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("RollbackApp");
+        let target = tmp.path().join("Migrated/RollbackApp");
+        seed_sample_app(&source);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let hooks = EngineHooks {
+            after_copy_before_verify: None,
+            fail_junction_create: true,
+        };
+
+        let req = MigrationRequest {
+            app_name: "RollbackApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+
+        let err = migrate_directory_internal(&req, &cancel, |_| {}, &lock, &hooks)
+            .expect_err("injected junction error must fail swap");
+
+        assert!(matches!(
+            err,
+            MigratorError::SwapFailed {
+                rolled_back: true,
+                rollback_error: None,
+                ..
+            }
+        ));
+
+        // Original source directory must be restored atomically with zero data loss.
+        let src_meta = fs::symlink_metadata(&source).unwrap();
+        assert!(src_meta.is_dir() && !is_symlink_or_reparse(&src_meta));
+        assert!(!append_path_suffix(&source, BACKUP_DIR_SUFFIX).exists());
+        assert!(!target.exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        assert_eq!(
+            fs::read(source.join("bin/app.exe")).unwrap(),
+            b"MZ-binary-payload-1234567890"
+        );
+        assert_eq!(
+            fs::read(source.join("assets/readonly.lock")).unwrap(),
+            b"readonly-content-verified"
+        );
+    }
+}
