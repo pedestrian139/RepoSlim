@@ -146,6 +146,30 @@ pub struct AuditLogEntry {
     pub error_msg: Option<String>,
 }
 
+/// A single direct child directory returned by `list_subdirectories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntryInfo {
+    /// Directory display name (or drive label like `"D:"`).
+    pub name: String,
+    /// Normalized absolute directory path (no `\\?\` verbatim prefix).
+    pub path: String,
+}
+
+/// Lightweight directory listing response returned by `list_subdirectories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirBrowseResult {
+    /// Resolved directory path (empty string when returning OS root locations).
+    pub resolved_path: String,
+    /// Detected user home directory when available (used for `~` abbreviation).
+    pub home_dir: Option<String>,
+    /// Direct non-hidden subdirectories sorted case-insensitively (capped at 200).
+    pub entries: Vec<DirEntryInfo>,
+    /// True when the directory contained more than 200 eligible subdirectories.
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

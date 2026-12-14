@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod cleaner;
 pub mod commands;
+pub mod fs_browser;
 pub mod models;
 pub mod rules;
 pub mod scanner;
@@ -24,11 +25,13 @@ pub fn run() {
         .manage(scanner::v05::ScanSessionState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
-            commands::scan_directory,
             commands::v05::scan_workspace,
             commands::v05::clean_items,
             commands::v05::get_audit_logs,
             commands::v05::get_runtime_os,
+            commands::v05::list_subdirectories,
+            commands::v05::resolve_existing_dir,
+            commands::v05::open_in_file_manager,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

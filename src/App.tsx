@@ -13,7 +13,9 @@ const KEEP_RELEASE_KEY = 'reposlim.keepRustRelease';
 const DARK_QUERY = '(prefers-color-scheme: dark)';
 
 export default function App() {
-  const [os, setOs] = useState<RuntimeOS>('windows');
+  const [os, setOs] = useState<RuntimeOS>(() =>
+    typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? 'macos' : 'windows',
+  );
   const [view, setView] = useState<ViewKey>('scan');
   const [theme, setTheme] = useState<Theme>(() => (window.matchMedia(DARK_QUERY).matches ? 'dark' : 'light'));
   const [manualTheme, setManualTheme] = useState(false);

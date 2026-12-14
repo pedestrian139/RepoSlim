@@ -153,6 +153,18 @@ export interface AuditLogEntry {
   errorMsg: string | null;
 }
 
+export interface DirEntryInfo {
+  name: string;
+  path: string;
+}
+
+export interface DirBrowseResult {
+  resolvedPath: string;
+  homeDir: string | null;
+  entries: DirEntryInfo[];
+  truncated: boolean;
+}
+
 /**
  * Frozen v0.5 Beta Tauri command contract map.
  */
@@ -172,5 +184,13 @@ export interface TauriCommandsV05 {
   get_runtime_os: {
     args: Record<string, never>;
     returns: RuntimeOS;
+  };
+  list_subdirectories: {
+    args: { path?: string | null };
+    returns: DirBrowseResult;
+  };
+  open_in_file_manager: {
+    args: { path: string };
+    returns: void;
   };
 }

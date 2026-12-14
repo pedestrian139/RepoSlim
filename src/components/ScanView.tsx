@@ -1,6 +1,14 @@
 import { useCallback, useMemo, useState } from 'react';
 import { ArrowDownWideNarrow, FolderSearch, Layers, LoaderCircle, Sparkles } from 'lucide-react';
-import { formatBytes, pathKey, toErrorMessage } from '../lib/format';
+import { formatBytes, pathKey, stripExtendedPrefix, toErrorMessage } from '../lib/format';
+import {
+  clearPathHistory,
+  loadPathHistory,
+  normalizeHistoryPath,
+  pushHistoryItem,
+  removeHistoryItem,
+  savePathHistory,
+} from '../lib/pathHistory';
 import { cleanItems, scanWorkspace } from '../lib/tauri';
 import type { CleanMode, CleanReport, ProjectGroup, ScanResult, SlimItem } from '../types/contract';
 import { ActionBar } from './ActionBar';
@@ -41,8 +49,10 @@ type Props = {
 
 export function ScanView({ keepRustRelease, onCleaned }: Props) {
   const [path, setPath] = useState(() => localStorage.getItem(LAST_PATH_KEY) ?? '');
+  const [history, setHistory] = useState<string[]>(() => loadPathHistory());
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -83,18 +93,32 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
     });
   }, []);
 
-  async function scan() {
-    const p = path.trim();
-    if (!p || scanning) return;
+  async function scan(overridePath?: string) {
+    const raw = (overridePath ?? path).trim();
+    if (!raw || scanning) return;
+    if (overridePath !== undefined) setPath(raw);
     setScanning(true);
     setScanError(null);
+    setActionError(null);
     setReport(null);
     try {
-      const r = await scanWorkspace(p);
+      const r = await scanWorkspace(raw);
       setResult(r);
       setSelected(new Set());
       setExpanded(new Set());
-      localStorage.setItem(LAST_PATH_KEY, p);
+      const resolved =
+        normalizeHistoryPath(stripExtendedPrefix(r.workspacePath || raw)) ||
+        normalizeHistoryPath(raw) ||
+        raw;
+      if (raw.startsWith('~') || overridePath !== undefined) {
+        setPath(resolved);
+      }
+      localStorage.setItem(LAST_PATH_KEY, resolved);
+      setHistory((prev) => {
+        const next = pushHistoryItem(prev, resolved);
+        savePathHistory(next);
+        return next;
+      });
     } catch (e) {
       setResult(null);
       setScanError(toErrorMessage(e));
@@ -102,6 +126,19 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
       setScanning(false);
     }
   }
+
+  const handleRemoveHistory = useCallback((target: string) => {
+    setHistory((prev) => {
+      const next = removeHistoryItem(prev, target);
+      savePathHistory(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    clearPathHistory();
+    setHistory([]);
+  }, []);
 
   function openDryRun(ids: string[]) {
     if (ids.length === 0) return;
@@ -155,7 +192,22 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
           <p className="mt-1 text-sm text-muted">按项目聚合可安全清理的依赖与构建产物</p>
         </header>
 
-        <ScanBar path={path} scanning={scanning} onPathChange={setPath} onScan={() => void scan()} />
+        <ScanBar
+          path={path}
+          scanning={scanning}
+          history={history}
+          onPathChange={setPath}
+          onScan={(overridePath) => void scan(overridePath)}
+          onRemoveHistory={handleRemoveHistory}
+          onClearHistory={handleClearHistory}
+          onError={setActionError}
+        />
+
+        {actionError && (
+          <Notice tone="danger" title="操作失败" onDismiss={() => setActionError(null)}>
+            {actionError}
+          </Notice>
+        )}
 
         {scanError && (
           <Notice tone="danger" title="扫描失败" onDismiss={() => setScanError(null)}>

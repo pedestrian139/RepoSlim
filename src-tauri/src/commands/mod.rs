@@ -1,11 +1,7 @@
 //! Thin Tauri IPC command handlers (`#[tauri::command]`) and DTO serialization.
 //! Contains no core scanning or deletion business logic.
 
-use std::path::Path;
-
-use crate::cleaner::{self, CleanMode, CleanRequestItem, CleanResult};
 use crate::rules::{self, CleanRule};
-use crate::scanner::{self, ScanResult};
 
 /// Returns metadata for all built-in T1 cleaning rules.
 #[tauri::command]
@@ -13,42 +9,16 @@ pub fn get_rules() -> Result<Vec<CleanRule>, String> {
     Ok(rules::default_rules().to_vec())
 }
 
-/// Scans `root_path` on a blocking worker thread so the UI thread is never blocked.
-#[tauri::command]
-pub async fn scan_directory(root_path: String) -> Result<ScanResult, String> {
-    let trimmed = root_path.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Scan directory path cannot be empty.".to_string());
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        scanner::scan_directory(Path::new(&trimmed)).map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|err| format!("Scan task failed: {err}"))?
-}
-
-/// Cleans the requested items on a blocking worker thread after mandatory pre-delete re-verification.
-/// Retained as a legacy v0.1 helper; `#[tauri::command]` moved to `commands::v05::clean_items`
-/// because Tauri exports command macros into the crate root namespace.
-pub async fn clean_items(
-    items: Vec<CleanRequestItem>,
-    mode: CleanMode,
-) -> Result<CleanResult, String> {
-    tauri::async_runtime::spawn_blocking(move || cleaner::clean_items(&items, mode))
-        .await
-        .map_err(|err| format!("Clean task failed: {err}"))
-}
-
 /// Frozen v0.5 Beta Tauri command handlers.
 pub mod v05 {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use tauri::Manager;
 
     use crate::audit::{self, AUDIT_LOG_FILENAME};
     use crate::cleaner::v05 as v05_cleaner;
-    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, ScanResult};
+    use crate::fs_browser;
+    use crate::models::{AuditLogEntry, CleanReport, CleanRequest, DirBrowseResult, ScanResult};
     use crate::scanner::v05::{self as v05_scanner, ScanSessionState};
 
     /// Scans `path` and returns project-aggregated cleanable items while refreshing session state.
@@ -62,9 +32,17 @@ pub mod v05 {
             return Err("Scan workspace path cannot be empty.".to_string());
         }
 
+        let target_path = if trimmed == "~"
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with(r"~\")
+        {
+            fs_browser::resolve_user_path(&trimmed)?
+        } else {
+            PathBuf::from(&trimmed)
+        };
+
         let (result, cached_targets) = tauri::async_runtime::spawn_blocking(move || {
-            v05_scanner::scan_workspace_with_cache(Path::new(&trimmed))
-                .map_err(|err| err.to_string())
+            v05_scanner::scan_workspace_with_cache(&target_path).map_err(|err| err.to_string())
         })
         .await
         .map_err(|err| format!("Workspace scan task failed: {err}"))??;
@@ -119,6 +97,38 @@ pub mod v05 {
             "macos" => "macos".to_string(),
             _ => "linux".to_string(),
         }
+    }
+
+    /// Lists direct subdirectories of `path` (or OS root locations when `path` is empty).
+    #[tauri::command]
+    pub async fn list_subdirectories(path: Option<String>) -> Result<DirBrowseResult, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            fs_browser::list_subdirectories(path.as_deref())
+        })
+        .await
+        .map_err(|err| format!("Directory browse task failed: {err}"))?
+    }
+
+    /// Resolves `path` (with `~` expansion) to itself if it is an existing directory,
+    /// otherwise walks up to the nearest existing ancestor directory.
+    #[tauri::command]
+    pub async fn resolve_existing_dir(path: Option<String>) -> Option<String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            fs_browser::resolve_existing_dir(path.as_deref())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Opens `path` (or nearest ancestor / OS root) in the OS native file manager (Explorer / Finder / xdg-open).
+    #[tauri::command]
+    pub async fn open_in_file_manager(path: Option<String>) -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            fs_browser::open_in_file_manager(path.as_deref())
+        })
+        .await
+        .map_err(|err| format!("Open file manager task failed: {err}"))?
     }
 }
 

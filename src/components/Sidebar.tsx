@@ -29,18 +29,18 @@ function Brand() {
 
 export function Sidebar({ view, theme, isMac, onNavigate, onToggleTheme }: Props) {
   return (
-    <aside className="rs-sidebar flex w-56 shrink-0 flex-col pb-3">
+    <aside className={`rs-sidebar flex shrink-0 flex-col pb-3 ${isMac ? 'w-[220px]' : 'w-56'}`}>
       {/* macOS: empty strip is the traffic-light safe area; Windows: brand sits in the caption row. */}
       <div data-tauri-drag-region className="rs-titlebar flex items-center px-5">
         {!isMac && <Brand />}
       </div>
       {isMac && (
-        <div className="px-5 pb-3">
+        <div className="px-4 pb-3">
           <Brand />
         </div>
       )}
 
-      <nav className="mt-2 flex flex-col gap-0.5 px-3" aria-label="主导航">
+      <nav className={`mt-2 flex flex-col px-3 ${isMac ? 'gap-[5px]' : 'gap-0.5'}`} aria-label="主导航">
         {NAV.map(({ key, label, Icon }) => (
           <button
             key={key}

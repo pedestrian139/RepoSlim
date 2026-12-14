@@ -3,12 +3,6 @@
  */
 export type {
   AnchorSpec,
-  CleanItemResult,
-  CleanMode,
-  CleanRequestItem,
-  CleanResult,
   CleanRule,
   Ecosystem,
-  ScanItem,
-  ScanResult,
 } from './cleaner';
