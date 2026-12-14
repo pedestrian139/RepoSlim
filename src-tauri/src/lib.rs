@@ -25,6 +25,7 @@ pub fn run() {
             Ok(())
         })
         .manage(scanner::v05::ScanSessionState::default())
+        .manage(migrator::MigrationState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
             commands::v05::scan_workspace,
@@ -39,6 +40,18 @@ pub fn run() {
             commands::v05::restore_ignored_projects,
             commands::v05::open_app_data_dir,
             commands::v05::clear_audit_logs,
+            commands::migrator_ipc::list_migration_drives,
+            commands::migrator_ipc::scan_common_migration_targets,
+            commands::migrator_ipc::scan_advanced_migration_targets,
+            commands::migrator_ipc::inspect_custom_migration_target,
+            commands::migrator_ipc::check_migration_locks,
+            commands::migrator_ipc::close_migration_locks,
+            commands::migrator_ipc::run_directory_migration,
+            commands::migrator_ipc::cancel_active_migration,
+            commands::migrator_ipc::list_migrated_records,
+            commands::migrator_ipc::restore_migrated_record,
+            commands::migrator_ipc::remove_orphan_migration_record,
+            commands::migrator_ipc::check_and_recover_migration_journal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

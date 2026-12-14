@@ -473,6 +473,48 @@ pub fn inspect_migration_health(
     Ok(results)
 }
 
+/// Removes an unhealthy (orphan) record from `migrations.json` and optionally unlinks its
+/// dangling NTFS junction at `source_path` without touching any real directory contents.
+pub fn remove_orphan_migration_record(
+    app_data_dir: &Path,
+    record_id: &str,
+    remove_dangling_junction: bool,
+) -> Result<(), MigratorError> {
+    let _guard = GLOBAL_MIGRATION_LOCK.try_acquire()?;
+
+    if let Some(existing) = read_journal(app_data_dir)? {
+        return Err(MigratorError::JournalError(format!(
+            "incomplete migration journal found (tx_id={}); run crash recovery first",
+            existing.tx_id
+        )));
+    }
+
+    let health_items = inspect_migration_health(app_data_dir)?;
+    let Some(entry) = health_items.into_iter().find(|item| item.record.id == record_id) else {
+        return Err(MigratorError::RecordNotFound(record_id.to_string()));
+    };
+
+    if entry.status == MigrationHealthStatus::Healthy {
+        return Err(MigratorError::RestoreFailed {
+            stage: "remove_orphan".to_string(),
+            reason: "该迁移记录状态正常，请使用「一键还原」而非清理孤儿记录".to_string(),
+        });
+    }
+
+    if remove_dangling_junction {
+        let source = PathBuf::from(&entry.record.source_path);
+        let fs_source = to_fs_path(&source);
+        if let Ok(meta) = fs::symlink_metadata(&fs_source) {
+            if is_symlink_or_reparse(&meta) {
+                remove_junction_only(&source)?;
+            }
+        }
+    }
+
+    remove_migration_record(app_data_dir, record_id)?;
+    Ok(())
+}
+
 fn record_from_journal(journal: &MigrationJournal) -> MigrationRecord {
     MigrationRecord {
         id: journal.tx_id.clone(),

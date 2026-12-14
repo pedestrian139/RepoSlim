@@ -7,12 +7,15 @@
 pub mod engine;
 pub mod journal;
 pub mod preflight;
+pub mod process_lock;
+pub mod scanner;
 
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,13 +26,31 @@ use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, strip_verbatim_
 pub use engine::{migrate_directory, restore_migrated_dir, RestoreReport, RestoreRequest};
 pub use journal::{
     inspect_migration_health, load_migrations, read_journal, recover_incomplete_journal,
-    JournalStage, MigrationHealthItem, MigrationHealthStatus, MigrationJournal, RecoveryAction,
-    RecoveryReport, MIGRATIONS_LEDGER_FILENAME, MIGRATION_JOURNAL_FILENAME,
+    remove_orphan_migration_record, JournalStage, MigrationHealthItem,
+    MigrationHealthItem as MigrationHealthEntry, MigrationHealthStatus, MigrationJournal,
+    RecoveryAction, RecoveryReport, RecoveryReport as JournalRecoveryReport,
+    MIGRATIONS_LEDGER_FILENAME, MIGRATION_JOURNAL_FILENAME,
 };
 pub use preflight::{
-    has_cloud_placeholder_attributes, run_preflight, PreflightErrorCode, PreflightIssue,
-    PreflightReport,
+    has_cloud_placeholder_attributes, has_sparse_file_attribute, is_virtual_disk_image_path,
+    run_preflight, PreflightErrorCode, PreflightIssue, PreflightReport,
 };
+pub use process_lock::{
+    close_locking_processes, detect_locking_processes, evaluate_process_close_policy,
+    CloseProcessReport, LockingProcess,
+};
+pub use scanner::{
+    inspect_custom_migration_target, list_available_target_drives,
+    scan_advanced_migration_targets, scan_common_migration_targets, DriveInfo, MigrationCandidate,
+    MigrationCategory, MigrationRiskLevel,
+};
+
+/// Tauri-managed state coordinating migration cancellation and single-flight execution.
+#[derive(Debug, Default)]
+pub struct MigrationState {
+    pub cancel_flag: Arc<AtomicBool>,
+    pub run_mutex: Arc<Mutex<()>>,
+}
 
 /// Default free-space safety buffer added on top of the percentage overhead (512 MiB).
 pub const DEFAULT_EXTRA_FREE_SPACE_MARGIN_BYTES: u64 = 512 * 1024 * 1024;

@@ -240,6 +240,248 @@ pub mod v05 {
     }
 }
 
+/// Software migration (M2) Tauri IPC command handlers & real-time progress event emitter.
+pub mod migrator_ipc {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+
+    use serde::Deserialize;
+    use tauri::{Emitter, Manager};
+
+    use crate::migrator::{
+        self, CloseProcessReport, DriveInfo, JournalRecoveryReport, LockingProcess,
+        MigrationCandidate, MigrationHealthEntry, MigrationOptions, MigrationRecord,
+        MigrationRequest, MigrationState, RestoreRequest,
+    };
+
+    /// Real-time Tauri event channel emitted during forward migration and restore operations.
+    pub const MIGRATION_PROGRESS_EVENT: &str = "migration://progress";
+
+    /// IPC request DTO sent by the frontend for `run_directory_migration`.
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct MigrationCommandRequest {
+        pub app_name: String,
+        pub source_path: String,
+        pub target_path: String,
+    }
+
+    fn resolve_app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+        app.path()
+            .app_data_dir()
+            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))
+    }
+
+    /// Lists all local fixed NTFS drives available as migration targets.
+    #[tauri::command]
+    pub async fn list_migration_drives() -> Result<Vec<DriveInfo>, String> {
+        tauri::async_runtime::spawn_blocking(migrator::list_available_target_drives)
+            .await
+            .map_err(|err| format!("List migration drives task failed: {err}"))?
+    }
+
+    /// Scans common user-facing migration targets (Social apps, `%LOCALAPPDATA%\Programs`, Steam/Epic).
+    #[tauri::command]
+    pub async fn scan_common_migration_targets(
+        app: tauri::AppHandle,
+    ) -> Result<Vec<MigrationCandidate>, String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::scan_common_migration_targets(&app_data_dir)
+        })
+        .await
+        .map_err(|err| format!("Common migration scan task failed: {err}"))?
+    }
+
+    /// Scans advanced migration targets (developer C-drive caches + Win32 Uninstall registry).
+    #[tauri::command]
+    pub async fn scan_advanced_migration_targets(
+        app: tauri::AppHandle,
+    ) -> Result<Vec<MigrationCandidate>, String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::scan_advanced_migration_targets(&app_data_dir)
+        })
+        .await
+        .map_err(|err| format!("Advanced migration scan task failed: {err}"))?
+    }
+
+    /// Audits an arbitrary user-selected local directory for migration eligibility and size.
+    #[tauri::command]
+    pub async fn inspect_custom_migration_target(
+        path: String,
+        app: tauri::AppHandle,
+    ) -> Result<MigrationCandidate, String> {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("请选择有效的本地目录".to_string());
+        }
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::inspect_custom_migration_target(&PathBuf::from(trimmed), &app_data_dir)
+        })
+        .await
+        .map_err(|err| format!("Custom migration inspect task failed: {err}"))?
+    }
+
+    /// Probes processes holding open handles inside `source_path` via Windows Restart Manager.
+    #[tauri::command]
+    pub async fn check_migration_locks(
+        source_path: String,
+    ) -> Result<Vec<LockingProcess>, String> {
+        let trimmed = source_path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("源目录路径不能为空".to_string());
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::detect_locking_processes(&PathBuf::from(trimmed))
+        })
+        .await
+        .map_err(|err| format!("Process lock detection task failed: {err}"))?
+    }
+
+    /// Closes allowed locking processes in two stages (`force == false` graceful `WM_CLOSE`,
+    /// `force == true` explicitly confirmed `TerminateProcess`).
+    #[tauri::command]
+    pub async fn close_migration_locks(
+        pids: Vec<u32>,
+        force: bool,
+    ) -> Result<CloseProcessReport, String> {
+        tauri::async_runtime::spawn_blocking(move || migrator::close_locking_processes(pids, force))
+            .await
+            .map_err(|err| format!("Process close task failed: {err}"))?
+    }
+
+    /// Executes a transactional cross-volume directory migration, emitting `migration://progress`.
+    #[tauri::command]
+    pub async fn run_directory_migration(
+        req: MigrationCommandRequest,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, MigrationState>,
+    ) -> Result<MigrationRecord, String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        let cancel_flag = state.cancel_flag.clone();
+        let run_mutex = state.run_mutex.clone();
+        let app_handle = app.clone();
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let _run_guard = run_mutex
+                .try_lock()
+                .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
+            cancel_flag.store(false, Ordering::SeqCst);
+
+            let internal_req = MigrationRequest {
+                app_name: req.app_name,
+                source_path: PathBuf::from(req.source_path.trim()),
+                target_path: PathBuf::from(req.target_path.trim()),
+                app_data_dir,
+                options: MigrationOptions::default(),
+            };
+
+            migrator::migrate_directory(&internal_req, &cancel_flag, |progress| {
+                let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
+            })
+            .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("Directory migration task failed: {err}"))?
+    }
+
+    /// Signals the active migration or restore transaction to cancel safely at the next checkpoint.
+    #[tauri::command]
+    pub fn cancel_active_migration(state: tauri::State<'_, MigrationState>) -> Result<(), String> {
+        state.cancel_flag.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Lists all persisted migration records along with live junction & target health status.
+    #[tauri::command]
+    pub async fn list_migrated_records(
+        app: tauri::AppHandle,
+    ) -> Result<Vec<MigrationHealthEntry>, String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::inspect_migration_health(&app_data_dir).map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("List migrated records task failed: {err}"))?
+    }
+
+    /// Restores a previously migrated record losslessly back to its original path, emitting
+    /// `migration://progress`.
+    #[tauri::command]
+    pub async fn restore_migrated_record(
+        record_id: String,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, MigrationState>,
+    ) -> Result<(), String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        let cancel_flag = state.cancel_flag.clone();
+        let run_mutex = state.run_mutex.clone();
+        let app_handle = app.clone();
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let _run_guard = run_mutex
+                .try_lock()
+                .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
+            cancel_flag.store(false, Ordering::SeqCst);
+
+            let restore_req = RestoreRequest {
+                record_id,
+                app_data_dir,
+                options: MigrationOptions::default(),
+            };
+
+            migrator::restore_migrated_dir(&restore_req, &cancel_flag, |progress| {
+                let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
+            })
+            .map(|_report| ())
+            .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("Restore migrated record task failed: {err}"))?
+    }
+
+    /// Removes an unhealthy/orphan migration ledger entry and optionally unlinks its dangling junction.
+    #[tauri::command]
+    pub async fn remove_orphan_migration_record(
+        record_id: String,
+        remove_dangling_junction: bool,
+        app: tauri::AppHandle,
+        state: tauri::State<'_, MigrationState>,
+    ) -> Result<(), String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        let run_mutex = state.run_mutex.clone();
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let _run_guard = run_mutex
+                .try_lock()
+                .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
+            migrator::remove_orphan_migration_record(
+                &app_data_dir,
+                &record_id,
+                remove_dangling_junction,
+            )
+            .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("Remove orphan migration record task failed: {err}"))?
+    }
+
+    /// Checks `<AppData>/migration_journal.json` on startup and recovers any crashed transaction.
+    #[tauri::command]
+    pub async fn check_and_recover_migration_journal(
+        app: tauri::AppHandle,
+    ) -> Result<Option<JournalRecoveryReport>, String> {
+        let app_data_dir = resolve_app_data_dir(&app)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            migrator::recover_incomplete_journal(&app_data_dir).map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("Journal recovery task failed: {err}"))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

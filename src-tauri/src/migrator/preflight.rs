@@ -15,6 +15,8 @@ use crate::migrator::{
 };
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
+/// Windows `FILE_ATTRIBUTE_SPARSE_FILE` (`0x00000200`).
+pub const FILE_ATTRIBUTE_SPARSE_FILE_FLAG: u32 = 0x0000_0200;
 /// Windows `FILE_ATTRIBUTE_OFFLINE` (`0x00001000`).
 pub const FILE_ATTRIBUTE_OFFLINE_FLAG: u32 = 0x0000_1000;
 /// Windows `FILE_ATTRIBUTE_RECALL_ON_OPEN` (`0x00040000`).
@@ -26,7 +28,9 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
 const _: () = {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_SPARSE_FILE,
     };
+    assert!(FILE_ATTRIBUTE_SPARSE_FILE_FLAG == FILE_ATTRIBUTE_SPARSE_FILE);
     assert!(FILE_ATTRIBUTE_OFFLINE_FLAG == FILE_ATTRIBUTE_OFFLINE);
     assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG == FILE_ATTRIBUTE_RECALL_ON_OPEN);
     assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
@@ -42,10 +46,12 @@ pub enum PreflightErrorCode {
     SourceNotDirectory,
     TargetAlreadyExists,
     ProtectedSystemPath,
+    CommonContainerPath,
     SelfOrAppDataPath,
     SourceIsReparsePoint,
     NestedReparsePoint,
     CloudPlaceholderDetected,
+    SparseOrVirtualDiskDetected,
     NestedParentChildPath,
     SourceNotNtfs,
     TargetNotFixedDrive,
@@ -84,6 +90,23 @@ pub fn has_cloud_placeholder_attributes(file_attributes: u32) -> bool {
         | FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG;
     (file_attributes & CLOUD_MASK) != 0
+}
+
+/// Returns `true` if Windows file attributes indicate a sparse file (`FILE_ATTRIBUTE_SPARSE_FILE`)
+/// whose naive copy could balloon disk usage on the destination volume.
+pub fn has_sparse_file_attribute(file_attributes: u32) -> bool {
+    (file_attributes & FILE_ATTRIBUTE_SPARSE_FILE_FLAG) != 0
+}
+
+/// Returns `true` when `path` ends with a known virtual disk image extension (`.vhdx`, `.vmdk`, `.vdi`).
+pub fn is_virtual_disk_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("vhdx")
+                || ext.eq_ignore_ascii_case("vmdk")
+                || ext.eq_ignore_ascii_case("vdi")
+        })
 }
 
 /// Runs all Layer 1 static safety red-line checks without modifying the filesystem.
@@ -179,7 +202,9 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
     let source_blocked_early = issues.iter().any(|issue| {
         matches!(
             issue.code,
-            PreflightErrorCode::ProtectedSystemPath | PreflightErrorCode::SelfOrAppDataPath
+            PreflightErrorCode::ProtectedSystemPath
+                | PreflightErrorCode::CommonContainerPath
+                | PreflightErrorCode::SelfOrAppDataPath
         )
     });
     let (source_files, source_bytes) = if source_can_scan && !source_blocked_early {
@@ -298,6 +323,19 @@ pub(crate) fn scan_source_tree_readonly(
             if meta.is_dir() {
                 stack.push(child_fs);
             } else if meta.is_file() {
+                if metadata_is_sparse_file(&meta) || is_virtual_disk_image_path(&child_fs) {
+                    if nested_issue_count < MAX_NESTED_ISSUES {
+                        issues.push(PreflightIssue {
+                            code: PreflightErrorCode::SparseOrVirtualDiskDetected,
+                            path: Some(child_display.clone()),
+                            message: format!(
+                                "检测到稀疏文件或虚拟磁盘镜像（{child_display}），直接搬家可能导致体积膨胀撑爆目标盘，请改用 WSL / Docker / 虚拟机官方迁移方式"
+                            ),
+                        });
+                        nested_issue_count += 1;
+                    }
+                    continue;
+                }
                 file_count = file_count.saturating_add(1);
                 total_bytes = total_bytes.saturating_add(meta.len());
             }
@@ -320,6 +358,19 @@ fn metadata_is_cloud_placeholder(meta: &fs::Metadata) -> bool {
     }
 }
 
+fn metadata_is_sparse_file(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        has_sparse_file_attribute(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn check_protected_path(
     path: &Path,
     role: &str,
@@ -334,6 +385,14 @@ fn check_protected_path(
             path: Some(display.clone()),
             message: format!(
                 "{role} path points to a protected system or volume-root directory: {display}"
+            ),
+        });
+    } else if is_common_container_path(path) {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::CommonContainerPath,
+            path: Some(display.clone()),
+            message: format!(
+                "{role} 目录为系统公共容器目录，禁止整体迁移（请选择其下具体软件子目录）：{display}"
             ),
         });
     }
@@ -394,14 +453,6 @@ pub(crate) fn is_protected_system_path(path: &Path) -> bool {
             return true;
         }
 
-        // Exact top-level container directories that must never be migrated as a whole.
-        if matches!(
-            trimmed_rest,
-            "program files" | "program files (x86)" | "programdata" | "users"
-        ) {
-            return true;
-        }
-
         // Entirely forbidden Windows system subtrees (exact match or any descendant).
         const FORBIDDEN_SUBTREES: &[&str] = &[
             "windows",
@@ -448,10 +499,111 @@ pub(crate) fn is_protected_system_path(path: &Path) -> bool {
         }
     }
 
-    // User home root itself must never be migrated.
+    false
+}
+
+/// Checks whether `path` is a Windows/user common container directory itself (such as
+/// `Program Files`, `AppData\Local`, `Documents`, or `Users\<name>`) that must never be
+/// migrated as a whole, while still permitting specific child application directories beneath it.
+pub(crate) fn is_common_container_path(path: &Path) -> bool {
+    let raw = strip_verbatim_prefix(path).to_string_lossy().to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let unified = trimmed.replace('/', r"\");
+    let lower = unified.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = lower[2..].trim_matches('\\');
+        if !rest.is_empty() {
+            let segs: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+            let is_windows_container = match segs.as_slice() {
+                [single] => matches!(
+                    *single,
+                    "program files"
+                        | "program files (x86)"
+                        | "programdata"
+                        | "users"
+                        | "appdata"
+                        | "documents"
+                        | "desktop"
+                        | "downloads"
+                ),
+                ["users", _username] => true,
+                ["users", _username, folder] => {
+                    matches!(*folder, "appdata" | "documents" | "desktop" | "downloads")
+                }
+                ["users", _username, "appdata", tier] => {
+                    matches!(*tier, "local" | "roaming" | "locallow")
+                }
+                ["users", _username, "appdata", "local", "programs"] => true,
+                ["appdata", tier] => matches!(*tier, "local" | "roaming" | "locallow"),
+                ["appdata", "local", "programs"] => true,
+                _ => false,
+            };
+            if is_windows_container {
+                return true;
+            }
+        }
+    }
+
+    // Unix / macOS user home container patterns (cross-platform safety).
+    let slash_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let slash_trimmed = slash_lower.trim_end_matches('/');
+    let unix_segs: Vec<&str> = slash_trimmed
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if matches!(
+        unix_segs.as_slice(),
+        ["users" | "home", _]
+            | ["users" | "home", _, "documents" | "desktop" | "downloads"]
+    ) {
+        return true;
+    }
+
+    // Dynamic comparison against actual environment container paths (handles redirected profiles).
+    let target_norm = normalize_comparable_path(path);
     if let Some(home) = detect_user_home_dir() {
-        if normalize_comparable_path(path) == normalize_comparable_path(&home) {
+        let home_containers = [
+            home.clone(),
+            home.join("AppData"),
+            home.join("AppData").join("Local"),
+            home.join("AppData").join("Local").join("Programs"),
+            home.join("AppData").join("Roaming"),
+            home.join("Documents"),
+            home.join("Desktop"),
+            home.join("Downloads"),
+        ];
+        if home_containers
+            .iter()
+            .any(|container| normalize_comparable_path(container) == target_norm)
+        {
             return true;
+        }
+    }
+
+    for env_key in [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let env_path = PathBuf::from(val);
+            if normalize_comparable_path(&env_path) == target_norm {
+                return true;
+            }
+            if env_key.eq_ignore_ascii_case("LOCALAPPDATA")
+                && normalize_comparable_path(&env_path.join("Programs")) == target_norm
+            {
+                return true;
+            }
         }
     }
 
@@ -977,5 +1129,89 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == PreflightErrorCode::NestedReparsePoint));
+    }
+
+    #[test]
+    fn blocks_common_container_directories_but_allows_specific_children() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let dst = tmp.path().join("dst");
+
+        for blocked in [
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\AppData",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Local\Programs",
+            r"C:\Users\Alice\AppData\Roaming",
+            r"C:\Users\Alice\Documents",
+            r"C:\Users\Alice\Desktop",
+            r"C:\Users\Alice\Downloads",
+        ] {
+            let report = run_preflight(&MigrationRequest {
+                app_name: "Container".to_string(),
+                source_path: PathBuf::from(blocked),
+                target_path: dst.clone(),
+                app_data_dir: app_data.clone(),
+                options: test_options(),
+            });
+            assert!(!report.passed, "expected container {blocked} to fail preflight");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == PreflightErrorCode::CommonContainerPath),
+                "expected CommonContainerPath for {blocked}, got {:?}",
+                report.issues
+            );
+        }
+
+        // Specific child folders beneath those containers must NOT be flagged as containers.
+        for allowed_child in [
+            r"C:\Program Files\MyApp",
+            r"C:\Users\Alice\AppData\Local\Programs\Cursor",
+            r"C:\Users\Alice\Documents\WeChat Files",
+            r"C:\Users\Alice\.cargo",
+        ] {
+            assert!(
+                !is_common_container_path(Path::new(allowed_child)),
+                "expected child path {allowed_child} not to be treated as common container"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_sparse_attribute_and_virtual_disk_images() {
+        assert!(!has_sparse_file_attribute(0));
+        assert!(has_sparse_file_attribute(FILE_ATTRIBUTE_SPARSE_FILE_FLAG));
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let src = tmp.path().join("wsl_distro");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested").join("ext4.vhdx"), b"fake-vhdx").unwrap();
+        fs::write(src.join("disk.vmdk"), b"fake-vmdk").unwrap();
+        fs::write(src.join("machine.vdi"), b"fake-vdi").unwrap();
+
+        let report = run_preflight(&MigrationRequest {
+            app_name: "WSL".to_string(),
+            source_path: src,
+            target_path: tmp.path().join("dst"),
+            app_data_dir: app_data,
+            options: test_options(),
+        });
+        assert!(!report.passed);
+        let issue = report
+            .issues
+            .iter()
+            .find(|i| i.code == PreflightErrorCode::SparseOrVirtualDiskDetected)
+            .expect("expected SparseOrVirtualDiskDetected issue");
+        assert!(
+            issue.message.contains("官方迁移方式"),
+            "expected official migration guidance, got: {}",
+            issue.message
+        );
     }
 }
