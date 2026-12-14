@@ -52,9 +52,10 @@ const RED_LINES = [
 type Props = {
   keepRustRelease: boolean;
   onKeepRustReleaseChange: (next: boolean) => void;
+  embedded?: boolean;
 };
 
-export function RulesView({ keepRustRelease, onKeepRustReleaseChange }: Props) {
+export function RulesView({ keepRustRelease, onKeepRustReleaseChange, embedded = false }: Props) {
   const [rules, setRules] = useState<RuleRow[]>(FALLBACK_RULES);
 
   useEffect(() => {
@@ -72,11 +73,13 @@ export function RulesView({ keepRustRelease, onKeepRustReleaseChange }: Props) {
   }, []);
 
   return (
-    <div className="rs-page h-full overflow-y-auto">
-      <header className="mb-5">
-        <h1 className="text-xl font-semibold">安全规则</h1>
-        <p className="mt-1 text-sm text-muted">所有清理均受以下规则与红线约束</p>
-      </header>
+    <div className={embedded ? '' : 'rs-page h-full overflow-y-auto'}>
+      {!embedded && (
+        <header className="mb-5">
+          <h1 className="text-xl font-semibold">安全规则</h1>
+          <p className="mt-1 text-sm text-muted">所有清理均受以下规则与红线约束</p>
+        </header>
+      )}
 
       <section className="rs-card flex items-center gap-4 p-5">
         <Lock size={20} className="shrink-0 text-accent" />

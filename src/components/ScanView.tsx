@@ -1,14 +1,8 @@
 import { useCallback, useMemo, useState } from 'react';
 import { ArrowDownWideNarrow, FolderSearch, Layers, LoaderCircle, Sparkles } from 'lucide-react';
 import { formatBytes, pathKey, stripExtendedPrefix, toErrorMessage } from '../lib/format';
-import {
-  clearPathHistory,
-  loadPathHistory,
-  normalizeHistoryPath,
-  pushHistoryItem,
-  removeHistoryItem,
-  savePathHistory,
-} from '../lib/pathHistory';
+import { normalizeHistoryPath } from '../lib/pathHistory';
+import type { AppSettings, DefaultViewMode } from '../lib/settings';
 import { cleanItems, scanWorkspace } from '../lib/tauri';
 import type { CleanMode, CleanReport, ProjectGroup, ScanResult, SlimItem } from '../types/contract';
 import { ActionBar } from './ActionBar';
@@ -20,9 +14,7 @@ import { Segmented } from './Segmented';
 import { SizeList } from './SizeList';
 import { StorageBar } from './StorageBar';
 
-const LAST_PATH_KEY = 'reposlim.lastPath';
-
-type GroupMode = 'project' | 'size';
+type GroupMode = DefaultViewMode;
 type Entry = { item: SlimItem; project: ProjectGroup };
 
 function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
@@ -43,25 +35,39 @@ function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
 }
 
 type Props = {
-  keepRustRelease: boolean;
+  settings: AppSettings;
+  history: string[];
+  onPushHistory: (path: string) => void;
+  onRemoveHistory: (path: string) => void;
+  onClearHistory: () => void;
   onCleaned: () => void;
 };
 
-export function ScanView({ keepRustRelease, onCleaned }: Props) {
-  const [path, setPath] = useState(() => localStorage.getItem(LAST_PATH_KEY) ?? '');
-  const [history, setHistory] = useState<string[]>(() => loadPathHistory());
+export function ScanView({
+  settings,
+  history,
+  onPushHistory,
+  onRemoveHistory,
+  onClearHistory,
+  onCleaned,
+}: Props) {
+  const [path, setPath] = useState(() =>
+    settings.startupPathBehavior === 'last' && history.length > 0 ? history[0] : '',
+  );
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [groupMode, setGroupMode] = useState<GroupMode>('project');
+  const [groupMode, setGroupMode] = useState<GroupMode>(() => settings.defaultViewMode);
   const [mode, setMode] = useState<CleanMode>('recycle');
   const [pending, setPending] = useState<string[] | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanError, setCleanError] = useState<string | null>(null);
   const [report, setReport] = useState<CleanReport | null>(null);
+
+  const { keepRustRelease, inactiveDaysThreshold } = settings;
 
   const index = useMemo(() => {
     const m = new Map<string, Entry>();
@@ -77,8 +83,11 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
   );
 
   const recommendedIds = useMemo(
-    () => (result?.projects ?? []).filter((p) => p.recommendedToClean).flatMap((p) => p.items.map((i) => i.id)),
-    [result],
+    () =>
+      (result?.projects ?? [])
+        .filter((p) => p.sourceActiveDays !== null && p.sourceActiveDays >= inactiveDaysThreshold)
+        .flatMap((p) => p.items.map((i) => i.id)),
+    [result, inactiveDaysThreshold],
   );
   const allRecommendedSelected = recommendedIds.length > 0 && recommendedIds.every((id) => selected.has(id));
 
@@ -113,12 +122,7 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
       if (raw.startsWith('~') || overridePath !== undefined) {
         setPath(resolved);
       }
-      localStorage.setItem(LAST_PATH_KEY, resolved);
-      setHistory((prev) => {
-        const next = pushHistoryItem(prev, resolved);
-        savePathHistory(next);
-        return next;
-      });
+      onPushHistory(resolved);
     } catch (e) {
       setResult(null);
       setScanError(toErrorMessage(e));
@@ -126,19 +130,6 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
       setScanning(false);
     }
   }
-
-  const handleRemoveHistory = useCallback((target: string) => {
-    setHistory((prev) => {
-      const next = removeHistoryItem(prev, target);
-      savePathHistory(next);
-      return next;
-    });
-  }, []);
-
-  const handleClearHistory = useCallback(() => {
-    clearPathHistory();
-    setHistory([]);
-  }, []);
 
   function openDryRun(ids: string[]) {
     if (ids.length === 0) return;
@@ -198,8 +189,8 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
           history={history}
           onPathChange={setPath}
           onScan={(overridePath) => void scan(overridePath)}
-          onRemoveHistory={handleRemoveHistory}
-          onClearHistory={handleClearHistory}
+          onRemoveHistory={onRemoveHistory}
+          onClearHistory={onClearHistory}
           onError={setActionError}
         />
 
@@ -266,11 +257,17 @@ export function ScanView({ keepRustRelease, onCleaned }: Props) {
                 type="button"
                 className="rs-btn"
                 disabled={recommendedIds.length === 0}
-                title={recommendedIds.length === 0 ? '没有 30 天以上未活跃的项目' : undefined}
+                title={
+                  recommendedIds.length === 0
+                    ? `没有 ${inactiveDaysThreshold} 天以上未活跃的项目`
+                    : undefined
+                }
                 onClick={() => toggleItems(recommendedIds, !allRecommendedSelected)}
               >
                 <Sparkles size={14} className="text-accent" />
-                {allRecommendedSelected ? '取消勾选 30 天未活跃' : '智能勾选 30 天未活跃'}
+                {allRecommendedSelected
+                  ? `取消勾选 ${inactiveDaysThreshold} 天未活跃`
+                  : `智能勾选 ${inactiveDaysThreshold} 天未活跃`}
               </button>
               <div className="ml-auto">
                 <Segmented<GroupMode>
