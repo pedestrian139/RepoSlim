@@ -17,6 +17,15 @@ export function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
+export function formatTimestamp(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '—';
+  const ms = ts < 1e12 ? ts * 1000 : ts;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function stripExtendedPrefix(path: string): string {
   if (path.startsWith('\\\\?\\UNC\\')) {
     return `\\\\${path.slice(8)}`;

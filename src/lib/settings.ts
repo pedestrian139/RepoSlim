@@ -7,12 +7,14 @@ export const MAX_INACTIVE_DAYS = 365;
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type StartupPathBehavior = 'last' | 'empty';
 export type DefaultViewMode = 'project' | 'size';
+export type DefaultCleanMode = 'trash' | 'permanent';
 
 export interface AppSettings {
   themeMode: ThemeMode;
   inactiveDaysThreshold: number;
   startupPathBehavior: StartupPathBehavior;
   defaultViewMode: DefaultViewMode;
+  defaultCleanMode: DefaultCleanMode;
   keepRustRelease: boolean;
 }
 
@@ -21,6 +23,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   inactiveDaysThreshold: 30,
   startupPathBehavior: 'last',
   defaultViewMode: 'project',
+  defaultCleanMode: 'trash',
   keepRustRelease: true,
 };
 
@@ -59,6 +62,11 @@ export function sanitizeSettings(raw: unknown): AppSettings {
       ? raw.defaultViewMode
       : DEFAULT_SETTINGS.defaultViewMode;
 
+  const defaultCleanMode: DefaultCleanMode =
+    raw.defaultCleanMode === 'trash' || raw.defaultCleanMode === 'permanent'
+      ? raw.defaultCleanMode
+      : DEFAULT_SETTINGS.defaultCleanMode;
+
   const keepRustRelease =
     typeof raw.keepRustRelease === 'boolean'
       ? raw.keepRustRelease
@@ -69,6 +77,7 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     inactiveDaysThreshold,
     startupPathBehavior,
     defaultViewMode,
+    defaultCleanMode,
     keepRustRelease,
   };
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   ArrowDownWideNarrow,
   Check,
@@ -12,13 +12,15 @@ import {
   Monitor,
   Moon,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
   Trash2,
+  X,
 } from 'lucide-react';
 import pkg from '../../package.json';
-import { toErrorMessage } from '../lib/format';
+import { formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import {
   MAX_INACTIVE_DAYS,
   MIN_INACTIVE_DAYS,
@@ -28,18 +30,13 @@ import {
   type ThemeMode,
 } from '../lib/settings';
 import { clearAuditLogs, getAuditLogs, openAppDataDir } from '../lib/tauri';
-import type { RuntimeOS } from '../types/contract';
-import { Notice } from './Notice';
+import type { IgnoredProjectEntry, RuntimeOS } from '../types/contract';
+import { Checkbox } from './Checkbox';
+import type { ToastInput } from './DynamicIslandToast';
 import { RulesView } from './RulesView';
 import { Segmented } from './Segmented';
 
-type SettingsTab = 'general' | 'rules' | 'ignored' | 'data';
-
-type FeedbackNotice = {
-  tone: 'info' | 'success' | 'warn' | 'danger';
-  title: string;
-  detail?: string;
-};
+export type SettingsTab = 'general' | 'rules' | 'ignored' | 'data';
 
 const INACTIVE_DAY_PRESETS = [7, 14, 30, 60, 90] as const;
 const MAX_AUDIT_LOGS = 200;
@@ -59,25 +56,34 @@ function platformLabel(os: RuntimeOS): string {
 
 type Props = {
   os: RuntimeOS;
+  activeTab: SettingsTab;
+  onTabChange: (tab: SettingsTab) => void;
   settings: AppSettings;
   pathHistoryCount: number;
+  ignoredProjects: IgnoredProjectEntry[];
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onResetSettings: () => void;
   onClearPathHistory: () => void;
   onLogsCleared: () => void;
+  onRestoreIgnoredProjects: (paths: string[]) => Promise<IgnoredProjectEntry[]>;
+  onNotify: (input: ToastInput) => void;
 };
 
 export function SettingsView({
   os,
+  activeTab,
+  onTabChange,
   settings,
   pathHistoryCount,
+  ignoredProjects,
   onUpdateSettings,
   onResetSettings,
   onClearPathHistory,
   onLogsCleared,
+  onRestoreIgnoredProjects,
+  onNotify,
 }: Props) {
-  const [tab, setTab] = useState<SettingsTab>('general');
-  const [notice, setNotice] = useState<FeedbackNotice | null>(null);
+  const tab = activeTab;
 
   const [daysInput, setDaysInput] = useState(() => String(settings.inactiveDaysThreshold));
   const [auditCount, setAuditCount] = useState<number | null>(null);
@@ -87,6 +93,10 @@ export function SettingsView({
   const [confirmClearLogs, setConfirmClearLogs] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'repo' | 'releases' | null>(null);
+  const [selectedIgnored, setSelectedIgnored] = useState<Set<string>>(new Set());
+  const [ignoreQuery, setIgnoreQuery] = useState('');
+  const [restoring, setRestoring] = useState(false);
+  const [restoringSinglePath, setRestoringSinglePath] = useState<string | null>(null);
 
   useEffect(() => {
     setDaysInput(String(settings.inactiveDaysThreshold));
@@ -96,6 +106,48 @@ export function SettingsView({
     setConfirmClearLogs(false);
     setConfirmReset(false);
   }, [tab]);
+
+  useEffect(() => {
+    const valid = new Set(ignoredProjects.map((e) => e.projectPath));
+    setSelectedIgnored((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (valid.has(p)) next.add(p);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    if (ignoredProjects.length <= 5) {
+      setIgnoreQuery('');
+    }
+  }, [ignoredProjects]);
+
+  const showIgnoreSearch = ignoredProjects.length > 5;
+
+  const filteredIgnored = useMemo(() => {
+    const q = ignoreQuery.trim().toLowerCase();
+    if (!showIgnoreSearch || !q) return ignoredProjects;
+    return ignoredProjects.filter(
+      (entry) =>
+        entry.projectName.toLowerCase().includes(q) ||
+        stripExtendedPrefix(entry.projectPath).toLowerCase().includes(q),
+    );
+  }, [ignoredProjects, ignoreQuery, showIgnoreSearch]);
+
+  const visibleIgnoredPaths = useMemo(
+    () => filteredIgnored.map((entry) => entry.projectPath),
+    [filteredIgnored],
+  );
+
+  const selectedVisibleCount = useMemo(
+    () => visibleIgnoredPaths.filter((p) => selectedIgnored.has(p)).length,
+    [visibleIgnoredPaths, selectedIgnored],
+  );
+
+  const allVisibleSelected =
+    visibleIgnoredPaths.length > 0 && selectedVisibleCount === visibleIgnoredPaths.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
 
   const refreshAuditCount = useCallback(async () => {
     setAuditLoading(true);
@@ -138,20 +190,18 @@ export function SettingsView({
   function handleClearHistory() {
     if (pathHistoryCount === 0) return;
     onClearPathHistory();
-    setNotice({ tone: 'success', title: '已清除全部路径历史' });
+    onNotify({ type: 'success', message: '已清除全部路径历史' });
   }
 
   async function handleOpenDataDir() {
     if (openingDataDir) return;
     setOpeningDataDir(true);
-    setNotice(null);
     try {
       await openAppDataDir();
     } catch (e) {
-      setNotice({
-        tone: 'danger',
-        title: '无法打开本地数据目录',
-        detail: toErrorMessage(e),
+      onNotify({
+        type: 'error',
+        message: `无法打开本地数据目录：${toErrorMessage(e)}`,
       });
     } finally {
       setOpeningDataDir(false);
@@ -161,18 +211,16 @@ export function SettingsView({
   async function handleConfirmClearLogs() {
     if (clearingLogs) return;
     setClearingLogs(true);
-    setNotice(null);
     try {
       await clearAuditLogs();
       setAuditCount(0);
       setConfirmClearLogs(false);
       onLogsCleared();
-      setNotice({ tone: 'success', title: '已清空本地清理日志' });
+      onNotify({ type: 'success', message: '已清空本地清理日志' });
     } catch (e) {
-      setNotice({
-        tone: 'danger',
-        title: '清空清理日志失败',
-        detail: toErrorMessage(e),
+      onNotify({
+        type: 'error',
+        message: `清空清理日志失败：${toErrorMessage(e)}`,
       });
     } finally {
       setClearingLogs(false);
@@ -182,10 +230,9 @@ export function SettingsView({
   function handleConfirmReset() {
     onResetSettings();
     setConfirmReset(false);
-    setNotice({
-      tone: 'success',
-      title: '已恢复默认设置',
-      detail: '外观与偏好设置已还原，已忽略项目与清理日志均已保留。',
+    onNotify({
+      type: 'success',
+      message: '已恢复默认设置，已忽略项目与清理日志均已保留',
     });
   }
 
@@ -197,13 +244,71 @@ export function SettingsView({
         setCopiedKey((prev) => (prev === key ? null : prev));
       }, 1800);
     } catch (e) {
-      setNotice({
-        tone: 'warn',
-        title: '复制链接失败',
-        detail: toErrorMessage(e),
+      onNotify({
+        type: 'warning',
+        message: `复制链接失败：${toErrorMessage(e)}`,
       });
     }
   }
+
+  function handleToggleSelectAllVisible(next: boolean) {
+    setSelectedIgnored((prev) => {
+      const updated = new Set(prev);
+      for (const path of visibleIgnoredPaths) {
+        if (next) updated.add(path);
+        else updated.delete(path);
+      }
+      return updated;
+    });
+  }
+
+  function handleToggleSelectIgnored(projectPath: string, next: boolean) {
+    setSelectedIgnored((prev) => {
+      const updated = new Set(prev);
+      if (next) updated.add(projectPath);
+      else updated.delete(projectPath);
+      return updated;
+    });
+  }
+
+  async function handleRestoreIgnored(paths: string[], singlePath?: string) {
+    if (paths.length === 0 || restoring) return;
+    setRestoring(true);
+    setRestoringSinglePath(singlePath ?? null);
+    try {
+      await onRestoreIgnoredProjects(paths);
+      const restoredSet = new Set(paths);
+      setSelectedIgnored((prev) => {
+        const next = new Set(prev);
+        for (const p of restoredSet) next.delete(p);
+        return next;
+      });
+      onNotify({
+        type: 'success',
+        message: `已恢复 ${paths.length} 个项目，下次扫描时生效`,
+      });
+    } catch (e) {
+      onNotify({
+        type: 'error',
+        message: `恢复忽略项目失败：${toErrorMessage(e)}`,
+      });
+    } finally {
+      setRestoring(false);
+      setRestoringSinglePath(null);
+    }
+  }
+
+  const tabs: { value: SettingsTab; label: string; icon: ReactNode; badge?: number }[] = [
+    { value: 'general', label: '常规与外观', icon: <SlidersHorizontal size={13} /> },
+    { value: 'rules', label: '清理与安全规则', icon: <ShieldCheck size={13} /> },
+    {
+      value: 'ignored',
+      label: '忽略与恢复',
+      icon: <EyeOff size={13} />,
+      badge: ignoredProjects.length > 0 ? ignoredProjects.length : undefined,
+    },
+    { value: 'data', label: '数据与关于', icon: <Database size={13} /> },
+  ];
 
   return (
     <div className="rs-page h-full overflow-y-auto">
@@ -213,26 +318,23 @@ export function SettingsView({
       </header>
 
       <div className="mb-5 overflow-x-auto pb-0.5">
-        <Segmented<SettingsTab>
-          label="设置分区"
-          value={tab}
-          onChange={setTab}
-          options={[
-            { value: 'general', label: '常规与外观', icon: <SlidersHorizontal size={13} /> },
-            { value: 'rules', label: '清理与安全规则', icon: <ShieldCheck size={13} /> },
-            { value: 'ignored', label: '忽略与恢复', icon: <EyeOff size={13} /> },
-            { value: 'data', label: '数据与关于', icon: <Database size={13} /> },
-          ]}
-        />
-      </div>
-
-      {notice && (
-        <div className="mb-4">
-          <Notice tone={notice.tone} title={notice.title} onDismiss={() => setNotice(null)}>
-            {notice.detail}
-          </Notice>
+        <div className="rs-seg" role="group" aria-label="设置分区">
+          {tabs.map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              aria-pressed={tab === item.value}
+              onClick={() => onTabChange(item.value)}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.badge !== undefined && (
+                <span className="rs-tab-badge tabular-nums">{item.badge}</span>
+              )}
+            </button>
+          ))}
         </div>
-      )}
+      </div>
 
       {tab === 'general' && (
         <div className="flex flex-col gap-4">
@@ -360,20 +462,151 @@ export function SettingsView({
       {tab === 'rules' && (
         <RulesView
           embedded
+          defaultCleanMode={settings.defaultCleanMode}
+          onDefaultCleanModeChange={(defaultCleanMode) => onUpdateSettings({ defaultCleanMode })}
           keepRustRelease={settings.keepRustRelease}
           onKeepRustReleaseChange={(keepRustRelease) => onUpdateSettings({ keepRustRelease })}
         />
       )}
 
-      {tab === 'ignored' && (
-        <section className="rs-card flex flex-col items-center gap-2.5 p-10 text-center">
-          <EyeOff size={28} strokeWidth={1.5} className="text-muted" />
-          <div className="text-sm font-medium">永久忽略与恢复区即将上线</div>
-          <p className="max-w-md text-xs leading-relaxed text-muted">
-            下一阶段将在此接入永久忽略项目清单、路径检索与一键批量恢复功能，帮助您精细控制扫描范围。
-          </p>
-        </section>
-      )}
+      {tab === 'ignored' &&
+        (ignoredProjects.length === 0 ? (
+          <section className="rs-card flex flex-col items-center gap-2.5 p-10 text-center">
+            <EyeOff size={28} strokeWidth={1.5} className="text-muted" />
+            <div className="text-sm font-medium">暂无永久忽略的项目</div>
+            <p className="max-w-md text-xs leading-relaxed text-muted">
+              在「扫描清理」页面悬停项目卡片并点击隐藏图标，或勾选条目后点击底部「永久忽略」，即可将项目加入此清单。
+            </p>
+          </section>
+        ) : (
+          <section className="rs-card overflow-hidden">
+            <div className="flex flex-col gap-3 border-b border-line px-5 py-4">
+              <p className="text-xs leading-relaxed text-muted">
+                以下项目将在扫描时被自动跳过。恢复后，下次重新扫描对应工作区时将重新显示。
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-fg">
+                  <Checkbox
+                    checked={allVisibleSelected}
+                    indeterminate={someVisibleSelected}
+                    label="全选当前列表中的已忽略项目"
+                    onChange={handleToggleSelectAllVisible}
+                  />
+                  <span>全选</span>
+                </label>
+
+                <span className="text-xs text-muted tabular-nums">
+                  已选 <span className="font-medium text-fg">{selectedIgnored.size}</span> /{' '}
+                  {ignoredProjects.length} 项
+                </span>
+
+                <div className="ml-auto flex flex-wrap items-center gap-2">
+                  {showIgnoreSearch && (
+                    <div className="relative">
+                      <Search
+                        size={13}
+                        className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
+                      />
+                      <input
+                        type="text"
+                        value={ignoreQuery}
+                        onChange={(e) => setIgnoreQuery(e.target.value)}
+                        placeholder="按项目名或路径过滤…"
+                        aria-label="按项目名或路径过滤已忽略项目"
+                        className="rs-input w-56 pl-8 pr-7 text-xs"
+                      />
+                      {ignoreQuery && (
+                        <button
+                          type="button"
+                          aria-label="清空搜索"
+                          className="rs-icon-btn absolute right-1 top-1/2 -translate-y-1/2"
+                          onClick={() => setIgnoreQuery('')}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-primary rs-btn-sm"
+                    disabled={selectedIgnored.size === 0 || restoring}
+                    onClick={() => void handleRestoreIgnored([...selectedIgnored])}
+                  >
+                    {restoring && restoringSinglePath === null ? (
+                      <LoaderCircle size={13} className="animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                    批量恢复
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {filteredIgnored.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 px-5 py-8 text-center text-xs text-muted">
+                <span>没有匹配「{ignoreQuery.trim()}」的已忽略项目</span>
+                <button
+                  type="button"
+                  className="rs-btn rs-btn-sm"
+                  onClick={() => setIgnoreQuery('')}
+                >
+                  清空搜索
+                </button>
+              </div>
+            ) : (
+              <ul className="divide-y divide-line">
+                {filteredIgnored.map((entry) => {
+                  const displayPath = stripExtendedPrefix(entry.projectPath);
+                  const checked = selectedIgnored.has(entry.projectPath);
+                  const rowBusy = restoring && restoringSinglePath === entry.projectPath;
+                  return (
+                    <li
+                      key={entry.projectPath}
+                      className="flex items-center gap-3 px-5 py-3 transition-colors hover:bg-hover/60"
+                    >
+                      <Checkbox
+                        checked={checked}
+                        label={`选择已忽略项目 ${entry.projectName}`}
+                        onChange={(next) => handleToggleSelectIgnored(entry.projectPath, next)}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                          <span className="truncate text-sm font-medium">{entry.projectName}</span>
+                          <span className="text-[11px] text-muted tabular-nums">
+                            忽略于 {formatTimestamp(entry.ignoredAt)}
+                          </span>
+                        </div>
+                        <div
+                          className="mt-0.5 truncate font-mono text-xs text-muted"
+                          title={displayPath}
+                        >
+                          {displayPath}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="rs-btn rs-btn-sm shrink-0"
+                        disabled={restoring}
+                        onClick={() => void handleRestoreIgnored([entry.projectPath], entry.projectPath)}
+                      >
+                        {rowBusy ? (
+                          <LoaderCircle size={12} className="animate-spin" />
+                        ) : (
+                          <RotateCcw size={12} />
+                        )}
+                        恢复
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        ))}
 
       {tab === 'data' && (
         <div className="flex flex-col gap-4">
@@ -449,7 +682,7 @@ export function SettingsView({
                 <div className="min-w-0 flex-1">
                   <div className="font-medium">重置默认设置</div>
                   <div className="mt-0.5 text-xs text-muted">
-                    恢复主题、未活跃阈值、启动行为与默认视图为出厂配置。不会清除已忽略项目与清理日志。
+                    恢复主题、未活跃阈值、启动行为、默认视图与默认清理模式为出厂配置。不会清除已忽略项目与清理日志。
                   </div>
                 </div>
                 {!confirmReset ? (

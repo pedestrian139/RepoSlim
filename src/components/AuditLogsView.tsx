@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, LoaderCircle, RefreshCw } from 'lucide-react';
+import { AlertCircle, ChevronRight, LoaderCircle, RefreshCw } from 'lucide-react';
 import { formatBytes, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import { getAuditLogs } from '../lib/tauri';
 import type { AuditLogEntry, AuditStatus } from '../types/contract';
-import { Notice } from './Notice';
+import type { ToastInput } from './DynamicIslandToast';
 
 const STATUS: Record<AuditStatus, { label: string; cls: string }> = {
   success: { label: '成功', cls: 'bg-success/15 text-success' },
@@ -11,7 +11,12 @@ const STATUS: Record<AuditStatus, { label: string; cls: string }> = {
   failed: { label: '失败', cls: 'bg-danger/15 text-danger' },
 };
 
-export function AuditLogsView({ refreshKey }: { refreshKey: number }) {
+type Props = {
+  refreshKey: number;
+  onNotify: (input: ToastInput) => void;
+};
+
+export function AuditLogsView({ refreshKey, onNotify }: Props) {
   const [logs, setLogs] = useState<AuditLogEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -23,11 +28,13 @@ export function AuditLogsView({ refreshKey }: { refreshKey: number }) {
     try {
       setLogs(await getAuditLogs(100));
     } catch (e) {
-      setError(toErrorMessage(e));
+      const message = toErrorMessage(e);
+      setError(message);
+      onNotify({ type: 'error', message: `读取审计日志失败：${message}` });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onNotify]);
 
   useEffect(() => {
     void load();
@@ -46,7 +53,13 @@ export function AuditLogsView({ refreshKey }: { refreshKey: number }) {
         </button>
       </header>
 
-      {error && <Notice tone="danger" title="读取审计日志失败">{error}</Notice>}
+      {error && (!logs || logs.length === 0) && (
+        <div className="rs-card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted">
+          <AlertCircle size={26} strokeWidth={1.5} className="text-danger" />
+          <div className="font-medium text-fg">暂时无法读取清理日志</div>
+          <div className="max-w-lg text-xs text-muted">{error}</div>
+        </div>
+      )}
 
       {logs && logs.length === 0 && !error && (
         <div className="rs-card p-10 text-center text-sm text-muted">暂无清理记录</div>

@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Ban, Eye, Link2Off, Lock, Ruler, ShieldCheck } from 'lucide-react';
+import { Ban, Eye, Link2Off, Lock, Recycle, Ruler, ShieldCheck, TriangleAlert } from 'lucide-react';
+import type { DefaultCleanMode } from '../lib/settings';
 import { getRules } from '../lib/tauri';
 import type { AnchorSpec, CleanRule } from '../types';
+import { Segmented } from './Segmented';
 import { StackTag } from './Tags';
 
 type RuleRow = { id: string; name: string; target: string; anchor: string; stack: string };
@@ -50,12 +52,20 @@ const RED_LINES = [
 ] as const;
 
 type Props = {
+  defaultCleanMode: DefaultCleanMode;
+  onDefaultCleanModeChange: (next: DefaultCleanMode) => void;
   keepRustRelease: boolean;
   onKeepRustReleaseChange: (next: boolean) => void;
   embedded?: boolean;
 };
 
-export function RulesView({ keepRustRelease, onKeepRustReleaseChange, embedded = false }: Props) {
+export function RulesView({
+  defaultCleanMode,
+  onDefaultCleanModeChange,
+  keepRustRelease,
+  onKeepRustReleaseChange,
+  embedded = false,
+}: Props) {
   const [rules, setRules] = useState<RuleRow[]>(FALLBACK_RULES);
 
   useEffect(() => {
@@ -81,22 +91,57 @@ export function RulesView({ keepRustRelease, onKeepRustReleaseChange, embedded =
         </header>
       )}
 
-      <section className="rs-card flex items-center gap-4 p-5">
-        <Lock size={20} className="shrink-0 text-accent" />
-        <div className="flex-1">
-          <div className="font-medium">保留 Rust target/release</div>
-          <div className="mt-0.5 text-sm text-muted">
-            清理 Rust target 时仅删除 debug、incremental 等构建缓存，保留 release 发布产物。
+      <section className="rs-card divide-y divide-line overflow-hidden">
+        <div className="flex flex-col gap-2 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+              {defaultCleanMode === 'permanent' ? (
+                <TriangleAlert size={18} className="mt-0.5 shrink-0 text-danger" />
+              ) : (
+                <Recycle size={18} className="mt-0.5 shrink-0 text-accent" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="font-medium">默认清理模式</div>
+                <div className="mt-0.5 text-xs text-muted">
+                  设置清理执行时的默认方式，仍可在扫描页底部操作栏针对当次清理临时切换。
+                </div>
+              </div>
+            </div>
+            <Segmented<DefaultCleanMode>
+              label="默认清理模式"
+              value={defaultCleanMode}
+              onChange={onDefaultCleanModeChange}
+              options={[
+                { value: 'trash', label: '移入系统回收站（推荐）', icon: <Recycle size={13} /> },
+                { value: 'permanent', label: '彻底删除', icon: <TriangleAlert size={13} />, danger: true },
+              ]}
+            />
           </div>
+          {defaultCleanMode === 'permanent' && (
+            <div className="flex items-center gap-1.5 pl-7 text-xs text-danger">
+              <TriangleAlert size={13} className="shrink-0" />
+              <span>彻底删除会绕过系统回收站直接从磁盘抹除且无法恢复，请谨慎核对清理清单。</span>
+            </div>
+          )}
         </div>
-        <button
-          type="button"
-          role="switch"
-          className="rs-switch"
-          aria-checked={keepRustRelease}
-          aria-label="保留 Rust target/release"
-          onClick={() => onKeepRustReleaseChange(!keepRustRelease)}
-        />
+
+        <div className="flex items-center gap-4 px-5 py-4">
+          <Lock size={18} className="shrink-0 text-accent" />
+          <div className="flex-1">
+            <div className="font-medium">保留 Rust target/release</div>
+            <div className="mt-0.5 text-xs text-muted">
+              清理 Rust target 时仅删除 debug、incremental 等构建缓存，保留 release 发布产物。
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            className="rs-switch"
+            aria-checked={keepRustRelease}
+            aria-label="保留 Rust target/release"
+            onClick={() => onKeepRustReleaseChange(!keepRustRelease)}
+          />
+        </div>
       </section>
 
       <h2 className="mb-2 mt-6 text-sm font-semibold">T1 锚点规则</h2>

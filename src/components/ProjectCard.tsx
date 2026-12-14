@@ -1,10 +1,11 @@
-import { ChevronRight, Lock, Trash2 } from 'lucide-react';
+import { ChevronRight, EyeOff, FolderOpen, Lock, Trash2 } from 'lucide-react';
 import { formatBytes, getAnchorLabel, stripExtendedPrefix } from '../lib/format';
-import type { ProjectGroup } from '../types/contract';
+import type { ProjectGroup, RuntimeOS } from '../types/contract';
 import { Checkbox } from './Checkbox';
 import { ActivityPill, StackTag } from './Tags';
 
 type Props = {
+  os: RuntimeOS;
   project: ProjectGroup;
   selected: Set<string>;
   expanded: boolean;
@@ -12,10 +13,13 @@ type Props = {
   disabled: boolean;
   onToggleExpand: () => void;
   onToggleItems: (ids: string[], next: boolean) => void;
+  onOpenFolder: () => void;
+  onIgnore: () => void;
   onClean: () => void;
 };
 
 export function ProjectCard({
+  os,
   project,
   selected,
   expanded,
@@ -23,14 +27,17 @@ export function ProjectCard({
   disabled,
   onToggleExpand,
   onToggleItems,
+  onOpenFolder,
+  onIgnore,
   onClean,
 }: Props) {
   const ids = project.items.map((i) => i.id);
   const count = ids.filter((id) => selected.has(id)).length;
   const all = count > 0 && count === ids.length;
+  const openFolderLabel = os === 'macos' ? '在访达中打开' : '在资源管理器中打开';
 
   return (
-    <article className="rs-card overflow-hidden">
+    <article className="rs-card rs-project-card overflow-hidden">
       <div className="flex items-center gap-3 px-4 py-3">
         <Checkbox
           checked={all}
@@ -55,6 +62,33 @@ export function ProjectCard({
           <ActivityPill days={project.sourceActiveDays} />
           <span className="text-xs text-muted tabular-nums">{project.items.length} 项</span>
         </button>
+        <div className="rs-card-hover-actions flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            className="rs-icon-btn"
+            title={openFolderLabel}
+            aria-label={`${openFolderLabel}：${project.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenFolder();
+            }}
+          >
+            <FolderOpen size={14} />
+          </button>
+          <button
+            type="button"
+            className="rs-icon-btn"
+            title="永久忽略此项目"
+            aria-label={`永久忽略此项目：${project.name}`}
+            disabled={disabled}
+            onClick={(e) => {
+              e.stopPropagation();
+              onIgnore();
+            }}
+          >
+            <EyeOff size={14} />
+          </button>
+        </div>
         <span className="w-24 text-right font-semibold tabular-nums">{formatBytes(project.totalBloatBytes)}</span>
         <button type="button" className="rs-btn rs-btn-sm" disabled={disabled} onClick={onClean}>
           <Trash2 size={13} />

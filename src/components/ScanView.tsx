@@ -1,13 +1,30 @@
-import { useCallback, useMemo, useState } from 'react';
-import { ArrowDownWideNarrow, FolderSearch, Layers, LoaderCircle, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDownWideNarrow,
+  EyeOff,
+  FolderSearch,
+  Layers,
+  LoaderCircle,
+  Sparkles,
+} from 'lucide-react';
 import { formatBytes, pathKey, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import { normalizeHistoryPath } from '../lib/pathHistory';
-import type { AppSettings, DefaultViewMode } from '../lib/settings';
-import { cleanItems, scanWorkspace } from '../lib/tauri';
-import type { CleanMode, CleanReport, ProjectGroup, ScanResult, SlimItem } from '../types/contract';
+import type { AppSettings, DefaultCleanMode, DefaultViewMode } from '../lib/settings';
+import { cleanItems, openInFileManager, scanWorkspace } from '../lib/tauri';
+import type {
+  CleanMode,
+  IgnoreProjectInput,
+  IgnoredProjectEntry,
+  ProjectGroup,
+  RuntimeOS,
+  ScanResult,
+  SlimItem,
+} from '../types/contract';
 import { ActionBar } from './ActionBar';
 import { DryRunModal, type DryRunTarget } from './DryRunModal';
-import { Notice } from './Notice';
+import type { ToastInput } from './DynamicIslandToast';
+import { IgnoreConfirmModal } from './IgnoreConfirmModal';
 import { ProjectCard } from './ProjectCard';
 import { ScanBar } from './ScanBar';
 import { Segmented } from './Segmented';
@@ -16,6 +33,10 @@ import { StorageBar } from './StorageBar';
 
 type GroupMode = DefaultViewMode;
 type Entry = { item: SlimItem; project: ProjectGroup };
+
+function toCleanMode(defaultMode: DefaultCleanMode): CleanMode {
+  return defaultMode === 'permanent' ? 'permanent' : 'recycle';
+}
 
 function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
   const projects = r.projects
@@ -35,39 +56,52 @@ function pruneResult(r: ScanResult, removed: Set<string>): ScanResult {
 }
 
 type Props = {
+  os: RuntimeOS;
   settings: AppSettings;
   history: string[];
   onPushHistory: (path: string) => void;
   onRemoveHistory: (path: string) => void;
   onClearHistory: () => void;
   onCleaned: () => void;
+  onIgnoreProjects: (inputs: IgnoreProjectInput[]) => Promise<IgnoredProjectEntry[]>;
+  onOpenIgnoredManager: () => void;
+  onNotify: (input: ToastInput) => void;
 };
 
 export function ScanView({
+  os,
   settings,
   history,
   onPushHistory,
   onRemoveHistory,
   onClearHistory,
   onCleaned,
+  onIgnoreProjects,
+  onOpenIgnoredManager,
+  onNotify,
 }: Props) {
   const [path, setPath] = useState(() =>
     settings.startupPathBehavior === 'last' && history.length > 0 ? history[0] : '',
   );
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [groupMode, setGroupMode] = useState<GroupMode>(() => settings.defaultViewMode);
-  const [mode, setMode] = useState<CleanMode>('recycle');
+  const [mode, setMode] = useState<CleanMode>(() => toCleanMode(settings.defaultCleanMode));
   const [pending, setPending] = useState<string[] | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanError, setCleanError] = useState<string | null>(null);
-  const [report, setReport] = useState<CleanReport | null>(null);
+  const [pendingIgnore, setPendingIgnore] = useState<IgnoreProjectInput[] | null>(null);
+  const [ignoring, setIgnoring] = useState(false);
+  const [ignoreError, setIgnoreError] = useState<string | null>(null);
 
   const { keepRustRelease, inactiveDaysThreshold } = settings;
+
+  useEffect(() => {
+    setMode(toCleanMode(settings.defaultCleanMode));
+  }, [settings.defaultCleanMode]);
 
   const index = useMemo(() => {
     const m = new Map<string, Entry>();
@@ -108,8 +142,6 @@ export function ScanView({
     if (overridePath !== undefined) setPath(raw);
     setScanning(true);
     setScanError(null);
-    setActionError(null);
-    setReport(null);
     try {
       const r = await scanWorkspace(raw);
       setResult(r);
@@ -124,8 +156,10 @@ export function ScanView({
       }
       onPushHistory(resolved);
     } catch (e) {
+      const message = toErrorMessage(e);
       setResult(null);
-      setScanError(toErrorMessage(e));
+      setScanError(message);
+      onNotify({ type: 'error', message: `扫描失败：${message}` });
     } finally {
       setScanning(false);
     }
@@ -138,6 +172,103 @@ export function ScanView({
   }
 
   const closeDryRun = useCallback(() => setPending(null), []);
+  const closeIgnoreModal = useCallback(() => setPendingIgnore(null), []);
+
+  async function handleOpenFolder(rootPath: string) {
+    try {
+      await openInFileManager(rootPath);
+    } catch (e) {
+      onNotify({ type: 'error', message: `无法打开目录：${toErrorMessage(e)}` });
+    }
+  }
+
+  function openIgnoreSingle(project: ProjectGroup) {
+    if (cleaning || ignoring) return;
+    setIgnoreError(null);
+    setPendingIgnore([
+      {
+        projectName: project.name,
+        projectPath: project.rootPath,
+      },
+    ]);
+  }
+
+  function openIgnoreSelected() {
+    if (selected.size === 0 || cleaning || ignoring) return;
+    const seen = new Set<string>();
+    const list: IgnoreProjectInput[] = [];
+    for (const id of selected) {
+      const entry = index.get(id);
+      if (!entry) continue;
+      const key = pathKey(entry.project.rootPath);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        projectName: entry.project.name,
+        projectPath: entry.project.rootPath,
+      });
+    }
+    if (list.length === 0) return;
+    setIgnoreError(null);
+    setPendingIgnore(list);
+  }
+
+  async function confirmIgnore() {
+    if (!pendingIgnore || pendingIgnore.length === 0 || ignoring) return;
+    setIgnoring(true);
+    setIgnoreError(null);
+    try {
+      await onIgnoreProjects(pendingIgnore);
+      const ignoredKeys = new Set(pendingIgnore.map((p) => pathKey(p.projectPath)));
+      const removedItemIds = new Set<string>();
+      const removedProjectIds = new Set<string>();
+      let matchedCount = 0;
+
+      if (result) {
+        for (const p of result.projects) {
+          if (ignoredKeys.has(pathKey(p.rootPath))) {
+            matchedCount += 1;
+            removedProjectIds.add(p.id);
+            for (const item of p.items) removedItemIds.add(item.id);
+          }
+        }
+      }
+
+      const effectiveCount = matchedCount > 0 ? matchedCount : pendingIgnore.length;
+
+      setResult((prev) => {
+        if (!prev) return prev;
+        const projects = prev.projects.filter((p) => !ignoredKeys.has(pathKey(p.rootPath)));
+        const delta = prev.projects.length - projects.length;
+        return {
+          ...prev,
+          projects,
+          totalBloatBytes: projects.reduce((s, p) => s + p.totalBloatBytes, 0),
+          totalItems: projects.reduce((s, p) => s + p.items.length, 0),
+          ignoredProjectCount: (prev.ignoredProjectCount ?? 0) + delta,
+        };
+      });
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const id of removedItemIds) next.delete(id);
+        return next;
+      });
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        for (const id of removedProjectIds) next.delete(id);
+        return next;
+      });
+      setPendingIgnore(null);
+      onNotify({
+        type: 'success',
+        message: `已永久忽略 ${effectiveCount} 个项目，可在设置中随时恢复`,
+      });
+    } catch (e) {
+      setIgnoreError(toErrorMessage(e));
+    } finally {
+      setIgnoring(false);
+    }
+  }
 
   async function confirmClean() {
     if (!pending || cleaning) return;
@@ -159,7 +290,18 @@ export function ScanView({
       setResult((prev) => (prev ? pruneResult(prev, succeeded) : prev));
       setSelected(new Set());
       setPending(null);
-      setReport(rep);
+      if (rep.failedItems.length > 0) {
+        const firstReason = rep.failedItems[0]?.reason;
+        onNotify({
+          type: 'warning',
+          message: `已释放 ${formatBytes(rep.freedBytes)}，成功 ${rep.succeededCount} 项，${rep.failedItems.length} 项失败${firstReason ? `（${firstReason}）` : ''}`,
+        });
+      } else {
+        onNotify({
+          type: 'success',
+          message: `已释放 ${formatBytes(rep.freedBytes)}，成功清理 ${rep.succeededCount} 项`,
+        });
+      }
       onCleaned();
     } catch (e) {
       setCleanError(toErrorMessage(e));
@@ -174,6 +316,20 @@ export function ScanView({
     .map(({ item, project }) => ({ item, projectName: project.name }));
 
   const hasItems = !!result && result.projects.length > 0;
+  const ignoredCount = result?.ignoredProjectCount ?? 0;
+  const busy = cleaning || ignoring;
+
+  const ignoredHint =
+    ignoredCount > 0 ? (
+      <div className="flex items-center gap-1.5 px-1 text-xs text-muted">
+        <EyeOff size={12} className="shrink-0 opacity-75" />
+        <span className="tabular-nums">已跳过 {ignoredCount} 个永久忽略项目</span>
+        <span aria-hidden="true">·</span>
+        <button type="button" className="rs-inline-link" onClick={onOpenIgnoredManager}>
+          管理
+        </button>
+      </div>
+    ) : null;
 
   return (
     <div className="flex h-full flex-col">
@@ -191,41 +347,8 @@ export function ScanView({
           onScan={(overridePath) => void scan(overridePath)}
           onRemoveHistory={onRemoveHistory}
           onClearHistory={onClearHistory}
-          onError={setActionError}
+          onError={(msg) => onNotify({ type: 'error', message: msg })}
         />
-
-        {actionError && (
-          <Notice tone="danger" title="操作失败" onDismiss={() => setActionError(null)}>
-            {actionError}
-          </Notice>
-        )}
-
-        {scanError && (
-          <Notice tone="danger" title="扫描失败" onDismiss={() => setScanError(null)}>
-            {scanError}
-          </Notice>
-        )}
-
-        {report && (
-          <Notice
-            tone={report.failedItems.length > 0 ? 'warn' : 'success'}
-            title={`已释放 ${formatBytes(report.freedBytes)}，成功清理 ${report.succeededCount} 项${
-              report.failedItems.length > 0 ? `，${report.failedItems.length} 项失败` : ''
-            }`}
-            onDismiss={() => setReport(null)}
-          >
-            {report.failedItems.length > 0 && (
-              <ul className="mt-1 space-y-1">
-                {report.failedItems.map((f) => (
-                  <li key={f.path} className="select-text">
-                    <code className="font-mono text-xs text-fg">{f.path}</code>
-                    <span className="text-xs"> — {f.reason}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Notice>
-        )}
 
         {scanning && (
           <div className="rs-card flex items-center justify-center gap-2 p-10 text-sm text-muted">
@@ -241,16 +364,28 @@ export function ScanView({
           </div>
         )}
 
+        {!scanning && !result && scanError && (
+          <div className="rs-card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted">
+            <AlertCircle size={26} strokeWidth={1.5} className="text-danger" />
+            <div className="font-medium text-fg">未能扫描该工作区</div>
+            <div className="max-w-lg text-xs text-muted">{scanError}</div>
+          </div>
+        )}
+
         {!scanning && result && result.projects.length === 0 && (
           <div className="rs-card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted">
             <Sparkles size={28} strokeWidth={1.5} />
-            未发现可安全清理的目录，这个工作区很干净。
+            <div>未发现可安全清理的目录，这个工作区很干净。</div>
+            {ignoredHint && <div className="mt-1">{ignoredHint}</div>}
           </div>
         )}
 
         {!scanning && result && hasItems && (
           <>
-            <StorageBar result={result} />
+            <div className="flex flex-col gap-1.5">
+              <StorageBar result={result} />
+              {ignoredHint}
+            </div>
 
             <div className="flex flex-wrap items-center gap-3">
               <button
@@ -287,11 +422,12 @@ export function ScanView({
                 {result.projects.map((project) => (
                   <ProjectCard
                     key={project.id}
+                    os={os}
                     project={project}
                     selected={selected}
                     expanded={expanded.has(project.id)}
                     keepRustRelease={keepRustRelease}
-                    disabled={cleaning}
+                    disabled={busy}
                     onToggleExpand={() =>
                       setExpanded((prev) => {
                         const s = new Set(prev);
@@ -301,6 +437,8 @@ export function ScanView({
                       })
                     }
                     onToggleItems={toggleItems}
+                    onOpenFolder={() => void handleOpenFolder(project.rootPath)}
+                    onIgnore={() => openIgnoreSingle(project)}
                     onClean={() => openDryRun(project.items.map((i) => i.id))}
                   />
                 ))}
@@ -317,9 +455,10 @@ export function ScanView({
           count={selected.size}
           bytes={selectedBytes}
           mode={mode}
-          disabled={cleaning}
+          disabled={busy}
           onModeChange={setMode}
           onClear={() => setSelected(new Set())}
+          onIgnore={openIgnoreSelected}
           onClean={() => openDryRun([...selected])}
         />
       )}
@@ -333,6 +472,16 @@ export function ScanView({
           error={cleanError}
           onCancel={closeDryRun}
           onConfirm={() => void confirmClean()}
+        />
+      )}
+
+      {pendingIgnore && (
+        <IgnoreConfirmModal
+          projects={pendingIgnore}
+          busy={ignoring}
+          error={ignoreError}
+          onCancel={closeIgnoreModal}
+          onConfirm={() => void confirmIgnore()}
         />
       )}
     </div>
