@@ -1055,8 +1055,53 @@ fn match_high_risk_security_reason(
     if DRIVER_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
         return Some("系统硬件驱动或虚拟化组件，禁止迁移".to_string());
     }
+    if is_sandboxed_chromium_browser(name, publisher, path) {
+        return Some("浏览器本体依赖严格沙盒权限与自动更新，不建议直接迁移".to_string());
+    }
 
     None
+}
+
+fn is_sandboxed_chromium_browser(name: &str, publisher: Option<&str>, path: &Path) -> bool {
+    let name_l = name.trim().to_ascii_lowercase();
+    let pub_l = publisher.unwrap_or_default().trim().to_ascii_lowercase();
+    let path_l = strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('/', r"\")
+        .to_ascii_lowercase();
+
+    let is_chrome = name_l.contains("google chrome")
+        || path_l.contains(r"\google\chrome\")
+        || path_l.ends_with(r"\google\chrome")
+        || path_l.contains(r"\google\chrome beta\")
+        || path_l.contains(r"\google\chrome dev\")
+        || path_l.contains(r"\google\chrome sxs\");
+
+    let is_edge = name_l.contains("microsoft edge")
+        || path_l.contains(r"\microsoft\edge\")
+        || path_l.ends_with(r"\microsoft\edge")
+        || path_l.contains(r"\microsoft\edge beta\")
+        || path_l.contains(r"\microsoft\edge dev\")
+        || path_l.contains(r"\microsoft\edge sxs\")
+        || path_l.contains(r"\microsoft\edgecore\")
+        || path_l.contains(r"\microsoft\edgewebview\");
+
+    let is_brave = name_l == "brave"
+        || name_l.starts_with("brave ")
+        || name_l.contains("brave browser")
+        || path_l.contains(r"\bravesoftware\brave-browser");
+
+    let is_opera = name_l == "opera"
+        || name_l.starts_with("opera ")
+        || name_l.contains("opera stable")
+        || name_l.contains("opera gx")
+        || name_l.contains("opera browser")
+        || pub_l.contains("opera software")
+        || path_l.contains(r"\programs\opera")
+        || path_l.contains(r"\program files\opera")
+        || path_l.contains(r"\program files (x86)\opera");
+
+    is_chrome || is_edge || is_brave || is_opera
 }
 
 fn path_contains_windowsapps(path: &Path) -> bool {
@@ -1069,13 +1114,7 @@ fn path_contains_windowsapps(path: &Path) -> bool {
 }
 
 fn path_requires_admin(path: &Path) -> bool {
-    let lower = strip_verbatim_prefix(path)
-        .to_string_lossy()
-        .replace('/', r"\")
-        .to_ascii_lowercase();
-    lower.contains(r":\program files\")
-        || lower.contains(r":\program files (x86)\")
-        || lower.contains(r":\programdata\")
+    crate::migrator::elevated::path_requires_admin(path)
 }
 
 fn is_self_or_appdata_overlap(path: &Path, app_data_dir: &Path) -> bool {
@@ -1940,6 +1979,7 @@ mod tests {
             total_bytes: 50 * 1024 * 1024,
             total_files: 100,
             migrated_at: 1_700_000_000_000,
+            requires_admin: false,
         }
     }
 
@@ -2162,5 +2202,67 @@ mod tests {
             expand_wechat_save_path(r"MyDocument:\CustomWeChat", docs),
             Some(PathBuf::from(r"C:\Users\Alice\Documents\CustomWeChat"))
         );
+    }
+
+    #[test]
+    fn blocks_sandboxed_chromium_browsers_chrome_and_edge() {
+        let entries = vec![
+            RawUninstallEntry {
+                display_name: "Google Chrome".to_string(),
+                publisher: Some("Google LLC".to_string()),
+                install_location: Some(r"C:\Program Files\Google\Chrome\Application".to_string()),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+            RawUninstallEntry {
+                display_name: "Microsoft Edge".to_string(),
+                publisher: Some("Microsoft Corporation".to_string()),
+                install_location: Some(
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application".to_string(),
+                ),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+            RawUninstallEntry {
+                display_name: "Brave".to_string(),
+                publisher: Some("Brave Software Inc".to_string()),
+                install_location: Some(
+                    r"C:\Program Files\BraveSoftware\Brave-Browser\Application".to_string(),
+                ),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+            RawUninstallEntry {
+                display_name: "Opera Stable 112.0".to_string(),
+                publisher: Some("Opera Software".to_string()),
+                install_location: Some(r"C:\Program Files\Opera".to_string()),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+        ];
+
+        let evaluated = evaluate_uninstall_entries(entries, &[], &[]);
+        assert_eq!(evaluated.len(), 4);
+        for item in &evaluated {
+            assert_eq!(
+                item.risk_level,
+                MigrationRiskLevel::Blocked,
+                "expected browser {} to be Blocked",
+                item.name
+            );
+            assert!(
+                item.block_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("浏览器本体依赖严格沙盒权限与自动更新"),
+                "unexpected block reason for {}: {:?}",
+                item.name,
+                item.block_reason
+            );
+        }
     }
 }

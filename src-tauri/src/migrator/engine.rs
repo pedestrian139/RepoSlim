@@ -192,6 +192,9 @@ where
     let staging = append_path_suffix(target, STAGING_DIR_SUFFIX);
     let backup = append_path_suffix(source, BACKUP_DIR_SUFFIX);
 
+    let effective_requires_admin =
+        request.requires_admin || crate::migrator::elevated::path_requires_admin(source);
+
     let mut journal = MigrationJournal {
         tx_id: tx_id.clone(),
         app_name: request.app_name.clone(),
@@ -203,6 +206,7 @@ where
         started_at: started_at_ms,
         total_files: preflight.source_files,
         total_bytes: preflight.source_bytes,
+        requires_admin: effective_requires_admin,
     };
 
     // Stage 1: Copying -> isolated `<target>.__reposlim_staging__`.
@@ -350,6 +354,23 @@ where
         });
     }
 
+    // 3e. Harden target directory ACLs when migrating a `Program Files` directory.
+    if request.options.harden_program_files_acl {
+        if let Err(reason) = crate::migrator::elevated::harden_program_files_acl(target) {
+            let (rolled_back, rollback_error) =
+                rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
+            if rolled_back {
+                let _ = remove_journal(&request.app_data_dir);
+            }
+            return Err(MigratorError::SwapFailed {
+                stage: "harden_program_files_acl".to_string(),
+                reason,
+                rolled_back,
+                rollback_error,
+            });
+        }
+    }
+
     // Stage 4: Cleaning -> persist ledger FIRST, then delete backup, then clear journal.
     journal.stage = JournalStage::Cleaning;
     write_journal_atomic(&request.app_data_dir, &journal)?;
@@ -371,8 +392,11 @@ where
         total_bytes: verified_stats.bytes,
         total_files: verified_stats.files,
         migrated_at: current_unix_ms(),
+        requires_admin: effective_requires_admin,
     };
-    upsert_migration_record(&request.app_data_dir, record.clone())?;
+    if !request.options.skip_ledger_write {
+        upsert_migration_record(&request.app_data_dir, record.clone())?;
+    }
 
     remove_dir_all_safe(&backup, retries, delay_ms).map_err(|err| MigratorError::Io {
         context: format!(
@@ -493,6 +517,36 @@ where
     F: FnMut(MigrationProgress),
 {
     restore_migrated_dir_internal(request, cancel_flag, on_progress, &GLOBAL_MIGRATION_LOCK)
+}
+
+/// Restores a verified [`MigrationRecord`] directly (used by the elevated worker with
+/// `options.skip_ledger_write = true` so the normal-privilege main process updates `migrations.json`).
+#[cfg(windows)]
+pub(crate) fn restore_migrated_record_direct<F>(
+    record: MigrationRecord,
+    app_data_dir: &Path,
+    options: MigrationOptions,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<RestoreReport, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    let _guard = GLOBAL_MIGRATION_LOCK.try_acquire()?;
+
+    if let Some(existing) = read_journal(app_data_dir)? {
+        return Err(MigratorError::JournalError(format!(
+            "incomplete migration journal found (tx_id={}); run crash recovery before restoring",
+            existing.tx_id
+        )));
+    }
+
+    let req = RestoreRequest {
+        record_id: record.id.clone(),
+        app_data_dir: app_data_dir.to_path_buf(),
+        options,
+    };
+    execute_restore_windows(&req, record, cancel_flag, &mut on_progress)
 }
 
 pub(crate) fn restore_migrated_dir_internal<F>(
@@ -691,7 +745,9 @@ where
     })?;
 
     // 8. Remove entry from `migrations.json` FIRST, then delete `<target>`.
-    let _ = remove_migration_record(&request.app_data_dir, &record.id)?;
+    if !request.options.skip_ledger_write {
+        let _ = remove_migration_record(&request.app_data_dir, &record.id)?;
+    }
 
     remove_dir_all_safe(&target, retries, delay_ms).map_err(|err| MigratorError::RestoreFailed {
         stage: "cleanup_target".to_string(),
@@ -1009,6 +1065,7 @@ mod tests {
             source_path: source,
             target_path: target,
             app_data_dir: app_data,
+            requires_admin: false,
             options: MigrationOptions {
                 allow_same_volume_for_test: true,
                 extra_free_space_margin_bytes: 1024,
@@ -1042,6 +1099,7 @@ mod tests {
             source_path: source.clone(),
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         };
 
@@ -1145,6 +1203,7 @@ mod tests {
             source_path: source.clone(),
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         };
 
@@ -1199,6 +1258,7 @@ mod tests {
             source_path: source.clone(),
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         };
 
@@ -1240,6 +1300,7 @@ mod tests {
             source_path: source.clone(),
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         };
 

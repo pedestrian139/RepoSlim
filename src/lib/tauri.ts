@@ -122,6 +122,11 @@ export function getRules(): Promise<CleanRule[]> {
 // ---------------------------------------------------------------------------
 
 export const MIGRATION_PROGRESS_EVENT = 'migration://progress';
+export const USER_CANCELLED_UAC_CODE = 'USER_CANCELLED_UAC';
+
+export function isUserCancelledUacError(message: string): boolean {
+  return message.includes(USER_CANCELLED_UAC_CODE);
+}
 
 export function listMigrationDrives(): Promise<DriveInfo[]> {
   if (!isTauriRuntime()) {
@@ -211,6 +216,13 @@ export function checkAndRecoverMigrationJournal(): Promise<JournalRecoveryReport
     return Promise.resolve(null);
   }
   return invoke<JournalRecoveryReport | null>('check_and_recover_migration_journal');
+}
+
+export function recoverAdminMigrationJournal(): Promise<JournalRecoveryReport> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('当前为浏览器预览模式，无法执行管理员权限恢复'));
+  }
+  return invoke<JournalRecoveryReport>('recover_admin_migration_journal');
 }
 
 export function onMigrationProgress(

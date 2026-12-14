@@ -927,6 +927,7 @@ mod tests {
                 source_path: PathBuf::from(blocked),
                 target_path: dst.clone(),
                 app_data_dir: app_data.clone(),
+                requires_admin: false,
                 options: test_options(),
             };
             let report = run_preflight(&req);
@@ -954,6 +955,7 @@ mod tests {
             source_path: app_data.clone(),
             target_path: dst.clone(),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         };
         let report_appdata = run_preflight(&req_appdata);
@@ -970,6 +972,7 @@ mod tests {
                     source_path: exe_dir.to_path_buf(),
                     target_path: dst,
                     app_data_dir: app_data,
+                    requires_admin: false,
                     options: test_options(),
                 };
                 let report_exe = run_preflight(&req_exe);
@@ -998,6 +1001,7 @@ mod tests {
             source_path: src.clone(),
             target_path: existing_dst,
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         });
         assert!(!report_exists.passed);
@@ -1012,6 +1016,7 @@ mod tests {
             source_path: src.clone(),
             target_path: src.join("sub_target"),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         });
         assert!(!report_nested.passed);
@@ -1028,6 +1033,7 @@ mod tests {
             source_path: src,
             target_path: tmp.path().join("fresh_dst"),
             app_data_dir: app_data,
+            requires_admin: false,
             options: tight_opts,
         });
         assert!(!report_space.passed);
@@ -1057,6 +1063,7 @@ mod tests {
             source_path: src_junction.clone(),
             target_path: tmp.path().join("dst_1"),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         });
         assert!(!report_top.passed);
@@ -1076,6 +1083,7 @@ mod tests {
             source_path: src_with_nested,
             target_path: tmp.path().join("dst_2"),
             app_data_dir: app_data,
+            requires_admin: false,
             options: test_options(),
         });
         assert!(!report_nested.passed);
@@ -1108,6 +1116,7 @@ mod tests {
             source_path: src_link,
             target_path: tmp.path().join("dst_1"),
             app_data_dir: app_data.clone(),
+            requires_admin: false,
             options: test_options(),
         });
         assert!(report_top
@@ -1123,6 +1132,7 @@ mod tests {
             source_path: src_nested,
             target_path: tmp.path().join("dst_2"),
             app_data_dir: app_data,
+            requires_admin: false,
             options: test_options(),
         });
         assert!(report_nested
@@ -1155,6 +1165,7 @@ mod tests {
                 source_path: PathBuf::from(blocked),
                 target_path: dst.clone(),
                 app_data_dir: app_data.clone(),
+                requires_admin: false,
                 options: test_options(),
             });
             assert!(!report.passed, "expected container {blocked} to fail preflight");
@@ -1200,6 +1211,7 @@ mod tests {
             source_path: src,
             target_path: tmp.path().join("dst"),
             app_data_dir: app_data,
+            requires_admin: false,
             options: test_options(),
         });
         assert!(!report.passed);

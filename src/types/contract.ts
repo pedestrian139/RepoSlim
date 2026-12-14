@@ -243,6 +243,8 @@ export interface MigrationRequest {
   appName: string;
   sourcePath: string;
   targetPath: string;
+  requiresAdmin?: boolean;
+  category?: MigrationCategory;
 }
 
 export interface MigrationRecord {
@@ -253,6 +255,7 @@ export interface MigrationRecord {
   totalBytes: number;
   totalFiles: number;
   migratedAt: number;
+  requiresAdmin?: boolean;
 }
 
 export type MigrationHealthStatus =
@@ -281,6 +284,8 @@ export interface JournalRecoveryReport {
   foundStage: JournalStage;
   action: RecoveryAction;
   detail: string;
+  needsAdminRecovery?: boolean;
+  pendingSourcePath?: string | null;
 }
 
 /**
@@ -378,5 +383,9 @@ export interface TauriCommandsV05 {
   check_and_recover_migration_journal: {
     args: Record<string, never>;
     returns: JournalRecoveryReport | null;
+  };
+  recover_admin_migration_journal: {
+    args: Record<string, never>;
+    returns: JournalRecoveryReport;
   };
 }

@@ -5,10 +5,10 @@ import {
   FolderPlus,
   FolderSync,
   LoaderCircle,
-  Lock,
   RefreshCw,
   RotateCcw,
   Search,
+  Shield,
   ShieldCheck,
   Trash2,
   X,
@@ -17,6 +17,7 @@ import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } fro
 import type { AppSettings } from '../lib/settings';
 import {
   inspectCustomMigrationTarget,
+  isUserCancelledUacError,
   listMigratedRecords,
   openInFileManager,
   pickDirectory,
@@ -48,6 +49,11 @@ type Props = {
   onMigratedCountChange: (count: number) => void;
   onNotify: (input: ToastInput) => void;
 };
+
+function isAdminProtectedPath(path: string): boolean {
+  const normalized = stripExtendedPrefix(path).replace(/\//g, '\\').toLowerCase();
+  return /^[a-z]:\\(program files( \(x86\))?|programdata)(\\|$)/i.test(normalized);
+}
 
 function candidateStatusBadge(item: MigrationCandidate): {
   label: string;
@@ -276,7 +282,13 @@ export function MigratorView({
       await loadMigrated();
       if (commonLoaded) void loadCommon();
     } catch (e) {
-      onNotify({ type: 'error', message: `清理无效记录失败：${toErrorMessage(e)}` });
+      const msg = toErrorMessage(e);
+      if (isUserCancelledUacError(msg)) {
+        setOrphanTarget(null);
+        onNotify({ type: 'info', message: '已取消管理员授权' });
+      } else {
+        onNotify({ type: 'error', message: `清理无效记录失败：${msg}` });
+      }
     } finally {
       setRemovingOrphan(false);
     }
@@ -323,12 +335,12 @@ export function MigratorView({
     const displayPath = stripExtendedPrefix(item.sourcePath);
     const badge = candidateStatusBadge(item);
     const isBlocked = item.riskLevel === 'blocked';
-    const disabled = isBlocked || item.alreadyMigrated || item.requiresAdmin;
+    const disabled = isBlocked || item.alreadyMigrated;
 
-    let disabledHint: string | undefined;
-    if (item.alreadyMigrated) disabledHint = '该项目已迁移，可在「已迁移」标签中管理或回迁';
-    else if (item.requiresAdmin) disabledHint = '位于 Program Files，需管理员权限（M4 即将开放）';
-    else if (isBlocked) disabledHint = item.blockReason || '当前不可迁移';
+    let actionHint: string | undefined;
+    if (item.alreadyMigrated) actionHint = '该项目已迁移，可在「已迁移」标签中管理或回迁';
+    else if (isBlocked) actionHint = item.blockReason || '当前不可迁移';
+    else if (item.requiresAdmin) actionHint = '位于系统受保护目录，迁移时将弹出一次 Windows UAC 确认框';
 
     return (
       <div
@@ -341,10 +353,10 @@ export function MigratorView({
           <div className="flex flex-wrap items-center gap-2">
             <span className="truncate text-sm font-medium">{item.name}</span>
             <span className={`rs-pill ${badge.className}`}>{badge.label}</span>
-            {item.requiresAdmin && (
+            {item.requiresAdmin && !isBlocked && (
               <span className="rs-pill bg-warn/15 text-warn">
-                <Lock size={10} />
-                需管理员权限（M4 即将开放）
+                <Shield size={10} />
+                需管理员权限
               </span>
             )}
           </div>
@@ -379,10 +391,19 @@ export function MigratorView({
             type="button"
             className="rs-btn rs-btn-sm rs-btn-primary"
             disabled={disabled}
-            title={disabledHint}
+            title={actionHint}
             onClick={() => setFlowTarget({ mode: 'migrate', candidate: item })}
           >
-            {item.alreadyMigrated ? '已迁移' : '迁移'}
+            {item.alreadyMigrated ? (
+              '已迁移'
+            ) : item.requiresAdmin && !isBlocked ? (
+              <>
+                <Shield size={12} />
+                迁移（需管理员）
+              </>
+            ) : (
+              '迁移'
+            )}
           </button>
         </div>
       </div>
@@ -625,6 +646,8 @@ export function MigratorView({
                   const { record, status, detail } = entry;
                   const badge = healthStatusBadge(status);
                   const healthy = status === 'healthy';
+                  const requiresAdmin =
+                    Boolean(record.requiresAdmin) || isAdminProtectedPath(record.sourcePath);
                   const srcDisplay = stripExtendedPrefix(record.sourcePath);
                   const dstDisplay = stripExtendedPrefix(record.targetPath);
 
@@ -637,6 +660,12 @@ export function MigratorView({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate text-sm font-medium">{record.appName}</span>
                           <span className={`rs-pill ${badge.className}`}>{badge.label}</span>
+                          {requiresAdmin && (
+                            <span className="rs-pill bg-warn/15 text-warn">
+                              <Shield size={10} />
+                              需管理员权限
+                            </span>
+                          )}
                           <span className="text-[11px] text-muted tabular-nums">
                             {formatBytes(record.totalBytes)} · 迁移于 {formatTimestamp(record.migratedAt)}
                           </span>
@@ -671,15 +700,25 @@ export function MigratorView({
                           <button
                             type="button"
                             className="rs-btn rs-btn-sm"
+                            title={
+                              requiresAdmin
+                                ? '回迁系统受保护目录将请求一次 Windows UAC 确认'
+                                : undefined
+                            }
                             onClick={() => setFlowTarget({ mode: 'restore', entry })}
                           >
-                            <RotateCcw size={12} />
-                            一键回迁
+                            {requiresAdmin ? <Shield size={12} /> : <RotateCcw size={12} />}
+                            {requiresAdmin ? '一键回迁（需管理员）' : '一键回迁'}
                           </button>
                         ) : (
                           <button
                             type="button"
                             className="rs-btn rs-btn-sm text-danger"
+                            title={
+                              requiresAdmin
+                                ? '移除系统受保护目录中的悬空联接点将请求一次 Windows UAC 确认'
+                                : undefined
+                            }
                             onClick={() => openOrphanModal(entry)}
                           >
                             <Trash2 size={12} />
@@ -714,6 +753,10 @@ export function MigratorView({
           defaultMigrationRoot={settings.defaultMigrationRoot}
           onClose={() => setFlowTarget(null)}
           onSuccess={handleFlowSuccess}
+          onUacCancelled={() => {
+            setFlowTarget(null);
+            onNotify({ type: 'info', message: '已取消管理员授权' });
+          }}
         />
       )}
 
@@ -759,14 +802,26 @@ export function MigratorView({
               {(orphanTarget.status === 'targetMissing' ||
                 orphanTarget.status === 'targetMismatch' ||
                 orphanTarget.actualJunctionTarget !== null) && (
-                <label className="flex cursor-pointer items-center gap-2.5 text-fg">
-                  <Checkbox
-                    checked={removeDanglingJunction}
-                    label="同时移除悬空联接点"
-                    onChange={setRemoveDanglingJunction}
-                  />
-                  <span>同时移除原路径处的悬空联接点</span>
-                </label>
+                <>
+                  <label className="flex cursor-pointer items-center gap-2.5 text-fg">
+                    <Checkbox
+                      checked={removeDanglingJunction}
+                      label="同时移除悬空联接点"
+                      onChange={setRemoveDanglingJunction}
+                    />
+                    <span>同时移除原路径处的悬空联接点</span>
+                  </label>
+                  {removeDanglingJunction &&
+                    (Boolean(orphanTarget.record.requiresAdmin) ||
+                      isAdminProtectedPath(orphanTarget.record.sourcePath)) && (
+                      <div className="flex items-start gap-2 rounded-card border border-line bg-hover/40 px-3 py-2 text-muted">
+                        <Shield size={13} className="mt-0.5 shrink-0 text-accent" />
+                        <span>
+                          移除系统受保护目录中的悬空联接点将请求一次 Windows UAC 确认。
+                        </span>
+                      </div>
+                    )}
+                </>
               )}
             </div>
 

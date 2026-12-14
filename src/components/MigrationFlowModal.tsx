@@ -7,6 +7,7 @@ import {
   LoaderCircle,
   Lock,
   RotateCcw,
+  Shield,
   ShieldAlert,
   TriangleAlert,
   X,
@@ -27,6 +28,7 @@ import {
   cancelActiveMigration,
   checkMigrationLocks,
   closeMigrationLocks,
+  isUserCancelledUacError,
   listMigrationDrives,
   onMigrationProgress,
   pickDirectory,
@@ -54,17 +56,28 @@ type Props = {
   defaultMigrationRoot: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
+  onUacCancelled?: () => void;
 };
+
+function isAdminProtectedPath(path: string): boolean {
+  const normalized = stripExtendedPrefix(path).replace(/\//g, '\\').toLowerCase();
+  return /^[a-z]:\\(program files( \(x86\))?|programdata)(\\|$)/i.test(normalized);
+}
 
 export function MigrationFlowModal({
   target,
   defaultMigrationRoot,
   onClose,
   onSuccess,
+  onUacCancelled,
 }: Props) {
   const isMigrate = target.mode === 'migrate';
   const sourcePath = isMigrate ? target.candidate.sourcePath : target.entry.record.sourcePath;
   const appName = isMigrate ? target.candidate.name : target.entry.record.appName;
+  const requiresAdmin = isMigrate
+    ? target.candidate.requiresAdmin || isAdminProtectedPath(target.candidate.sourcePath)
+    : Boolean(target.entry.record.requiresAdmin) ||
+      isAdminProtectedPath(target.entry.record.sourcePath);
   const sourceDrive = extractDriveLetter(sourcePath);
 
   const [step, setStep] = useState<Step>('target');
@@ -226,6 +239,8 @@ export function MigrationFlowModal({
           appName: target.candidate.name,
           sourcePath: target.candidate.sourcePath,
           targetPath: dest,
+          requiresAdmin,
+          category: target.candidate.category,
         });
         if (!disposedRef.current) {
           onSuccess(`已完成「${record.appName}」搬家至 ${stripExtendedPrefix(record.targetPath)}`);
@@ -238,7 +253,16 @@ export function MigrationFlowModal({
       }
     } catch (e) {
       if (!disposedRef.current) {
-        setExecError(toErrorMessage(e));
+        const msg = toErrorMessage(e);
+        if (isUserCancelledUacError(msg)) {
+          if (onUacCancelled) {
+            onUacCancelled();
+          } else {
+            onClose();
+          }
+          return;
+        }
+        setExecError(msg);
       }
     } finally {
       cleanupProgressListener();
@@ -247,7 +271,16 @@ export function MigrationFlowModal({
         setCancelling(false);
       }
     }
-  }, [cleanupProgressListener, isMigrate, onSuccess, target, targetRoot]);
+  }, [
+    cleanupProgressListener,
+    isMigrate,
+    onClose,
+    onSuccess,
+    onUacCancelled,
+    requiresAdmin,
+    target,
+    targetRoot,
+  ]);
 
   async function runLockCheck(proceedIfClear: boolean) {
     setCheckingLocks(true);
@@ -451,6 +484,15 @@ export function MigrationFlowModal({
                 </div>
               )}
 
+              {requiresAdmin && (
+                <div className="flex items-start gap-2.5 rounded-card border border-line bg-hover/40 px-4 py-2.5 text-xs text-muted">
+                  <Shield size={14} className="mt-0.5 shrink-0 text-accent" />
+                  <span>
+                    该程序位于系统受保护目录，开始后将弹出一次 Windows UAC 确认框；仅用于本次操作，RepoSlim 主程序不会常驻管理员权限。
+                  </span>
+                </div>
+              )}
+
               <div>
                 <div className="mb-2 flex items-center justify-between text-xs">
                   <span className="font-medium text-fg">选择目标磁盘（仅固定 NTFS 分区）</span>
@@ -619,6 +661,15 @@ export function MigrationFlowModal({
                   回迁将先完整拷贝数据并校验完整性，再原子移除原目录联接点并恢复原文件夹，不会丢失任何文件。
                 </span>
               </div>
+
+              {requiresAdmin && (
+                <div className="flex items-start gap-2.5 rounded-card border border-line bg-hover/40 px-4 py-2.5 text-xs text-muted">
+                  <Shield size={14} className="mt-0.5 shrink-0 text-accent" />
+                  <span>
+                    该程序位于系统受保护目录，开始后将弹出一次 Windows UAC 确认框；仅用于本次操作，RepoSlim 主程序不会常驻管理员权限。
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

@@ -4,6 +4,7 @@
 //! - Layer 4: Startup WAL crash recovery & ledger health inspection (`journal`)
 //! - Layer 5: Equal-grade transactional lossless restore (`engine`)
 
+pub mod elevated;
 pub mod engine;
 pub mod journal;
 pub mod preflight;
@@ -50,6 +51,31 @@ pub use scanner::{
 pub struct MigrationState {
     pub cancel_flag: Arc<AtomicBool>,
     pub run_mutex: Arc<Mutex<()>>,
+    pub active_elevated_cancel_flag: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl MigrationState {
+    /// Registers or clears the active elevated worker's cancel flag file path.
+    pub fn set_elevated_cancel_flag(&self, path: Option<PathBuf>) {
+        let mut guard = self
+            .active_elevated_cancel_flag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = path;
+    }
+
+    /// Signals cancellation to both in-process tasks and any active elevated worker.
+    pub fn trigger_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let cancel_path = self
+            .active_elevated_cancel_flag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(path) = cancel_path {
+            let _ = fs::write(to_fs_path(&path), b"1");
+        }
+    }
 }
 
 /// Default free-space safety buffer added on top of the percentage overhead (512 MiB).
@@ -149,20 +175,50 @@ pub struct MigrationProgress {
 }
 
 /// Configurable thresholds and internal test switches for migration & restore operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MigrationOptions {
     /// Allows migrating within the same volume (intended for single-drive CI / unit tests).
+    #[serde(default)]
     pub allow_same_volume_for_test: bool,
     /// Extra free-space margin in bytes required on the destination volume.
+    #[serde(default = "default_extra_free_space_margin_bytes")]
     pub extra_free_space_margin_bytes: u64,
     /// Percentage multiplier applied to source bytes when computing required free space (e.g. 115).
+    #[serde(default = "default_free_space_ratio_percent")]
     pub free_space_ratio_percent: u64,
     /// Maximum retry attempts for atomic rename / junction / cleanup steps.
+    #[serde(default = "default_swap_retry_count")]
     pub swap_retry_count: usize,
     /// Delay in milliseconds between retry attempts.
+    #[serde(default = "default_swap_retry_delay_ms")]
     pub swap_retry_delay_ms: u64,
     /// Optional deterministic free-space override for cross-platform unit testing.
+    #[serde(default)]
     pub override_target_free_bytes_for_test: Option<u64>,
+    /// When `true`, skips persisting `migrations.json` inside the engine (used by elevated workers
+    /// so the standard-privilege main process remains the sole owner of the ledger file).
+    #[serde(default)]
+    pub skip_ledger_write: bool,
+    /// When `true`, hardens target directory ACLs after `Swapping` to match `Program Files`.
+    #[serde(default)]
+    pub harden_program_files_acl: bool,
+}
+
+fn default_extra_free_space_margin_bytes() -> u64 {
+    DEFAULT_EXTRA_FREE_SPACE_MARGIN_BYTES
+}
+
+fn default_free_space_ratio_percent() -> u64 {
+    DEFAULT_FREE_SPACE_RATIO_PERCENT
+}
+
+fn default_swap_retry_count() -> usize {
+    DEFAULT_SWAP_RETRY_COUNT
+}
+
+fn default_swap_retry_delay_ms() -> u64 {
+    DEFAULT_SWAP_RETRY_DELAY_MS
 }
 
 impl Default for MigrationOptions {
@@ -174,6 +230,8 @@ impl Default for MigrationOptions {
             swap_retry_count: DEFAULT_SWAP_RETRY_COUNT,
             swap_retry_delay_ms: DEFAULT_SWAP_RETRY_DELAY_MS,
             override_target_free_bytes_for_test: None,
+            skip_ledger_write: false,
+            harden_program_files_acl: false,
         }
     }
 }
@@ -189,7 +247,8 @@ impl MigrationOptions {
 }
 
 /// Input parameters for a transactional directory migration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MigrationRequest {
     /// Human-readable software/folder label stored in the migration ledger.
     pub app_name: String,
@@ -199,7 +258,11 @@ pub struct MigrationRequest {
     pub target_path: PathBuf,
     /// RepoSlim AppData directory hosting `migration_journal.json` and `migrations.json`.
     pub app_data_dir: PathBuf,
+    /// Whether this migration requires elevated administrator privileges.
+    #[serde(default)]
+    pub requires_admin: bool,
     /// Tuning & test options.
+    #[serde(default)]
     pub options: MigrationOptions,
 }
 
@@ -214,6 +277,8 @@ pub struct MigrationRecord {
     pub total_bytes: u64,
     pub total_files: u64,
     pub migrated_at: u64,
+    #[serde(default)]
+    pub requires_admin: bool,
 }
 
 /// Structured error returned by the migration engine, preflight, journal, or restore flow.
@@ -223,6 +288,7 @@ pub enum MigratorError {
     Busy,
     PreflightFailed(PreflightReport),
     Cancelled,
+    UserCancelledUac,
     SourceModifiedDuringCopy {
         path: String,
     },
@@ -265,6 +331,11 @@ impl fmt::Display for MigratorError {
                 write!(f, "preflight validation failed: {summary}")
             }
             Self::Cancelled => write!(f, "migration transaction was cancelled"),
+            Self::UserCancelledUac => write!(
+                f,
+                "{}: 已取消管理员授权",
+                elevated::USER_CANCELLED_UAC_CODE
+            ),
             Self::SourceModifiedDuringCopy { path } => {
                 write!(f, "source directory was modified during copy: {path}")
             }

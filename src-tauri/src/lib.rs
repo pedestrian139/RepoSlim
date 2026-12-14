@@ -52,6 +52,7 @@ pub fn run() {
             commands::migrator_ipc::restore_migrated_record,
             commands::migrator_ipc::remove_orphan_migration_record,
             commands::migrator_ipc::check_and_recover_migration_journal,
+            commands::migrator_ipc::recover_admin_migration_journal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");
