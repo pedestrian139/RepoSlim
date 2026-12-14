@@ -58,6 +58,8 @@
   --rs-stack-python: #f59e0b;
   --rs-stack-java: #8b5cf6;
   --rs-stack-other: #9ca3af;
+  --rs-chip-bg: #f3f4f6;
+  --rs-chip-border: rgba(0, 0, 0, 0.07);
 }
 
 :root[data-theme="dark"] {
@@ -82,6 +84,8 @@
   --rs-stack-python: #fbbf24;
   --rs-stack-java: #a78bfa;
   --rs-stack-other: #8a8a8a;
+  --rs-chip-bg: #262628;
+  --rs-chip-border: rgba(255, 255, 255, 0.08);
 }
 
 /* ---------- macOS (Apple HIG) ---------- */
@@ -402,6 +406,33 @@ button:disabled {
   font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
+}
+
+/* Antigravity-style neutral file/directory capsule: color stays only on the 14px SVG icon. */
+.rs-tech-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--rs-chip-border);
+  border-radius: 6px;
+  background: var(--rs-chip-bg);
+  color: var(--rs-text);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.rs-tech-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  object-fit: contain;
+  user-select: none;
+}
+
+:root[data-theme="dark"] .rs-tech-icon-invert-dark {
+  filter: brightness(0) invert(0.92);
 }
 
 /* Segmented control: Fluent button group on Windows, HIG segmented on macOS. */

@@ -62,7 +62,7 @@ export const ECOSYSTEM_META: Record<
   { label: string; badgeClass: string }
 > = {
   node: {
-    label: 'Node',
+    label: 'Node.js / 前端',
     badgeClass: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
   },
   rust: {
@@ -76,5 +76,49 @@ export const ECOSYSTEM_META: Record<
   'java-gradle': {
     label: 'Java / Gradle',
     badgeClass: 'bg-violet-500/15 text-violet-300 ring-violet-500/30',
+  },
+  'java-maven': {
+    label: 'Java / Maven',
+    badgeClass: 'bg-rose-500/15 text-rose-300 ring-rose-500/30',
+  },
+  'cpp-cmake': {
+    label: 'C/C++ (CMake)',
+    badgeClass: 'bg-blue-500/15 text-blue-300 ring-blue-500/30',
+  },
+  dotnet: {
+    label: 'C# / .NET',
+    badgeClass: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
+  },
+  swift: {
+    label: 'Swift (SPM)',
+    badgeClass: 'bg-orange-500/15 text-orange-300 ring-orange-500/30',
+  },
+  zig: {
+    label: 'Zig',
+    badgeClass: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
+  },
+  scala: {
+    label: 'Scala (sbt)',
+    badgeClass: 'bg-red-500/15 text-red-300 ring-red-500/30',
+  },
+  elixir: {
+    label: 'Elixir (Mix)',
+    badgeClass: 'bg-purple-500/15 text-purple-300 ring-purple-500/30',
+  },
+  flutter: {
+    label: 'Flutter / Dart',
+    badgeClass: 'bg-cyan-500/15 text-cyan-300 ring-cyan-500/30',
+  },
+  unity: {
+    label: 'Unity',
+    badgeClass: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
+  },
+  godot: {
+    label: 'Godot',
+    badgeClass: 'bg-blue-500/15 text-blue-300 ring-blue-500/30',
+  },
+  unreal: {
+    label: 'Unreal Engine',
+    badgeClass: 'bg-zinc-500/15 text-zinc-300 ring-zinc-500/30',
   },
 };

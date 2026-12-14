@@ -1,23 +1,70 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Ban, Eye, Link2Off, Lock, Recycle, Ruler, ShieldCheck, TriangleAlert } from 'lucide-react';
 import type { DefaultCleanMode } from '../lib/settings';
 import { getRules } from '../lib/tauri';
 import type { AnchorSpec, CleanRule } from '../types';
 import { Segmented } from './Segmented';
-import { StackTag } from './Tags';
+import {
+  getTechStackLabel,
+  resolveTechStack,
+  TECH_STACK_ORDER,
+  TechIcon,
+  type TechStackId,
+} from './TechIcon';
 
-type RuleRow = { id: string; name: string; target: string; anchor: string; stack: string };
+type RuleRow = { id: string; target: string; anchor: string; stack: string };
+type AnchorBucket = { anchor: string; targets: string[] };
+type StackGroup = { stack: TechStackId; label: string; buckets: AnchorBucket[] };
 
-/** Built-in T1 rules (docs/CONTRACT_v0.5.md §1), shown when `get_rules` is unavailable. */
+const NODE_ANCHOR = '同级 package.json';
+const PYTHON_TOOL_ANCHOR = '同级 pyproject.toml / setup.py / setup.cfg / requirements.txt';
+const GRADLE_ANCHOR = '同级 build.gradle(.kts) / settings.gradle(.kts)';
+const CMAKE_ANCHOR = '同级 CMakeLists.txt 且内部含 CMakeCache.txt';
+const UNITY_ANCHOR = '同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/';
+const DOTNET_ANCHOR = '同级 *.csproj / *.fsproj / *.vbproj（排除 Unity）';
+
+/** Built-in 15-stack T1 rules shown when `get_rules` IPC is unavailable. */
 const FALLBACK_RULES: RuleRow[] = [
-  { id: 'node-modules', name: 'node_modules', target: 'node_modules/', anchor: '同级 package.json', stack: 'node' },
-  { id: 'next', name: 'Next.js 缓存', target: '.next/', anchor: '同级 package.json', stack: 'node' },
-  { id: 'rust-target', name: 'Rust target', target: 'target/', anchor: '同级 Cargo.toml', stack: 'rust' },
-  { id: 'dot-venv', name: '.venv', target: '.venv/', anchor: '内部 pyvenv.cfg', stack: 'python' },
-  { id: 'venv', name: 'venv', target: 'venv/', anchor: '内部 pyvenv.cfg', stack: 'python' },
-  { id: 'pycache', name: '__pycache__', target: '__pycache__/', anchor: '内部 *.pyc', stack: 'python' },
-  { id: 'gradle-cache', name: '.gradle', target: '.gradle/', anchor: '同级 settings.gradle(.kts) / build.gradle(.kts)', stack: 'gradle' },
-  { id: 'gradle-build', name: 'Gradle build', target: 'build/', anchor: '同级 build.gradle(.kts)', stack: 'gradle' },
+  { id: 'node-modules', target: 'node_modules', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'next-build', target: '.next', anchor: '同级 package.json / next.config.*', stack: 'node' },
+  { id: 'nuxt-build', target: '.nuxt', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'svelte-kit-build', target: '.svelte-kit', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'turbo-cache', target: '.turbo', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'parcel-cache', target: '.parcel-cache', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'angular-cache', target: '.angular', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'vite-cache', target: '.vite', anchor: NODE_ANCHOR, stack: 'node' },
+  { id: 'rust-target', target: 'target', anchor: '同级 Cargo.toml', stack: 'rust' },
+  { id: 'python-venv-dot', target: '.venv', anchor: '内部 pyvenv.cfg', stack: 'python' },
+  { id: 'python-venv', target: 'venv', anchor: '内部 pyvenv.cfg', stack: 'python' },
+  { id: 'python-pycache', target: '__pycache__', anchor: '同级 Python 源码/清单或内部 *.pyc', stack: 'python' },
+  { id: 'python-tox', target: '.tox', anchor: PYTHON_TOOL_ANCHOR, stack: 'python' },
+  { id: 'python-nox', target: '.nox', anchor: PYTHON_TOOL_ANCHOR, stack: 'python' },
+  { id: 'python-pytest-cache', target: '.pytest_cache', anchor: PYTHON_TOOL_ANCHOR, stack: 'python' },
+  { id: 'python-mypy-cache', target: '.mypy_cache', anchor: PYTHON_TOOL_ANCHOR, stack: 'python' },
+  { id: 'python-ruff-cache', target: '.ruff_cache', anchor: PYTHON_TOOL_ANCHOR, stack: 'python' },
+  { id: 'gradle-cache', target: '.gradle', anchor: GRADLE_ANCHOR, stack: 'java-gradle' },
+  { id: 'gradle-build', target: 'build', anchor: GRADLE_ANCHOR, stack: 'java-gradle' },
+  { id: 'maven-target', target: 'target', anchor: '同级 pom.xml', stack: 'java-maven' },
+  { id: 'cmake-build', target: 'build', anchor: CMAKE_ANCHOR, stack: 'cpp-cmake' },
+  { id: 'cmake-build-prefix', target: 'cmake-build-*', anchor: CMAKE_ANCHOR, stack: 'cpp-cmake' },
+  { id: 'dotnet-bin', target: 'bin', anchor: DOTNET_ANCHOR, stack: 'dotnet' },
+  { id: 'dotnet-obj', target: 'obj', anchor: DOTNET_ANCHOR, stack: 'dotnet' },
+  { id: 'swift-build', target: '.build', anchor: '同级 Package.swift', stack: 'swift' },
+  { id: 'zig-dot-cache', target: '.zig-cache', anchor: '同级 build.zig', stack: 'zig' },
+  { id: 'zig-cache', target: 'zig-cache', anchor: '同级 build.zig', stack: 'zig' },
+  { id: 'zig-out', target: 'zig-out', anchor: '同级 build.zig', stack: 'zig' },
+  { id: 'scala-target', target: 'target', anchor: '同级 build.sbt', stack: 'scala' },
+  { id: 'elixir-build', target: '_build', anchor: '同级 mix.exs', stack: 'elixir' },
+  { id: 'elixir-deps', target: 'deps', anchor: '同级 mix.exs', stack: 'elixir' },
+  { id: 'flutter-build', target: 'build', anchor: '同级 pubspec.yaml', stack: 'flutter' },
+  { id: 'flutter-dart-tool', target: '.dart_tool', anchor: '同级 pubspec.yaml', stack: 'flutter' },
+  { id: 'unity-library', target: 'Library', anchor: UNITY_ANCHOR, stack: 'unity' },
+  { id: 'unity-temp', target: 'Temp', anchor: UNITY_ANCHOR, stack: 'unity' },
+  { id: 'unity-obj', target: 'Obj', anchor: UNITY_ANCHOR, stack: 'unity' },
+  { id: 'unity-logs', target: 'Logs', anchor: UNITY_ANCHOR, stack: 'unity' },
+  { id: 'godot-cache', target: '.godot', anchor: '同级 project.godot', stack: 'godot' },
+  { id: 'unreal-intermediate', target: 'Intermediate', anchor: '同级 *.uproject', stack: 'unreal' },
+  { id: 'unreal-ddc', target: 'DerivedDataCache', anchor: '同级 *.uproject', stack: 'unreal' },
 ];
 
 function describeAnchor(a: AnchorSpec): string {
@@ -25,6 +72,8 @@ function describeAnchor(a: AnchorSpec): string {
   switch (a.kind) {
     case 'siblingFile':
       return `同级 ${a.value}`;
+    case 'siblingDir':
+      return `同级 ${a.value}/`;
     case 'internalFile':
       return `内部 ${a.value}`;
     case 'siblingExtension':
@@ -34,14 +83,52 @@ function describeAnchor(a: AnchorSpec): string {
   }
 }
 
+function summarizeRuleAnchors(r: CleanRule): string {
+  if (r.anchorSummary) return r.anchorSummary;
+  const primary = r.anchors.map(describeAnchor).join(' / ');
+  const req = r.requiredAnchors?.map(describeAnchor).join(' 且 ');
+  const exc = r.excludeAnchors?.map(describeAnchor).join(' / ');
+  let text = req ? `${primary} 且 ${req}` : primary;
+  if (exc) text += `（排除 ${exc}）`;
+  return text;
+}
+
 function toRow(r: CleanRule): RuleRow {
   return {
     id: r.id,
-    name: r.name,
     target: r.targetDir,
-    anchor: r.anchors.map(describeAnchor).join(' / '),
+    anchor: summarizeRuleAnchors(r),
     stack: r.ecosystem,
   };
+}
+
+function groupRulesByStack(rows: RuleRow[]): StackGroup[] {
+  const map = new Map<TechStackId, Map<string, string[]>>();
+
+  for (const row of rows) {
+    const stack = resolveTechStack(row.stack);
+    if (!stack) continue;
+    let buckets = map.get(stack);
+    if (!buckets) {
+      buckets = new Map<string, string[]>();
+      map.set(stack, buckets);
+    }
+    const list = buckets.get(row.anchor) ?? [];
+    if (!list.includes(row.target)) list.push(row.target);
+    buckets.set(row.anchor, list);
+  }
+
+  return TECH_STACK_ORDER.flatMap((stack) => {
+    const buckets = map.get(stack);
+    if (!buckets || buckets.size === 0) return [];
+    return [
+      {
+        stack,
+        label: getTechStackLabel(stack),
+        buckets: [...buckets.entries()].map(([anchor, targets]) => ({ anchor, targets })),
+      },
+    ];
+  });
 }
 
 const RED_LINES = [
@@ -81,6 +168,8 @@ export function RulesView({
       alive = false;
     };
   }, []);
+
+  const groups = useMemo(() => groupRulesByStack(rules), [rules]);
 
   return (
     <div className={embedded ? '' : 'rs-page h-full overflow-y-auto'}>
@@ -144,31 +233,38 @@ export function RulesView({
         </div>
       </section>
 
-      <h2 className="mb-2 mt-6 text-sm font-semibold">T1 锚点规则</h2>
-      <div className="rs-card overflow-hidden">
-        <table className="w-full text-left text-sm">
-          <thead className="text-xs text-muted">
-            <tr className="border-b border-line">
-              <th className="px-4 py-2 font-medium">规则</th>
-              <th className="px-4 py-2 font-medium">目标目录</th>
-              <th className="px-4 py-2 font-medium">锚点依据</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {rules.map((r) => (
-              <tr key={r.id}>
-                <td className="px-4 py-2.5">
-                  <span className="flex items-center gap-2">
-                    {r.name}
-                    <StackTag value={r.stack} />
-                  </span>
-                </td>
-                <td className="px-4 py-2.5 font-mono text-xs">{r.target}</td>
-                <td className="px-4 py-2.5 text-xs text-muted">{r.anchor}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="mb-2 mt-6 flex items-baseline justify-between gap-2">
+        <h2 className="text-sm font-semibold">T1 锚点规则</h2>
+        <span className="text-xs text-muted tabular-nums">
+          {groups.length} 大技术栈 · {rules.length} 条规则
+        </span>
+      </div>
+      <div className="rs-card divide-y divide-line overflow-hidden">
+        {groups.map((group) => (
+          <div
+            key={group.stack}
+            className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-start sm:gap-4"
+          >
+            <div className="flex w-40 shrink-0 items-center gap-2 pt-0.5">
+              <TechIcon stack={group.stack} size={16} />
+              <span className="truncate text-[13px] font-medium">{group.label}</span>
+            </div>
+            <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+              {group.buckets.map((bucket) => (
+                <div key={bucket.anchor} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {bucket.targets.map((target) => (
+                      <span key={target} className="rs-tech-chip font-mono">
+                        {target}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="text-xs text-muted">{bucket.anchor}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
       </div>
 
       <h2 className="mb-2 mt-6 flex items-center gap-1.5 text-sm font-semibold">

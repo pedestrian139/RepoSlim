@@ -12,8 +12,30 @@ export const STACK_META: Record<StackKey, { label: string; color: string }> = {
 export function stackOf(value: string): StackKey {
   const v = value.toLowerCase();
   if (v.includes('rust') || v === 'target') return 'rust';
-  if (v.includes('node') || v.includes('next') || v.includes('npm')) return 'node';
-  if (v.includes('py') || v.includes('venv')) return 'python';
-  if (v.includes('gradle') || v.includes('java')) return 'java';
+  if (
+    v.includes('node') ||
+    v.includes('next') ||
+    v.includes('nuxt') ||
+    v.includes('svelte') ||
+    v.includes('turbo') ||
+    v.includes('parcel') ||
+    v.includes('angular') ||
+    v.includes('vite') ||
+    v.includes('npm')
+  ) {
+    return 'node';
+  }
+  if (
+    v.includes('py') ||
+    v.includes('venv') ||
+    v.includes('tox') ||
+    v.includes('nox') ||
+    v.includes('pytest') ||
+    v.includes('mypy') ||
+    v.includes('ruff')
+  ) {
+    return 'python';
+  }
+  if (v.includes('gradle') || v.includes('maven') || v.includes('java')) return 'java';
   return 'other';
 }

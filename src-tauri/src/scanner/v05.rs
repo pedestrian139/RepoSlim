@@ -18,8 +18,8 @@ use crate::scanner::{self, ScanError, ScanItem};
 const MS_PER_DAY: i64 = 86_400_000;
 const RECOMMENDED_INACTIVE_DAYS: u32 = 30;
 
-/// Project-level manifest/anchor filenames used for fallback `project_root` resolution
-/// when no `.git` directory is found within `workspace_path`.
+/// Project-level manifest/anchor filenames or `/`-separated relative paths used for
+/// fallback `project_root` resolution when no `.git` directory is found within `workspace_path`.
 const PROJECT_ANCHOR_FILES: &[&str] = &[
     "Cargo.toml",
     "package.json",
@@ -34,7 +34,18 @@ const PROJECT_ANCHOR_FILES: &[&str] = &[
     "setup.py",
     "setup.cfg",
     "Pipfile",
+    "CMakeLists.txt",
+    "pubspec.yaml",
+    "Package.swift",
+    "build.zig",
+    "build.sbt",
+    "mix.exs",
+    "project.godot",
+    "ProjectSettings/ProjectVersion.txt",
 ];
+
+/// Wildcard project manifest extensions used for fallback `project_root` resolution.
+const PROJECT_ANCHOR_EXTENSIONS: &[&str] = &["csproj", "fsproj", "vbproj", "uproject"];
 
 /// Build/cache directory names excluded from source activity traversal.
 const EXCLUDED_SOURCE_DIRS: &[&str] = &[
@@ -44,7 +55,40 @@ const EXCLUDED_SOURCE_DIRS: &[&str] = &[
     "build",
     "venv",
     "__pycache__",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".angular",
+    ".vite",
+    ".venv",
+    ".tox",
+    ".nox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".build",
+    ".zig-cache",
+    "zig-cache",
+    "zig-out",
+    "_build",
+    "deps",
+    ".dart_tool",
+    "bin",
+    "obj",
+    "Library",
+    "Temp",
+    "Obj",
+    "Logs",
+    ".godot",
+    "Intermediate",
+    "DerivedDataCache",
 ];
+
+/// Build/cache directory name prefixes excluded from source activity traversal.
+const EXCLUDED_SOURCE_DIR_PREFIXES: &[&str] = &["cmake-build-"];
 
 /// Manifest/config files that share source-like extensions but should not mask real source inactivity.
 const EXCLUDED_CONFIG_FILENAMES: &[&str] = &[
@@ -62,7 +106,7 @@ const SOURCE_FILE_EXTENSIONS: &[&str] = &[
     "pyi", "pyx", "go", "java", "kt", "scala", "groovy", "c", "h", "cc", "cpp", "cxx", "hpp",
     "hxx", "cs", "swift", "m", "mm", "rb", "php", "dart", "ex", "exs", "hs", "lua", "zig", "sh",
     "bash", "zsh", "ps1", "sql", "html", "htm", "css", "scss", "sass", "less", "proto", "graphql",
-    "gql", "sol", "nim", "r", "jl", "clj", "cljs", "erl", "fs", "fsx", "ml", "mli",
+    "gql", "sol", "nim", "r", "jl", "clj", "cljs", "erl", "fs", "fsx", "ml", "mli", "gd", "vb",
 ];
 
 /// Verified target metadata cached by `scan_workspace` for `clean_items` lookup.
@@ -232,8 +276,9 @@ fn build_slim_item(item: &ScanItem, project_root: &Path) -> SlimItem {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| item.anchor_path.display().to_string());
-    let has_rust_release =
-        item.rule_id == "rust-target" && has_non_symlink_release_dir(&item.path);
+    let has_rust_release = item.ecosystem == Ecosystem::Rust
+        && item.rule_id == "rust-target"
+        && has_non_symlink_release_dir(&item.path);
 
     SlimItem {
         id: stable_id("item", &path_identity_key(&item.path)),
@@ -361,13 +406,60 @@ fn has_real_git_dir(dir: &Path) -> bool {
 }
 
 fn has_project_anchor_file(dir: &Path) -> bool {
-    PROJECT_ANCHOR_FILES.iter().any(|name| {
-        let candidate = to_fs_path(&dir.join(name));
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) => !is_symlink_or_reparse(&meta) && meta.file_type().is_file(),
-            Err(_) => false,
+    let dir_fs = to_fs_path(dir);
+
+    for rel in PROJECT_ANCHOR_FILES {
+        if has_safe_relative_file(&dir_fs, rel) {
+            return true;
         }
-    })
+    }
+
+    let Ok(entries) = std::fs::read_dir(&dir_fs) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let matches_ext = PROJECT_ANCHOR_EXTENSIONS
+            .iter()
+            .any(|wanted| ext.eq_ignore_ascii_case(wanted));
+        if matches_ext {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !is_symlink_or_reparse(&meta) && meta.file_type().is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn has_safe_relative_file(base_fs: &Path, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+
+    let mut cur = base_fs.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if is_symlink_or_reparse(&meta) {
+            return false;
+        }
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            return meta.file_type().is_file();
+        } else if !meta.is_dir() {
+            return false;
+        }
+    }
+    false
 }
 
 fn has_non_symlink_release_dir(target_dir: &Path) -> bool {
@@ -439,6 +531,12 @@ fn is_excluded_source_dir(name: &str) -> bool {
         || EXCLUDED_SOURCE_DIRS
             .iter()
             .any(|excluded| name.eq_ignore_ascii_case(excluded))
+        || EXCLUDED_SOURCE_DIR_PREFIXES.iter().any(|prefix| {
+            name.as_bytes()
+                .get(..prefix.len())
+                .map(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                .unwrap_or(false)
+        })
 }
 
 fn is_valid_source_file(path: &Path, file_name: &str) -> bool {
@@ -465,12 +563,7 @@ fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {
 }
 
 fn ecosystem_tag(ecosystem: Ecosystem) -> &'static str {
-    match ecosystem {
-        Ecosystem::Node => "node",
-        Ecosystem::Rust => "rust",
-        Ecosystem::Python => "python",
-        Ecosystem::JavaGradle => "java-gradle",
-    }
+    ecosystem.as_tag()
 }
 
 fn to_relative_slash_path(item_path: &Path, project_root: &Path) -> String {
@@ -842,5 +935,153 @@ mod tests {
             );
         }
         assert!(session.get(&filtered.projects[0].items[0].id).is_some());
+    }
+
+    #[test]
+    fn unity_csproj_scan_produces_single_unity_obj_and_ignores_bin() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let unity = workspace.join("unity-game");
+
+        write_bytes(
+            &unity.join("ProjectSettings/ProjectVersion.txt"),
+            b"m_EditorVersion: 2022.3.20f1\n",
+        );
+        fs::create_dir_all(unity.join("Assets")).unwrap();
+        write_bytes(&unity.join("Assembly-CSharp.csproj"), b"<Project/>");
+        write_bytes(&unity.join("Obj/Debug/temp.obj"), &[b'o'; 512]);
+        write_bytes(&unity.join("bin/Debug/app.dll"), &[b'b'; 512]);
+
+        let scan = scan_workspace(workspace).expect("scan should succeed");
+        assert_eq!(scan.projects.len(), 1);
+        let proj = &scan.projects[0];
+        assert_eq!(proj.name, "unity-game");
+        assert_eq!(proj.tech_tags, vec!["unity".to_string()]);
+        assert_eq!(
+            proj.items.len(),
+            1,
+            "Obj must match Unity once and bin must not be matched by .NET"
+        );
+        assert_eq!(proj.items[0].category, "unity-obj");
+        assert_eq!(proj.items[0].relative_path, "Obj");
+    }
+
+    #[test]
+    fn maven_and_scala_target_release_never_sets_has_rust_release() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+
+        let rust_app = workspace.join("rust-app");
+        write_bytes(&rust_app.join("Cargo.toml"), b"[package]\nname=\"r\"\n");
+        write_bytes(&rust_app.join("target/release/app.exe"), &[b'r'; 256]);
+
+        let maven_app = workspace.join("maven-app");
+        write_bytes(&maven_app.join("pom.xml"), b"<project/>");
+        write_bytes(&maven_app.join("target/release/app.jar"), &[b'm'; 256]);
+
+        let scala_app = workspace.join("scala-app");
+        write_bytes(&scala_app.join("build.sbt"), b"name := \"s\"\n");
+        write_bytes(&scala_app.join("target/release/app.jar"), &[b's'; 256]);
+
+        let scan = scan_workspace(workspace).expect("scan should succeed");
+        assert_eq!(scan.projects.len(), 3);
+
+        for proj in &scan.projects {
+            let item = &proj.items[0];
+            match proj.name.as_str() {
+                "rust-app" => {
+                    assert_eq!(item.category, "rust-target");
+                    assert!(item.has_rust_release);
+                }
+                "maven-app" => {
+                    assert_eq!(item.category, "maven-target");
+                    assert!(!item.has_rust_release);
+                }
+                "scala-app" => {
+                    assert_eq!(item.category, "scala-target");
+                    assert!(!item.has_rust_release);
+                }
+                other => panic!("unexpected project: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn source_activity_ignores_unity_library_dotnet_obj_and_cmake_build_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+
+        // 1. Unity: old source in Assets/Scripts, fresh generated .cs inside Library/
+        let unity = workspace.join("stale-unity");
+        write_bytes(
+            &unity.join("ProjectSettings/ProjectVersion.txt"),
+            b"m_EditorVersion: 2022.3\n",
+        );
+        let unity_src = unity.join("Assets/Scripts/Player.cs");
+        write_bytes(&unity_src, b"public class Player {}");
+        set_mtime_days_ago(&unity_src, 45);
+        write_bytes(
+            &unity.join("Library/ScriptAssemblies/Generated.cs"),
+            b"// generated today",
+        );
+
+        // 2. .NET: old Program.cs, fresh generated .cs inside obj/ and bin/
+        let dotnet = workspace.join("stale-dotnet");
+        write_bytes(&dotnet.join("App.csproj"), b"<Project/>");
+        let dotnet_src = dotnet.join("Program.cs");
+        write_bytes(&dotnet_src, b"Console.WriteLine(1);");
+        set_mtime_days_ago(&dotnet_src, 45);
+        write_bytes(
+            &dotnet.join("obj/Debug/net8.0/App.AssemblyInfo.cs"),
+            b"// generated today",
+        );
+        write_bytes(&dotnet.join("bin/Debug/net8.0/out.cs"), b"// out today");
+
+        // 3. CMake: old main.cpp, fresh generated .cpp inside cmake-build-debug/
+        let cmake = workspace.join("stale-cmake");
+        write_bytes(&cmake.join("CMakeLists.txt"), b"project(demo)\n");
+        let cmake_src = cmake.join("src/main.cpp");
+        write_bytes(&cmake_src, b"int main() { return 0; }");
+        set_mtime_days_ago(&cmake_src, 45);
+        write_bytes(&cmake.join("cmake-build-debug/CMakeCache.txt"), b"# cache");
+        write_bytes(
+            &cmake.join("cmake-build-debug/generated.cpp"),
+            b"// generated today",
+        );
+
+        let scan = scan_workspace(workspace).expect("scan should succeed");
+        assert_eq!(scan.projects.len(), 3);
+
+        for proj in &scan.projects {
+            let days = proj
+                .source_active_days
+                .unwrap_or_else(|| panic!("{} should have source_active_days", proj.name));
+            assert!(
+                days >= 44,
+                "artifact files in {} must not refresh source_active_days, got {days}",
+                proj.name
+            );
+            assert!(proj.recommended_to_clean);
+        }
+    }
+
+    #[test]
+    fn non_git_project_root_resolves_new_stack_anchors() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+
+        let unreal = workspace.join("ue-project");
+        write_bytes(&unreal.join("MyGame.uproject"), b"{}");
+        write_bytes(&unreal.join("Intermediate/build.tmp"), &[1u8; 64]);
+
+        let flutter = workspace.join("flutter-app");
+        write_bytes(&flutter.join("pubspec.yaml"), b"name: demo\n");
+        write_bytes(&flutter.join(".dart_tool/package_config.json"), &[1u8; 64]);
+
+        let scan = scan_workspace(workspace).expect("scan should succeed");
+        assert_eq!(scan.projects.len(), 2);
+        let names: BTreeSet<&str> = scan.projects.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains("ue-project"));
+        assert!(names.contains("flutter-app"));
     }
 }

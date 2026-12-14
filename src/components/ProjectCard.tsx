@@ -2,7 +2,8 @@ import { ChevronRight, EyeOff, FolderOpen, Lock, Trash2 } from 'lucide-react';
 import { formatBytes, getAnchorLabel, stripExtendedPrefix } from '../lib/format';
 import type { ProjectGroup, RuntimeOS } from '../types/contract';
 import { Checkbox } from './Checkbox';
-import { ActivityPill, StackTag } from './Tags';
+import { ActivityPill } from './Tags';
+import { getTechStackLabel, TechChip, TechIcon } from './TechIcon';
 
 type Props = {
   os: RuntimeOS;
@@ -56,9 +57,16 @@ export function ProjectCard({
             className={`shrink-0 text-muted transition-transform ${expanded ? 'rotate-90' : ''}`}
           />
           <span className="truncate font-medium">{project.name}</span>
-          {project.techTags.map((t) => (
-            <StackTag key={t} value={t} />
-          ))}
+          {project.techTags.length > 0 && (
+            <span
+              className="flex shrink-0 items-center gap-1.5"
+              aria-label={project.techTags.map(getTechStackLabel).join('、')}
+            >
+              {project.techTags.map((t) => (
+                <TechIcon key={t} stack={t} size={15} title={getTechStackLabel(t)} />
+              ))}
+            </span>
+          )}
           <ActivityPill days={project.sourceActiveDays} />
           <span className="text-xs text-muted tabular-nums">{project.items.length} 项</span>
         </button>
@@ -110,11 +118,13 @@ export function ProjectCard({
                   onChange={(next) => onToggleItems([item.id], next)}
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate font-mono text-[13px]" title={stripExtendedPrefix(item.path)}>
-                    {item.relativePath}
-                  </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                    <StackTag value={item.category} />
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                    <TechChip
+                      stack={item.category}
+                      label={item.relativePath}
+                      title={`${getTechStackLabel(item.category)} · ${stripExtendedPrefix(item.path)}`}
+                      mono
+                    />
                     <span>
                       锚点 <code className="font-mono text-fg">{getAnchorLabel(item.anchorFile)}</code>
                     </span>

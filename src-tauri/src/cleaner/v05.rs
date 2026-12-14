@@ -151,7 +151,8 @@ fn execute_cached_target(
         }
     };
 
-    if verified.rule_id == "rust-target"
+    if cached.category == "rust-target"
+        && verified.rule_id == "rust-target"
         && keep_rust_release
         && has_non_symlink_release_dir(&verified.fs_path)
     {
@@ -662,5 +663,58 @@ mod tests {
         assert!(!app.join("node_modules").exists());
         assert!(app.join("package.json").exists());
         assert!(session.get(&valid_id).is_none());
+    }
+
+    #[test]
+    fn keep_rust_release_does_not_affect_maven_or_scala_target_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("ws");
+
+        let rust_app = workspace.join("rust-svc");
+        write_bytes(&rust_app.join("Cargo.toml"), b"[package]\nname=\"svc\"\n");
+        write_bytes(&rust_app.join("target/release/svc.exe"), &[b'R'; 512]);
+        write_bytes(&rust_app.join("target/debug/svc.exe"), &[b'D'; 256]);
+
+        let maven_app = workspace.join("maven-svc");
+        write_bytes(&maven_app.join("pom.xml"), b"<project/>");
+        write_bytes(&maven_app.join("target/release/svc.jar"), &[b'M'; 512]);
+        write_bytes(&maven_app.join("target/classes/Main.class"), &[b'C'; 256]);
+
+        let scala_app = workspace.join("scala-svc");
+        write_bytes(&scala_app.join("build.sbt"), b"name := \"svc\"\n");
+        write_bytes(&scala_app.join("target/release/svc.jar"), &[b'S'; 512]);
+
+        let (scan, cache) = scan_workspace_with_cache(&workspace).unwrap();
+        let session = ScanSessionState::new();
+        session.replace_all(cache);
+
+        let all_ids: Vec<String> = scan
+            .projects
+            .iter()
+            .flat_map(|p| p.items.iter().map(|i| i.id.clone()))
+            .collect();
+        assert_eq!(all_ids.len(), 3);
+
+        let report = clean_items_v05(
+            &CleanRequest {
+                item_ids: all_ids,
+                mode: CleanMode::Permanent,
+                keep_rust_release: true,
+            },
+            &session,
+            None,
+        );
+
+        assert_eq!(report.succeeded_count, 3);
+        assert!(report.failed_items.is_empty());
+        assert_eq!(report.freed_bytes, 256 + 512 + 256 + 512);
+
+        // Rust release is preserved while debug is deleted
+        assert!(rust_app.join("target/release/svc.exe").exists());
+        assert!(!rust_app.join("target/debug").exists());
+
+        // Maven & Scala target/ (including target/release/) are fully deleted
+        assert!(!maven_app.join("target").exists());
+        assert!(!scala_app.join("target").exists());
     }
 }

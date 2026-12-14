@@ -5,4 +5,5 @@ export type {
   AnchorSpec,
   CleanRule,
   Ecosystem,
+  TargetMatch,
 } from './cleaner';

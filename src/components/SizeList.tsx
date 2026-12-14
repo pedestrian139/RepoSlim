@@ -3,7 +3,7 @@ import { Lock } from 'lucide-react';
 import { formatBytes, getAnchorLabel, stripExtendedPrefix } from '../lib/format';
 import type { ProjectGroup } from '../types/contract';
 import { Checkbox } from './Checkbox';
-import { StackTag } from './Tags';
+import { getTechStackLabel, TechChip } from './TechIcon';
 
 type Props = {
   projects: ProjectGroup[];
@@ -32,12 +32,14 @@ export function SizeList({ projects, selected, onToggleItems }: Props) {
             />
             <span className="w-6 text-right text-xs text-muted tabular-nums">{idx + 1}</span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-mono text-[13px]" title={stripExtendedPrefix(item.path)}>
-                {item.relativePath}
-              </span>
-              <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                <span className="font-medium text-fg">{project.name}</span>
-                <StackTag value={item.category} />
+              <span className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                <TechChip
+                  stack={item.category}
+                  label={item.relativePath}
+                  title={`${getTechStackLabel(item.category)} · ${stripExtendedPrefix(item.path)}`}
+                  mono
+                />
+                <span className="truncate font-medium text-fg">{project.name}</span>
                 <span>
                   锚点 <code className="font-mono text-fg">{getAnchorLabel(item.anchorFile)}</code>
                 </span>

@@ -12,5 +12,5 @@ pub use path_norm::{
 };
 pub use registry::{
     default_rules, match_directory, match_directory_with_rules, AnchorSpec, CleanRule, Ecosystem,
-    RuleMatch, T1_RULES,
+    RuleMatch, TargetMatch, T1_RULES,
 };
