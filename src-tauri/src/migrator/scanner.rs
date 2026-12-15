@@ -12,7 +12,9 @@
 #[cfg(any(windows, test))]
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 #[cfg(any(windows, test))]
 use rayon::prelude::*;
@@ -22,8 +24,10 @@ use crate::migrator::journal::load_migrations;
 use crate::migrator::preflight::{
     is_common_container_path, is_protected_system_path, scan_source_tree_readonly,
 };
+#[cfg(any(windows, test))]
+use crate::migrator::normalize_comparable_path;
 use crate::migrator::{
-    clean_display_path, normalize_comparable_path, path_is_same_or_descendant, paths_equal,
+    clean_display_path, path_is_same_or_descendant, paths_equal,
     strip_nt_and_verbatim_prefix, MigrationRecord,
 };
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};

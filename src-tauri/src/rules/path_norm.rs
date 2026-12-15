@@ -12,17 +12,16 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 ///
 /// Always pass metadata obtained via `std::fs::symlink_metadata`, never `std::fs::metadata`.
 pub fn is_symlink_or_reparse(metadata: &Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 /// Pure function that normalizes a Windows path string into its extended-length `\\?\` form

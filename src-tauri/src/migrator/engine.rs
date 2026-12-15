@@ -167,9 +167,9 @@ where
     #[cfg(not(windows))]
     {
         let _ = (cancel_flag, hooks);
-        return Err(MigratorError::UnsupportedPlatform(
+        Err(MigratorError::UnsupportedPlatform(
             "NTFS junction migration is only supported on Windows".to_string(),
-        ));
+        ))
     }
 
     #[cfg(windows)]
@@ -675,9 +675,9 @@ where
     #[cfg(not(windows))]
     {
         let _ = (cancel_flag, &mut on_progress, record, hooks);
-        return Err(MigratorError::UnsupportedPlatform(
+        Err(MigratorError::UnsupportedPlatform(
             "NTFS junction restore is only supported on Windows".to_string(),
-        ));
+        ))
     }
 
     #[cfg(windows)]
