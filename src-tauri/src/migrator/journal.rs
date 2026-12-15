@@ -10,9 +10,10 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::{
-    clean_display_path, current_unix_ms, is_valid_junction_to, paths_equal, read_junction_target,
-    remove_dir_all_safe, remove_junction_only, retry_io, MigrationLock, MigrationRecord,
-    MigratorError, GLOBAL_MIGRATION_LOCK,
+    append_path_suffix, clean_display_path, current_unix_ms, is_valid_junction_to, paths_equal,
+    read_junction_target, remove_dir_all_safe, remove_junction_only, retry_io, MigrationLock,
+    MigrationRecord, MigratorError, BACKUP_DIR_SUFFIX, GLOBAL_MIGRATION_LOCK, RESTORE_DIR_SUFFIX,
+    STAGING_DIR_SUFFIX,
 };
 use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
@@ -33,9 +34,13 @@ pub enum JournalStage {
     Verifying,
     Swapping,
     Cleaning,
+    RestoringCopying,
+    RestoringSwapping,
+    RestoringCleaning,
 }
 
-/// Write-ahead log persisted to `<AppData>/migration_journal.json` during an active migration.
+/// Write-ahead log persisted to `<AppData>/migration_journal.json` during an active migration
+/// or transactional restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationJournal {
@@ -45,6 +50,8 @@ pub struct MigrationJournal {
     pub target_path: String,
     pub staging_path: String,
     pub backup_path: String,
+    #[serde(default)]
+    pub restore_path: Option<String>,
     pub stage: JournalStage,
     pub started_at: u64,
     pub total_files: u64,
@@ -60,7 +67,17 @@ pub enum RecoveryAction {
     CleanedStaging,
     RolledBackSourceFromBackup,
     CompletedCleaningFromValidJunction,
+    CompletedRestoreFromStaging,
     ClearedStaleJournal,
+}
+
+/// Deferred ledger synchronization payload returned when recovery runs with
+/// `skip_ledger_write == true` (inside an elevated worker).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct JournalRecoveryLedgerOp {
+    pub upsert_record: Option<MigrationRecord>,
+    pub remove_record_id: Option<String>,
 }
 
 /// Summary returned when startup recovery reconciles an unfinished WAL journal.
@@ -269,6 +286,64 @@ fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), MigratorErro
     Ok(())
 }
 
+/// Validates that a journal's auxiliary staging/backup/restore paths strictly match the
+/// canonical suffix paths derived from `source_path` and `target_path` (fail-closed against
+/// tampered or corrupted journals).
+pub(crate) fn validate_journal_suffix_invariants(
+    journal: &MigrationJournal,
+) -> Result<(), MigratorError> {
+    let source = Path::new(&journal.source_path);
+    let target = Path::new(&journal.target_path);
+    let staging = Path::new(&journal.staging_path);
+    let backup = Path::new(&journal.backup_path);
+
+    let expected_staging = append_path_suffix(target, STAGING_DIR_SUFFIX);
+    if !paths_equal(staging, &expected_staging) {
+        return Err(MigratorError::JournalError(format!(
+            "journal staging_path {} does not match expected {}",
+            clean_display_path(staging),
+            clean_display_path(&expected_staging)
+        )));
+    }
+
+    let expected_backup = append_path_suffix(source, BACKUP_DIR_SUFFIX);
+    if !paths_equal(backup, &expected_backup) {
+        return Err(MigratorError::JournalError(format!(
+            "journal backup_path {} does not match expected {}",
+            clean_display_path(backup),
+            clean_display_path(&expected_backup)
+        )));
+    }
+
+    let is_restore_stage = matches!(
+        journal.stage,
+        JournalStage::RestoringCopying
+            | JournalStage::RestoringSwapping
+            | JournalStage::RestoringCleaning
+    );
+    let expected_restore = append_path_suffix(source, RESTORE_DIR_SUFFIX);
+    match journal.restore_path.as_deref() {
+        Some(raw) => {
+            let restore = Path::new(raw);
+            if !paths_equal(restore, &expected_restore) {
+                return Err(MigratorError::JournalError(format!(
+                    "journal restore_path {} does not match expected {}",
+                    clean_display_path(restore),
+                    clean_display_path(&expected_restore)
+                )));
+            }
+        }
+        None if is_restore_stage => {
+            return Err(MigratorError::JournalError(
+                "restore journal is missing required restore_path".to_string(),
+            ));
+        }
+        None => {}
+    }
+
+    Ok(())
+}
+
 /// Layer 4 startup crash recovery: reconciles any incomplete `migration_journal.json`
 /// left behind by a power loss or process termination.
 pub fn recover_incomplete_journal(
@@ -280,6 +355,7 @@ pub fn recover_incomplete_journal(
         &GLOBAL_MIGRATION_LOCK,
         is_elevated,
         false,
+        |_| Ok(()),
     )
     .map(|opt| opt.map(|(report, _)| report))
 }
@@ -289,43 +365,83 @@ pub(crate) fn recover_incomplete_journal_with_lock(
     app_data_dir: &Path,
     lock: &MigrationLock,
 ) -> Result<Option<RecoveryReport>, MigratorError> {
-    recover_incomplete_journal_with_options(app_data_dir, lock, true, false)
+    recover_incomplete_journal_with_options(app_data_dir, lock, true, false, |_| Ok(()))
         .map(|opt| opt.map(|(report, _)| report))
 }
 
-/// Runs WAL journal recovery inside an elevated worker without mutating `migrations.json`.
-/// Returns `(report, completed_record_to_upsert)` so the standard-privilege main process can
-/// persist the ledger entry under the user's own account.
+/// Runs WAL journal recovery inside an elevated worker in a single read (no TOCTOU double-read),
+/// running `validate_journal` on the exact parsed journal before any filesystem mutation, and
+/// keeping `migration_journal.json` at its terminal cleaning stage when ledger sync is deferred
+/// to the standard-privilege main process.
 #[cfg(windows)]
-pub(crate) fn recover_incomplete_journal_for_worker(
+pub(crate) fn recover_incomplete_journal_for_worker<F>(
     app_data_dir: &Path,
-) -> Result<Option<(RecoveryReport, Option<MigrationRecord>)>, MigratorError> {
-    recover_incomplete_journal_with_options(app_data_dir, &GLOBAL_MIGRATION_LOCK, true, true)
+    validate_journal: F,
+) -> Result<Option<(RecoveryReport, JournalRecoveryLedgerOp)>, MigratorError>
+where
+    F: FnOnce(&MigrationJournal) -> Result<(), String>,
+{
+    recover_incomplete_journal_with_options(
+        app_data_dir,
+        &GLOBAL_MIGRATION_LOCK,
+        true,
+        true,
+        validate_journal,
+    )
 }
 
-pub(crate) fn recover_incomplete_journal_with_options(
+pub(crate) fn recover_incomplete_journal_with_options<F>(
     app_data_dir: &Path,
     lock: &MigrationLock,
     is_elevated: bool,
     skip_ledger_write: bool,
-) -> Result<Option<(RecoveryReport, Option<MigrationRecord>)>, MigratorError> {
+    validate_journal: F,
+) -> Result<Option<(RecoveryReport, JournalRecoveryLedgerOp)>, MigratorError>
+where
+    F: FnOnce(&MigrationJournal) -> Result<(), String>,
+{
     let _guard = lock.try_acquire()?;
-    let Some(journal) = read_journal(app_data_dir)? else {
+    let Some(mut journal) = read_journal(app_data_dir)? else {
         return Ok(None);
     };
+
+    validate_journal_suffix_invariants(&journal)?;
+    validate_journal(&journal).map_err(MigratorError::JournalError)?;
 
     let source = PathBuf::from(&journal.source_path);
     let target = PathBuf::from(&journal.target_path);
     let staging = PathBuf::from(&journal.staging_path);
     let backup = PathBuf::from(&journal.backup_path);
+    let restore = journal
+        .restore_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| append_path_suffix(&source, RESTORE_DIR_SUFFIX));
+
+    // When an elevated worker already finished filesystem cleanup and left the journal in
+    // `Cleaning` / `RestoringCleaning` solely for the standard-privilege parent to commit
+    // `migrations.json`, non-elevated startup recovery can finish ledger reconciliation safely
+    // without prompting UAC again.
+    let can_finish_ledger_only_without_admin = match journal.stage {
+        JournalStage::Cleaning => !path_exists_no_follow(&backup),
+        JournalStage::RestoringCleaning => {
+            !path_exists_no_follow(&target) && !path_exists_no_follow(&restore)
+        }
+        _ => false,
+    };
 
     let journal_needs_admin =
         journal.requires_admin || crate::migrator::elevated::path_requires_admin(&source);
-    if journal_needs_admin && !is_elevated {
+    if journal_needs_admin && !is_elevated && !can_finish_ledger_only_without_admin {
         let intended_action = match journal.stage {
-            JournalStage::Copying | JournalStage::Verifying => RecoveryAction::CleanedStaging,
+            JournalStage::Copying | JournalStage::Verifying | JournalStage::RestoringCopying => {
+                RecoveryAction::CleanedStaging
+            }
             JournalStage::Swapping => RecoveryAction::RolledBackSourceFromBackup,
             JournalStage::Cleaning => RecoveryAction::CompletedCleaningFromValidJunction,
+            JournalStage::RestoringSwapping | JournalStage::RestoringCleaning => {
+                RecoveryAction::CompletedRestoreFromStaging
+            }
         };
         return Ok(Some((
             RecoveryReport {
@@ -339,11 +455,11 @@ pub(crate) fn recover_incomplete_journal_with_options(
                 needs_admin_recovery: true,
                 pending_source_path: Some(clean_display_path(&source)),
             },
-            None,
+            JournalRecoveryLedgerOp::default(),
         )));
     }
 
-    let mut completed_record: Option<MigrationRecord> = None;
+    let mut ledger_op = JournalRecoveryLedgerOp::default();
 
     let report = match journal.stage {
         JournalStage::Copying | JournalStage::Verifying => {
@@ -370,9 +486,21 @@ pub(crate) fn recover_incomplete_journal_with_options(
             let junction_ok = target_is_real_dir && is_valid_junction_to(&source, &target)?;
 
             if junction_ok {
+                // Idempotently ensure Program Files ACL hardening is never bypassed on crash recovery.
+                if is_elevated && crate::migrator::elevated::is_program_files_path(&source) {
+                    crate::migrator::elevated::harden_program_files_acl(&target).map_err(
+                        |err| {
+                            MigratorError::JournalError(format!(
+                                "failed to enforce Program Files ACL during swap recovery: {err}"
+                            ))
+                        },
+                    )?;
+                }
                 let rec = record_from_journal(&journal);
                 if skip_ledger_write {
-                    completed_record = Some(rec);
+                    journal.stage = JournalStage::Cleaning;
+                    write_journal_atomic(app_data_dir, &journal)?;
+                    ledger_op.upsert_record = Some(rec);
                 } else {
                     upsert_migration_record(app_data_dir, rec)?;
                 }
@@ -382,7 +510,9 @@ pub(crate) fn recover_incomplete_journal_with_options(
                     ))
                 })?;
                 let _ = remove_dir_all_safe(&staging, 3, 150);
-                remove_journal(app_data_dir)?;
+                if !skip_ledger_write {
+                    remove_journal(app_data_dir)?;
+                }
                 RecoveryReport {
                     tx_id: journal.tx_id,
                     found_stage: JournalStage::Swapping,
@@ -455,9 +585,18 @@ pub(crate) fn recover_incomplete_journal_with_options(
         }
         JournalStage::Cleaning => {
             if is_existing_real_dir(&target) && is_valid_junction_to(&source, &target)? {
+                if is_elevated && crate::migrator::elevated::is_program_files_path(&source) {
+                    crate::migrator::elevated::harden_program_files_acl(&target).map_err(
+                        |err| {
+                            MigratorError::JournalError(format!(
+                                "failed to enforce Program Files ACL during cleaning recovery: {err}"
+                            ))
+                        },
+                    )?;
+                }
                 let rec = record_from_journal(&journal);
                 if skip_ledger_write {
-                    completed_record = Some(rec);
+                    ledger_op.upsert_record = Some(rec);
                 } else {
                     upsert_migration_record(app_data_dir, rec)?;
                 }
@@ -467,14 +606,178 @@ pub(crate) fn recover_incomplete_journal_with_options(
                     "failed to finish deleting backup directory during recovery: {err}"
                 ))
             })?;
-            remove_journal(app_data_dir)?;
+            if !skip_ledger_write {
+                remove_journal(app_data_dir)?;
+            }
             RecoveryReport {
                 tx_id: journal.tx_id,
                 found_stage: JournalStage::Cleaning,
                 action: RecoveryAction::CompletedCleaningFromValidJunction,
                 detail: format!(
-                    "finished cleaning backup {} and cleared journal",
+                    "finished cleaning backup {} and reconciled journal",
                     clean_display_path(&backup)
+                ),
+                needs_admin_recovery: false,
+                pending_source_path: None,
+            }
+        }
+        JournalStage::RestoringCopying => {
+            remove_dir_all_safe(&restore, 5, 200).map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to remove incomplete restore staging directory during recovery: {err}"
+                ))
+            })?;
+            remove_journal(app_data_dir)?;
+            RecoveryReport {
+                tx_id: journal.tx_id,
+                found_stage: JournalStage::RestoringCopying,
+                action: RecoveryAction::CleanedStaging,
+                detail: format!(
+                    "removed incomplete restore staging directory {} and cleared journal",
+                    clean_display_path(&restore)
+                ),
+                needs_admin_recovery: false,
+                pending_source_path: None,
+            }
+        }
+        JournalStage::RestoringSwapping => {
+            if is_existing_real_dir(&source) {
+                // Rename `<restore> -> <source>` already completed before crash.
+                let _ = remove_dir_all_safe(&restore, 3, 150);
+                if skip_ledger_write {
+                    journal.stage = JournalStage::RestoringCleaning;
+                    write_journal_atomic(app_data_dir, &journal)?;
+                    ledger_op.remove_record_id = Some(journal.tx_id.clone());
+                } else {
+                    let _ = remove_migration_record(app_data_dir, &journal.tx_id)?;
+                }
+                remove_dir_all_safe(&target, 5, 200).map_err(|err| {
+                    MigratorError::JournalError(format!(
+                        "failed to clean migrated target after restore swap recovery: {err}"
+                    ))
+                })?;
+                if !skip_ledger_write {
+                    remove_journal(app_data_dir)?;
+                }
+                RecoveryReport {
+                    tx_id: journal.tx_id,
+                    found_stage: JournalStage::RestoringSwapping,
+                    action: RecoveryAction::CompletedRestoreFromStaging,
+                    detail: format!(
+                        "confirmed restored directory {}, reconciled ledger, and cleaned {}",
+                        clean_display_path(&source),
+                        clean_display_path(&target)
+                    ),
+                    needs_admin_recovery: false,
+                    pending_source_path: None,
+                }
+            } else if is_existing_real_dir(&restore)
+                && !is_valid_junction_to(&source, &target)?
+            {
+                // Crashed after removing junction (or with partial reparse point) before rename completed.
+                let source_fs = to_fs_path(&source);
+                if let Ok(meta) = fs::symlink_metadata(&source_fs) {
+                    if is_symlink_or_reparse(&meta) {
+                        remove_junction_only(&source)?;
+                    }
+                }
+                let restore_fs = to_fs_path(&restore);
+                retry_io(5, 200, || fs::rename(&restore_fs, &source_fs)).map_err(|err| {
+                    MigratorError::JournalError(format!(
+                        "failed to move restore staging {} into {}: {err}",
+                        clean_display_path(&restore),
+                        clean_display_path(&source)
+                    ))
+                })?;
+                if skip_ledger_write {
+                    journal.stage = JournalStage::RestoringCleaning;
+                    write_journal_atomic(app_data_dir, &journal)?;
+                    ledger_op.remove_record_id = Some(journal.tx_id.clone());
+                } else {
+                    let _ = remove_migration_record(app_data_dir, &journal.tx_id)?;
+                }
+                remove_dir_all_safe(&target, 5, 200).map_err(|err| {
+                    MigratorError::JournalError(format!(
+                        "failed to clean target {} after completing restore recovery: {err}",
+                        clean_display_path(&target)
+                    ))
+                })?;
+                if !skip_ledger_write {
+                    remove_journal(app_data_dir)?;
+                }
+                RecoveryReport {
+                    tx_id: journal.tx_id,
+                    found_stage: JournalStage::RestoringSwapping,
+                    action: RecoveryAction::CompletedRestoreFromStaging,
+                    detail: format!(
+                        "completed atomic restore {} -> {} and cleaned {}",
+                        clean_display_path(&restore),
+                        clean_display_path(&source),
+                        clean_display_path(&target)
+                    ),
+                    needs_admin_recovery: false,
+                    pending_source_path: None,
+                }
+            } else if is_valid_junction_to(&source, &target)? {
+                // Crashed before removing the original junction; clean restore staging and keep migration intact.
+                remove_dir_all_safe(&restore, 5, 200).map_err(|err| {
+                    MigratorError::JournalError(format!(
+                        "failed to clean restore staging while junction intact: {err}"
+                    ))
+                })?;
+                remove_journal(app_data_dir)?;
+                RecoveryReport {
+                    tx_id: journal.tx_id,
+                    found_stage: JournalStage::RestoringSwapping,
+                    action: RecoveryAction::CleanedStaging,
+                    detail: format!(
+                        "original junction {} -> {} still intact; removed restore staging {}",
+                        clean_display_path(&source),
+                        clean_display_path(&target),
+                        clean_display_path(&restore)
+                    ),
+                    needs_admin_recovery: false,
+                    pending_source_path: None,
+                }
+            } else {
+                let _ = remove_dir_all_safe(&restore, 3, 150);
+                remove_journal(app_data_dir)?;
+                RecoveryReport {
+                    tx_id: journal.tx_id,
+                    found_stage: JournalStage::RestoringSwapping,
+                    action: RecoveryAction::ClearedStaleJournal,
+                    detail: "no restore staging directory found; cleared stale restore journal"
+                        .to_string(),
+                    needs_admin_recovery: false,
+                    pending_source_path: None,
+                }
+            }
+        }
+        JournalStage::RestoringCleaning => {
+            if is_existing_real_dir(&source) {
+                if skip_ledger_write {
+                    ledger_op.remove_record_id = Some(journal.tx_id.clone());
+                } else {
+                    let _ = remove_migration_record(app_data_dir, &journal.tx_id)?;
+                }
+            }
+            let _ = remove_dir_all_safe(&restore, 3, 150);
+            remove_dir_all_safe(&target, 5, 200).map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to finish cleaning target directory {} during restore recovery: {err}",
+                    clean_display_path(&target)
+                ))
+            })?;
+            if !skip_ledger_write {
+                remove_journal(app_data_dir)?;
+            }
+            RecoveryReport {
+                tx_id: journal.tx_id,
+                found_stage: JournalStage::RestoringCleaning,
+                action: RecoveryAction::CompletedRestoreFromStaging,
+                detail: format!(
+                    "finished cleaning migrated target {} and reconciled restore ledger",
+                    clean_display_path(&target)
                 ),
                 needs_admin_recovery: false,
                 pending_source_path: None,
@@ -482,7 +785,7 @@ pub(crate) fn recover_incomplete_journal_with_options(
         }
     };
 
-    Ok(Some((report, completed_record)))
+    Ok(Some((report, ledger_op)))
 }
 
 /// Inspects every persisted entry in `migrations.json` against the live filesystem so callers
@@ -646,7 +949,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::migrator::{append_path_suffix, BACKUP_DIR_SUFFIX, STAGING_DIR_SUFFIX};
 
     fn make_journal(
         source: &Path,
@@ -660,6 +962,7 @@ mod tests {
             target_path: clean_display_path(target),
             staging_path: clean_display_path(&append_path_suffix(target, STAGING_DIR_SUFFIX)),
             backup_path: clean_display_path(&append_path_suffix(source, BACKUP_DIR_SUFFIX)),
+            restore_path: None,
             stage,
             started_at: 1_700_000_000_000,
             total_files: 2,
@@ -795,8 +1098,8 @@ mod tests {
         journal.requires_admin = true;
         write_journal_atomic(&app_data, &journal).unwrap();
 
-        let (report, pending_record) =
-            recover_incomplete_journal_with_options(&app_data, &lock, false, false)
+        let (report, ledger_op) =
+            recover_incomplete_journal_with_options(&app_data, &lock, false, false, |_| Ok(()))
                 .unwrap()
                 .expect("expected deferred admin recovery report");
 
@@ -806,7 +1109,8 @@ mod tests {
             report.pending_source_path.as_deref(),
             Some(clean_display_path(&src).as_str())
         );
-        assert!(pending_record.is_none());
+        assert!(ledger_op.upsert_record.is_none());
+        assert!(ledger_op.remove_record_id.is_none());
 
         // Journal and backup must stay completely intact until elevated recovery runs.
         let persisted = read_journal(&app_data)
@@ -815,5 +1119,134 @@ mod tests {
         assert!(persisted.requires_admin);
         assert_eq!(persisted.tx_id, journal.tx_id);
         assert!(bak.join("core.dll").exists());
+    }
+
+    #[test]
+    fn restore_wal_recovery_cleans_copying_and_completes_swapping() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        // Case 1: Crash during RestoringCopying -> removes restore staging, keeps target intact.
+        let src1 = tmp.path().join("restore_src_1");
+        let dst1 = tmp.path().join("restore_dst_1");
+        let rst1 = append_path_suffix(&src1, RESTORE_DIR_SUFFIX);
+        fs::create_dir_all(&dst1).unwrap();
+        fs::write(dst1.join("real.bin"), b"keep-me").unwrap();
+        fs::create_dir_all(&rst1).unwrap();
+        fs::write(rst1.join("partial.bin"), b"half").unwrap();
+
+        let mut j1 = make_journal(&src1, &dst1, JournalStage::RestoringCopying);
+        j1.restore_path = Some(clean_display_path(&rst1));
+        write_journal_atomic(&app_data, &j1).unwrap();
+
+        let rep1 = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .unwrap()
+            .expect("expected RestoringCopying recovery");
+        assert_eq!(rep1.action, RecoveryAction::CleanedStaging);
+        assert!(!rst1.exists());
+        assert_eq!(fs::read(dst1.join("real.bin")).unwrap(), b"keep-me");
+        assert!(read_journal(&app_data).unwrap().is_none());
+
+        // Case 2: Crash during RestoringSwapping after junction removed, before rename completed.
+        let src2 = tmp.path().join("restore_src_2");
+        let dst2 = tmp.path().join("restore_dst_2");
+        let rst2 = append_path_suffix(&src2, RESTORE_DIR_SUFFIX);
+        fs::create_dir_all(&dst2).unwrap();
+        fs::write(dst2.join("data.bin"), b"full-payload").unwrap();
+        fs::create_dir_all(&rst2).unwrap();
+        fs::write(rst2.join("data.bin"), b"full-payload").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-restore-swap".to_string(),
+            app_name: "RestoreApp".to_string(),
+            source_path: clean_display_path(&src2),
+            target_path: clean_display_path(&dst2),
+            total_bytes: 12,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: false,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j2 = make_journal(&src2, &dst2, JournalStage::RestoringSwapping);
+        j2.tx_id = "tx-restore-swap".to_string();
+        j2.restore_path = Some(clean_display_path(&rst2));
+        write_journal_atomic(&app_data, &j2).unwrap();
+
+        let rep2 = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .unwrap()
+            .expect("expected RestoringSwapping recovery");
+        assert_eq!(rep2.action, RecoveryAction::CompletedRestoreFromStaging);
+        assert!(src2.is_dir());
+        assert_eq!(fs::read(src2.join("data.bin")).unwrap(), b"full-payload");
+        assert!(!rst2.exists());
+        assert!(!dst2.exists());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        assert!(read_journal(&app_data).unwrap().is_none());
+    }
+
+    #[test]
+    fn non_elevated_recovery_reconciles_admin_cleaning_journal_when_backup_already_removed() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        // Simulate elevated restore finishing target cleanup and leaving RestoringCleaning journal
+        // because parent crashed before updating migrations.json.
+        let src = tmp.path().join("AdminRestoredApp");
+        let dst = tmp.path().join("Migrated/AdminRestoredApp");
+        let rst = append_path_suffix(&src, RESTORE_DIR_SUFFIX);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app.exe"), b"restored").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-admin-restore-clean".to_string(),
+            app_name: "AdminRestoredApp".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            total_bytes: 8,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: true,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j = make_journal(&src, &dst, JournalStage::RestoringCleaning);
+        j.tx_id = "tx-admin-restore-clean".to_string();
+        j.restore_path = Some(clean_display_path(&rst));
+        j.requires_admin = true;
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let (report, _) =
+            recover_incomplete_journal_with_options(&app_data, &lock, false, false, |_| Ok(()))
+                .unwrap()
+                .expect("non-elevated startup should reconcile ledger-only RestoringCleaning");
+        assert!(!report.needs_admin_recovery);
+        assert_eq!(report.action, RecoveryAction::CompletedRestoreFromStaging);
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        assert!(read_journal(&app_data).unwrap().is_none());
+    }
+
+    #[test]
+    fn journal_recovery_rejects_tampered_staging_and_backup_paths() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("LegitApp");
+        let dst = tmp.path().join("Migrated/LegitApp");
+        let victim = tmp.path().join("VictimDir");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"must-not-delete").unwrap();
+
+        let mut tampered = make_journal(&src, &dst, JournalStage::Copying);
+        tampered.staging_path = clean_display_path(&victim);
+        write_journal_atomic(&app_data, &tampered).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("tampered staging_path must fail closed");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert!(victim.join("keep.txt").exists());
     }
 }

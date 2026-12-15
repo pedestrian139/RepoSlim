@@ -8,9 +8,15 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::engine::RestoreReport;
-use crate::migrator::journal::RecoveryReport;
+use crate::migrator::journal::{
+    validate_journal_suffix_invariants, MigrationJournal, RecoveryReport,
+};
+use crate::migrator::preflight::{is_common_container_path, is_protected_system_path};
 use crate::migrator::scanner::MigrationCategory;
-use crate::migrator::{MigrationProgress, MigrationRecord, MigratorError};
+use crate::migrator::{
+    clean_display_path, path_is_same_or_descendant, MigrationProgress, MigrationRecord,
+    MigratorError,
+};
 use crate::rules::strip_verbatim_prefix;
 
 /// CLI flag intercepted at the very top of `main.rs` before initializing Tauri/WebView2.
@@ -20,9 +26,10 @@ pub const ELEVATED_WORKER_ARG: &str = "--elevated-worker";
 pub const USER_CANCELLED_UAC_CODE: &str = "USER_CANCELLED_UAC";
 
 /// SDDL applied to migrated `Program Files` target directories:
-/// `SYSTEM` & `Administrators` Full Control, `Users` Read & Execute, with protected inheritance.
+/// `SYSTEM` & `Administrators` Full Control, `Users`, `ALL APPLICATION PACKAGES (AC)`, and
+/// `ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)` Read & Execute, with protected inheritance.
 pub const PROGRAM_FILES_HARDENED_SDDL: &str =
-    "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+    "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AC)(A;OICI;0x1200a9;;;S-1-15-2-2)";
 
 /// Narrow-privilege action allowlist executable by the elevated worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +76,8 @@ pub enum ElevatedJobResult {
         report: Option<RecoveryReport>,
         #[serde(default)]
         completed_record: Option<MigrationRecord>,
+        #[serde(default)]
+        removed_record_id: Option<String>,
     },
     RemovedDanglingJunction,
 }
@@ -199,6 +208,72 @@ where
     }
 }
 
+/// Zero-trust path guard enforced by the elevated worker before touching any directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn validate_worker_path_safety(
+    path: &Path,
+    role: &str,
+    app_data_dir: &Path,
+) -> Result<(), String> {
+    if is_protected_system_path(path) {
+        return Err(format!(
+            "{role} path points to a protected system directory: {}",
+            clean_display_path(path)
+        ));
+    }
+    if is_common_container_path(path) {
+        return Err(format!(
+            "{role} path points to a common container directory: {}",
+            clean_display_path(path)
+        ));
+    }
+    if path_is_same_or_descendant(path, app_data_dir)
+        || path_is_same_or_descendant(app_data_dir, path)
+    {
+        return Err(format!(
+            "{role} path overlaps with RepoSlim AppData directory: {}",
+            clean_display_path(path)
+        ));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if !exe_dir.as_os_str().is_empty()
+                && (path_is_same_or_descendant(path, exe_dir)
+                    || path_is_same_or_descendant(exe_dir, path))
+            {
+                return Err(format!(
+                    "{role} path overlaps with RepoSlim executable directory: {}",
+                    clean_display_path(path)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zero-trust validation for an incomplete WAL journal prior to elevated recovery.
+/// Enforces safety checks on ALL path fields (`source`, `target`, `staging`, `backup`, `restore`)
+/// as well as strict canonical suffix invariants so tampered journals always fail closed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn validate_worker_journal(
+    journal: &MigrationJournal,
+    app_data_dir: &Path,
+) -> Result<(), String> {
+    validate_journal_suffix_invariants(journal).map_err(|err| err.to_string())?;
+    validate_worker_path_safety(Path::new(&journal.source_path), "journal source", app_data_dir)?;
+    validate_worker_path_safety(Path::new(&journal.target_path), "journal target", app_data_dir)?;
+    validate_worker_path_safety(
+        Path::new(&journal.staging_path),
+        "journal staging",
+        app_data_dir,
+    )?;
+    validate_worker_path_safety(Path::new(&journal.backup_path), "journal backup", app_data_dir)?;
+    if let Some(ref restore_path) = journal.restore_path {
+        validate_worker_path_safety(Path::new(restore_path), "journal restore", app_data_dir)?;
+    }
+    Ok(())
+}
+
 /// Headless entrypoint invoked directly from `main.rs` when `--elevated-worker <job_path>` is passed.
 pub fn run_worker_from_cli(job_path: &Path) -> i32 {
     #[cfg(windows)]
@@ -216,19 +291,18 @@ pub fn run_worker_from_cli(job_path: &Path) -> i32 {
 mod win32 {
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{ErrorKind, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, BOOL, ERROR_CANCELLED, ERROR_PIPE_CONNECTED,
-        ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, BOOL, ERROR_CANCELLED, ERROR_IO_PENDING,
+        ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
@@ -240,14 +314,16 @@ mod win32 {
         SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND,
+        ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND,
     };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
+        CreateEventW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResetEvent,
+        WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -255,19 +331,18 @@ mod win32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     use super::{
-        encode_worker_message, is_program_files_path, parse_worker_message, ElevatedAction,
-        ElevatedJob, ElevatedJobResult, WorkerMessage, ELEVATED_WORKER_ARG,
-        PROGRAM_FILES_HARDENED_SDDL,
+        encode_worker_message, is_program_files_path, parse_worker_message,
+        validate_worker_journal, validate_worker_path_safety, ElevatedAction, ElevatedJob,
+        ElevatedJobResult, WorkerMessage, ELEVATED_WORKER_ARG, PROGRAM_FILES_HARDENED_SDDL,
     };
     use crate::migrator::engine::{migrate_directory, restore_migrated_record_direct};
     use crate::migrator::journal::{
         inspect_migration_health, load_migrations, read_journal,
         recover_incomplete_journal_for_worker, MigrationHealthStatus,
     };
-    use crate::migrator::preflight::{is_common_container_path, is_protected_system_path};
     use crate::migrator::{
-        clean_display_path, current_unix_ms, path_is_same_or_descendant, paths_equal,
-        remove_junction_only, MigrationOptions, MigrationProgress, MigrationRequest, MigratorError,
+        clean_display_path, current_unix_ms, paths_equal, remove_junction_only, MigrationOptions,
+        MigrationProgress, MigrationRequest, MigratorError,
     };
     use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
@@ -284,6 +359,24 @@ mod win32 {
             if !self.0.is_null() {
                 unsafe {
                     LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+
+    impl HandleGuard {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
                 }
             }
         }
@@ -396,7 +489,7 @@ mod win32 {
         Ok(())
     }
 
-    fn create_inbound_pipe(pipe_name: &str) -> Result<HANDLE, MigratorError> {
+    fn create_inbound_pipe(pipe_name: &str) -> Result<HandleGuard, MigratorError> {
         let pipe_wide = to_wide_null(pipe_name);
         let sddl_wide = to_wide_null(PIPE_SECURITY_SDDL);
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -409,34 +502,31 @@ mod win32 {
                 ptr::null_mut(),
             )
         };
-        let _sd_guard = if converted != 0 {
-            Some(LocalFreeGuard(sd))
-        } else {
-            sd = ptr::null_mut();
-            None
-        };
+        if converted == 0 || sd.is_null() {
+            return Err(MigratorError::Io {
+                context: "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for named pipe"
+                    .to_string(),
+                message: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        let _sd_guard = LocalFreeGuard(sd);
 
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        let sa_ptr = if sd.is_null() {
-            ptr::null()
-        } else {
-            &sa as *const SECURITY_ATTRIBUTES
-        };
 
         let handle = unsafe {
             CreateNamedPipeW(
                 pipe_wide.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 0,
                 65536,
                 0,
-                sa_ptr,
+                &sa,
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
@@ -445,7 +535,104 @@ mod win32 {
                 message: std::io::Error::last_os_error().to_string(),
             });
         }
-        Ok(handle)
+        Ok(HandleGuard(handle))
+    }
+
+    fn create_manual_reset_event() -> Result<HandleGuard, MigratorError> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() || event == INVALID_HANDLE_VALUE {
+            return Err(MigratorError::Io {
+                context: "CreateEventW failed for overlapped named pipe".to_string(),
+                message: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(HandleGuard(event))
+    }
+
+    /// Waits for an overlapped pipe operation (`io_event`) racing against worker termination
+    /// (`proc_handle`). If the worker terminates before the I/O finishes, cancels the pending
+    /// overlapped IRP via `CancelIoEx` and waits for cancellation completion before returning so
+    /// the caller's stack `OVERLAPPED` is never accessed after drop.
+    fn wait_overlapped_or_process(
+        pipe: HANDLE,
+        io_event: HANDLE,
+        proc_handle: HANDLE,
+        ov: &OVERLAPPED,
+        grace_ms_after_exit: u32,
+    ) -> Result<u32, u32> {
+        let handles = [io_event, proc_handle];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred: u32 = 0;
+            let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) };
+            return if ok != 0 {
+                Ok(transferred)
+            } else {
+                Err(unsafe { GetLastError() })
+            };
+        }
+
+        if wait == WAIT_OBJECT_0 + 1 && grace_ms_after_exit > 0 {
+            let grace = unsafe { WaitForSingleObject(io_event, grace_ms_after_exit) };
+            if grace == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) };
+                return if ok != 0 {
+                    Ok(transferred)
+                } else {
+                    Err(unsafe { GetLastError() })
+                };
+            }
+        }
+
+        unsafe {
+            CancelIoEx(pipe, ov);
+        }
+        let mut transferred: u32 = 0;
+        let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 1) };
+        if ok != 0 {
+            Ok(transferred)
+        } else {
+            Err(unsafe { GetLastError() })
+        }
+    }
+
+    fn connect_pipe_overlapped(pipe: HANDLE, io_event: HANDLE, proc_handle: HANDLE) -> bool {
+        unsafe {
+            ResetEvent(io_event);
+        }
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = io_event;
+
+        let ok = unsafe { ConnectNamedPipe(pipe, &mut ov) };
+        if ok != 0 {
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            return true;
+        }
+        if err != ERROR_IO_PENDING {
+            return false;
+        }
+        wait_overlapped_or_process(pipe, io_event, proc_handle, &ov, 0).is_ok()
+    }
+
+    fn dispatch_worker_line<F>(
+        line: &str,
+        on_progress: &mut F,
+        finished: &mut Option<(bool, Option<ElevatedJobResult>, Option<String>)>,
+    ) where
+        F: FnMut(MigrationProgress),
+    {
+        if let Ok(msg) = parse_worker_message(line) {
+            match msg {
+                WorkerMessage::Progress { progress } => on_progress(progress),
+                WorkerMessage::Finished { ok, result, error } => {
+                    *finished = Some((ok, result, error));
+                }
+            }
+        }
     }
 
     fn spawn_elevated_worker(job_path: &Path) -> Result<HANDLE, MigratorError> {
@@ -546,92 +733,79 @@ mod win32 {
         }
 
         let pipe_handle = create_inbound_pipe(&pipe_name)?;
-        let proc_handle = match spawn_elevated_worker(&job_path) {
-            Ok(h) => h,
-            Err(err) => {
-                unsafe {
-                    CloseHandle(pipe_handle);
-                }
-                return Err(err);
-            }
-        };
-
-        let pipe_connected = Arc::new(AtomicBool::new(false));
-        let (msg_tx, msg_rx) = mpsc::channel::<WorkerMessage>();
-
-        let pipe_raw = pipe_handle as usize;
-        let connected_for_reader = Arc::clone(&pipe_connected);
-        let reader_thread = thread::spawn(move || {
-            let handle = pipe_raw as HANDLE;
-            let connected = unsafe {
-                let res = ConnectNamedPipe(handle, ptr::null_mut());
-                res != 0 || GetLastError() == ERROR_PIPE_CONNECTED
-            };
-            connected_for_reader.store(true, Ordering::Release);
-            if !connected {
-                unsafe {
-                    CloseHandle(handle);
-                }
-                return;
-            }
-
-            // Ownership of `handle` transfers to `File`, which closes it on drop.
-            let file = unsafe { File::from_raw_handle(handle as _) };
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if let Ok(msg) = parse_worker_message(&line) {
-                            if msg_tx.send(msg).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            unsafe {
-                DisconnectNamedPipe(handle);
-            }
-            drop(reader);
-        });
-
-        let proc_raw = proc_handle as usize;
-        let connected_for_waiter = Arc::clone(&pipe_connected);
-        let pipe_name_for_wakeup = pipe_name.clone();
-        let waiter_thread = thread::spawn(move || -> u32 {
-            let handle = proc_raw as HANDLE;
-            unsafe {
-                WaitForSingleObject(handle, INFINITE);
-            }
-            let mut exit_code: u32 = 1;
-            unsafe {
-                GetExitCodeProcess(handle, &mut exit_code);
-                CloseHandle(handle);
-            }
-            // If the elevated worker died before ever opening the pipe, briefly connect and drop
-            // from the parent side so `ConnectNamedPipe` unblocks cleanly with zero deadlock.
-            if !connected_for_waiter.load(Ordering::Acquire) {
-                let _ = OpenOptions::new().write(true).open(&pipe_name_for_wakeup);
-            }
-            exit_code
-        });
+        let io_event = create_manual_reset_event()?;
+        let proc_handle = HandleGuard(spawn_elevated_worker(&job_path)?);
 
         let mut finished: Option<(bool, Option<ElevatedJobResult>, Option<String>)> = None;
-        for msg in msg_rx {
-            match msg {
-                WorkerMessage::Progress { progress } => on_progress(progress),
-                WorkerMessage::Finished { ok, result, error } => {
-                    finished = Some((ok, result, error));
+
+        if connect_pipe_overlapped(pipe_handle.raw(), io_event.raw(), proc_handle.raw()) {
+            let mut pending: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+
+            loop {
+                unsafe {
+                    ResetEvent(io_event.raw());
                 }
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                ov.hEvent = io_event.raw();
+                let mut bytes_read: u32 = 0;
+
+                let ok = unsafe {
+                    ReadFile(
+                        pipe_handle.raw(),
+                        chunk.as_mut_ptr(),
+                        chunk.len() as u32,
+                        &mut bytes_read,
+                        &mut ov,
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_IO_PENDING {
+                        match wait_overlapped_or_process(
+                            pipe_handle.raw(),
+                            io_event.raw(),
+                            proc_handle.raw(),
+                            &ov,
+                            200,
+                        ) {
+                            Ok(n) => bytes_read = n,
+                            Err(_) => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                if bytes_read == 0 {
+                    break;
+                }
+
+                pending.extend_from_slice(&chunk[..bytes_read as usize]);
+                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    dispatch_worker_line(&line, &mut on_progress, &mut finished);
+                }
+            }
+
+            if !pending.is_empty() {
+                let trailing = String::from_utf8_lossy(&pending);
+                dispatch_worker_line(&trailing, &mut on_progress, &mut finished);
+            }
+
+            unsafe {
+                DisconnectNamedPipe(pipe_handle.raw());
             }
         }
 
-        let _ = reader_thread.join();
-        let exit_code = waiter_thread.join().unwrap_or(1);
+        unsafe {
+            WaitForSingleObject(proc_handle.raw(), INFINITE);
+        }
+        let mut exit_code: u32 = 1;
+        unsafe {
+            GetExitCodeProcess(proc_handle.raw(), &mut exit_code);
+        }
 
         match finished {
             Some((true, Some(result), _)) => Ok(result),
@@ -697,47 +871,6 @@ mod win32 {
                 "app_data_dir is not a directory: {}",
                 clean_display_path(app_data_dir)
             ));
-        }
-        Ok(())
-    }
-
-    fn validate_worker_path_safety(
-        path: &Path,
-        role: &str,
-        app_data_dir: &Path,
-    ) -> Result<(), String> {
-        if is_protected_system_path(path) {
-            return Err(format!(
-                "{role} path points to a protected system directory: {}",
-                clean_display_path(path)
-            ));
-        }
-        if is_common_container_path(path) {
-            return Err(format!(
-                "{role} path points to a common container directory: {}",
-                clean_display_path(path)
-            ));
-        }
-        if path_is_same_or_descendant(path, app_data_dir)
-            || path_is_same_or_descendant(app_data_dir, path)
-        {
-            return Err(format!(
-                "{role} path overlaps with RepoSlim AppData directory: {}",
-                clean_display_path(path)
-            ));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                if !exe_dir.as_os_str().is_empty()
-                    && (path_is_same_or_descendant(path, exe_dir)
-                        || path_is_same_or_descendant(exe_dir, path))
-                {
-                    return Err(format!(
-                        "{role} path overlaps with RepoSlim executable directory: {}",
-                        clean_display_path(path)
-                    ));
-                }
-            }
         }
         Ok(())
     }
@@ -897,31 +1030,34 @@ mod win32 {
                 Ok(ElevatedJobResult::Restored { report })
             }
             ElevatedAction::RecoverJournal => {
-                if let Some(journal) = read_journal(app_data_dir).map_err(|err| err.to_string())? {
-                    validate_worker_path_safety(
-                        Path::new(&journal.source_path),
-                        "journal source",
-                        app_data_dir,
-                    )?;
-                    validate_worker_path_safety(
-                        Path::new(&journal.target_path),
-                        "journal target",
-                        app_data_dir,
-                    )?;
-                }
-
-                let recovered = recover_incomplete_journal_for_worker(app_data_dir)
-                    .map_err(|err| err.to_string())?;
-                let (report, completed_record) = match recovered {
-                    Some((rep, rec)) => (Some(rep), rec),
-                    None => (None, None),
+                // Single-read recovery: parse once under lock, validate every journal path & suffix
+                // invariant before any filesystem mutation, and keep journal until parent commits.
+                let recovered = recover_incomplete_journal_for_worker(app_data_dir, |journal| {
+                    validate_worker_journal(journal, app_data_dir)
+                })
+                .map_err(|err| err.to_string())?;
+                let (report, completed_record, removed_record_id) = match recovered {
+                    Some((rep, ledger_op)) => (
+                        Some(rep),
+                        ledger_op.upsert_record,
+                        ledger_op.remove_record_id,
+                    ),
+                    None => (None, None, None),
                 };
                 Ok(ElevatedJobResult::RecoveredJournal {
                     report,
                     completed_record,
+                    removed_record_id,
                 })
             }
             ElevatedAction::RemoveDanglingJunction { source_path } => {
+                if let Some(existing) = read_journal(app_data_dir).map_err(|err| err.to_string())? {
+                    return Err(format!(
+                        "incomplete migration journal found (tx_id={}); run crash recovery first",
+                        existing.tx_id
+                    ));
+                }
+
                 let src = PathBuf::from(source_path);
                 validate_worker_path_safety(&src, "dangling junction", app_data_dir)?;
 
@@ -942,14 +1078,23 @@ mod win32 {
                 }
 
                 let fs_src = to_fs_path(&src);
-                if let Ok(meta) = fs::symlink_metadata(&fs_src) {
-                    if !is_symlink_or_reparse(&meta) {
+                match fs::symlink_metadata(&fs_src) {
+                    Ok(meta) => {
+                        if !is_symlink_or_reparse(&meta) {
+                            return Err(format!(
+                                "refusing to unlink non-reparse path: {}",
+                                clean_display_path(&src)
+                            ));
+                        }
+                        remove_junction_only(&src).map_err(|err| err.to_string())?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
                         return Err(format!(
-                            "refusing to unlink non-reparse path: {}",
+                            "failed to inspect dangling junction {}: {err}",
                             clean_display_path(&src)
                         ));
                     }
-                    remove_junction_only(&src).map_err(|err| err.to_string())?;
                 }
                 Ok(ElevatedJobResult::RemovedDanglingJunction)
             }
@@ -1086,5 +1231,57 @@ mod tests {
         assert!(is_user_cancelled_uac_error(&rendered));
         assert!(is_user_cancelled_uac_error(USER_CANCELLED_UAC_CODE));
         assert!(!is_user_cancelled_uac_error("permission denied"));
+    }
+
+    #[test]
+    fn program_files_sddl_includes_app_container_packages() {
+        assert!(PROGRAM_FILES_HARDENED_SDDL.contains("(A;OICI;0x1200a9;;;AC)"));
+        assert!(PROGRAM_FILES_HARDENED_SDDL.contains("(A;OICI;0x1200a9;;;S-1-15-2-2)"));
+    }
+
+    #[test]
+    fn validate_worker_journal_rejects_tampered_auxiliary_paths_and_accepts_canonical() {
+        use crate::migrator::journal::JournalStage;
+        use crate::migrator::{
+            append_path_suffix, BACKUP_DIR_SUFFIX, RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
+        };
+
+        let app_data = PathBuf::from(r"C:\Users\Alice\AppData\Roaming\RepoSlim");
+        let src = PathBuf::from(r"C:\Program Files\DemoApp");
+        let dst = PathBuf::from(r"D:\RepoSlim-Moved\DemoApp");
+        let valid = MigrationJournal {
+            tx_id: "tx-valid".to_string(),
+            app_name: "DemoApp".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            staging_path: clean_display_path(&append_path_suffix(&dst, STAGING_DIR_SUFFIX)),
+            backup_path: clean_display_path(&append_path_suffix(&src, BACKUP_DIR_SUFFIX)),
+            restore_path: None,
+            stage: JournalStage::Copying,
+            started_at: 1_700_000_000_000,
+            total_files: 1,
+            total_bytes: 16,
+            requires_admin: true,
+        };
+        assert!(validate_worker_journal(&valid, &app_data).is_ok());
+
+        let mut bad_staging = valid.clone();
+        bad_staging.staging_path = r"C:\Windows\System32\drivers".to_string();
+        assert!(validate_worker_journal(&bad_staging, &app_data).is_err());
+
+        let mut bad_backup = valid.clone();
+        bad_backup.backup_path = r"C:\Users\Attacker\Payload".to_string();
+        assert!(validate_worker_journal(&bad_backup, &app_data).is_err());
+
+        let mut missing_restore = valid.clone();
+        missing_restore.stage = JournalStage::RestoringSwapping;
+        missing_restore.restore_path = None;
+        assert!(validate_worker_journal(&missing_restore, &app_data).is_err());
+
+        let mut valid_restore = valid;
+        valid_restore.stage = JournalStage::RestoringSwapping;
+        valid_restore.restore_path =
+            Some(clean_display_path(&append_path_suffix(&src, RESTORE_DIR_SUFFIX)));
+        assert!(validate_worker_journal(&valid_restore, &app_data).is_ok());
     }
 }

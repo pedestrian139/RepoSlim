@@ -31,6 +31,7 @@ import {
   isUserCancelledUacError,
   listMigrationDrives,
   onMigrationProgress,
+  onWindowCloseRequested,
   pickDirectory,
   restoreMigratedRecord,
   runDirectoryMigration,
@@ -43,6 +44,7 @@ import type {
   MigrationProgress,
 } from '../types/contract';
 import { Checkbox } from './Checkbox';
+import type { ToastInput } from './DynamicIslandToast';
 import { Notice } from './Notice';
 
 export type MigrationFlowTarget =
@@ -56,6 +58,7 @@ type Props = {
   defaultMigrationRoot: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
+  onNotify?: (input: ToastInput) => void;
   onUacCancelled?: () => void;
 };
 
@@ -69,6 +72,7 @@ export function MigrationFlowModal({
   defaultMigrationRoot,
   onClose,
   onSuccess,
+  onNotify,
   onUacCancelled,
 }: Props) {
   const isMigrate = target.mode === 'migrate';
@@ -105,6 +109,9 @@ export function MigrationFlowModal({
 
   const disposedRef = useRef(false);
   const unlistenRef = useRef<UnlistenFn | null>(null);
+  const inFlightRef = useRef(false);
+  const closingPidsRef = useRef(false);
+  const cancellingRef = useRef(false);
 
   const cleanupProgressListener = useCallback(() => {
     const fn = unlistenRef.current;
@@ -195,6 +202,37 @@ export function MigrationFlowModal({
   }, [isMigrate, target, targetRoot]);
 
   const canCloseModal = !running && !checkingLocks && !closingPids;
+  const isCloseProtected = !canCloseModal;
+
+  useEffect(() => {
+    if (!isCloseProtected) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    onWindowCloseRequested((event) => {
+      event.preventDefault();
+      onNotify?.({
+        type: 'warning',
+        message: '正在执行安全迁移/恢复操作，请等待当前阶段完成',
+      });
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        /* ignore close-guard registration failure outside Tauri */
+      });
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, [isCloseProtected, onNotify]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -206,96 +244,114 @@ export function MigrationFlowModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [canCloseModal, onClose]);
 
-  const startExecution = useCallback(async () => {
-    setStep('progress');
-    setRunning(true);
-    setCancelling(false);
-    setExecError(null);
-    setProgress({
-      phase: isMigrate ? 'preflight' : 'restoring',
-      copiedBytes: 0,
-      totalBytes: isMigrate ? target.candidate.sizeBytes : target.entry.record.totalBytes,
-      copiedFiles: 0,
-      totalFiles: isMigrate ? 0 : target.entry.record.totalFiles,
-      currentFile: '',
-    });
-
-    cleanupProgressListener();
-    try {
-      const unlisten = await onMigrationProgress((payload) => {
-        if (!disposedRef.current) {
-          setProgress(payload);
-        }
+  const startExecution = useCallback(
+    async (fromLockCheck = false) => {
+      if (!fromLockCheck) {
+        if (inFlightRef.current) return;
+        inFlightRef.current = true;
+      }
+      cancellingRef.current = false;
+      setStep('progress');
+      setRunning(true);
+      setCancelling(false);
+      setExecError(null);
+      setProgress({
+        phase: isMigrate ? 'preflight' : 'restoring',
+        copiedBytes: 0,
+        totalBytes: isMigrate ? target.candidate.sizeBytes : target.entry.record.totalBytes,
+        copiedFiles: 0,
+        totalFiles: isMigrate ? 0 : target.entry.record.totalFiles,
+        currentFile: '',
       });
-      if (disposedRef.current) {
-        unlisten();
-        return;
-      }
-      unlistenRef.current = unlisten;
 
-      if (target.mode === 'migrate') {
-        const dest = resolveTargetPath(targetRoot, target.candidate.suggestedTargetSubpath);
-        const record = await runDirectoryMigration({
-          appName: target.candidate.name,
-          sourcePath: target.candidate.sourcePath,
-          targetPath: dest,
-          requiresAdmin,
-          category: target.candidate.category,
-        });
-        if (!disposedRef.current) {
-          onSuccess(`已完成「${record.appName}」搬家至 ${stripExtendedPrefix(record.targetPath)}`);
-        }
-      } else {
-        await restoreMigratedRecord(target.entry.record.id);
-        if (!disposedRef.current) {
-          onSuccess(`已将「${target.entry.record.appName}」无损回迁至原路径`);
-        }
-      }
-    } catch (e) {
-      if (!disposedRef.current) {
-        const msg = toErrorMessage(e);
-        if (isUserCancelledUacError(msg)) {
-          if (onUacCancelled) {
-            onUacCancelled();
-          } else {
-            onClose();
+      cleanupProgressListener();
+      try {
+        const unlisten = await onMigrationProgress((payload) => {
+          if (!disposedRef.current) {
+            setProgress(payload);
           }
+        });
+        if (disposedRef.current) {
+          unlisten();
           return;
         }
-        setExecError(msg);
+        cleanupProgressListener();
+        unlistenRef.current = unlisten;
+
+        if (target.mode === 'migrate') {
+          const dest = resolveTargetPath(targetRoot, target.candidate.suggestedTargetSubpath);
+          const record = await runDirectoryMigration({
+            appName: target.candidate.name,
+            sourcePath: target.candidate.sourcePath,
+            targetPath: dest,
+            requiresAdmin,
+            category: target.candidate.category,
+          });
+          if (!disposedRef.current) {
+            onSuccess(`已完成「${record.appName}」搬家至 ${stripExtendedPrefix(record.targetPath)}`);
+          }
+        } else {
+          await restoreMigratedRecord(target.entry.record.id);
+          if (!disposedRef.current) {
+            onSuccess(`已将「${target.entry.record.appName}」无损回迁至原路径`);
+          }
+        }
+      } catch (e) {
+        if (!disposedRef.current) {
+          const msg = toErrorMessage(e);
+          if (isUserCancelledUacError(msg)) {
+            if (onUacCancelled) {
+              onUacCancelled();
+            } else {
+              onClose();
+            }
+            return;
+          }
+          setExecError(msg);
+        }
+      } finally {
+        cleanupProgressListener();
+        inFlightRef.current = false;
+        cancellingRef.current = false;
+        if (!disposedRef.current) {
+          setRunning(false);
+          setCancelling(false);
+        }
       }
-    } finally {
-      cleanupProgressListener();
-      if (!disposedRef.current) {
-        setRunning(false);
-        setCancelling(false);
-      }
-    }
-  }, [
-    cleanupProgressListener,
-    isMigrate,
-    onClose,
-    onSuccess,
-    onUacCancelled,
-    requiresAdmin,
-    target,
-    targetRoot,
-  ]);
+    },
+    [
+      cleanupProgressListener,
+      isMigrate,
+      onClose,
+      onSuccess,
+      onUacCancelled,
+      requiresAdmin,
+      target,
+      targetRoot,
+    ],
+  );
 
   async function runLockCheck(proceedIfClear: boolean) {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    let handedOffToExecution = false;
     setCheckingLocks(true);
     setLockError(null);
     try {
       const found = await checkMigrationLocks(sourcePath);
       if (disposedRef.current) return;
       if (found.length === 0 && proceedIfClear) {
-        void startExecution();
+        handedOffToExecution = true;
+        void startExecution(true);
         return;
       }
       setLocks(found);
+      setGracefulAttempted(false);
+      setForceConfirmed(false);
       setStep('locks');
       if (found.length === 0) {
-        void startExecution();
+        handedOffToExecution = true;
+        void startExecution(true);
       }
     } catch (e) {
       if (!disposedRef.current) {
@@ -303,6 +359,9 @@ export function MigrationFlowModal({
         setStep('locks');
       }
     } finally {
+      if (!handedOffToExecution) {
+        inFlightRef.current = false;
+      }
       if (!disposedRef.current) {
         setCheckingLocks(false);
       }
@@ -349,7 +408,8 @@ export function MigrationFlowModal({
 
   async function handleCloseLocks(force: boolean) {
     const pids = closableLocks.map((p) => p.pid);
-    if (pids.length === 0 || closingPids) return;
+    if (pids.length === 0 || closingPidsRef.current) return;
+    closingPidsRef.current = true;
     setClosingPids(true);
     setLockError(null);
     try {
@@ -374,6 +434,7 @@ export function MigrationFlowModal({
         setLockError(`关闭进程失败：${toErrorMessage(e)}`);
       }
     } finally {
+      closingPidsRef.current = false;
       if (!disposedRef.current) {
         setClosingPids(false);
       }
@@ -381,13 +442,19 @@ export function MigrationFlowModal({
   }
 
   async function handleCancelActive() {
-    if (!running || cancelling || progress?.phase !== 'copying') return;
+    if (!running || cancellingRef.current || progress?.phase !== 'copying') return;
+    cancellingRef.current = true;
     setCancelling(true);
     try {
       await cancelActiveMigration();
     } catch (e) {
+      cancellingRef.current = false;
       if (!disposedRef.current) {
-        setExecError(toErrorMessage(e));
+        setCancelling(false);
+        onNotify?.({
+          type: 'error',
+          message: `发送取消指令失败：${toErrorMessage(e)}`,
+        });
       }
     }
   }
@@ -802,7 +869,7 @@ export function MigrationFlowModal({
                 </div>
               )}
 
-              {execError && (
+              {!running && execError && (
                 <Notice tone="danger" title={isMigrate ? '迁移未完成' : '回迁未完成'}>
                   <div>{execError}</div>
                   <div className="mt-1 font-medium text-fg">

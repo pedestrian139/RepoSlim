@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   FolderOpen,
@@ -126,7 +126,17 @@ export function MigratorView({
   const [removeDanglingJunction, setRemoveDanglingJunction] = useState(true);
   const [removingOrphan, setRemovingOrphan] = useState(false);
 
+  const commonTriggeredRef = useRef(false);
+  const advancedTriggeredRef = useRef(false);
+  const migratedSeqRef = useRef(0);
+  const removingOrphanRef = useRef(false);
+
+  const openFlowTarget = useCallback((next: MigrationFlowTarget) => {
+    setFlowTarget((prev) => (prev !== null ? prev : next));
+  }, []);
+
   const loadCommon = useCallback(async () => {
+    commonTriggeredRef.current = true;
     setCommonLoading(true);
     setCommonError(null);
     try {
@@ -141,6 +151,7 @@ export function MigratorView({
   }, []);
 
   const loadAdvanced = useCallback(async () => {
+    advancedTriggeredRef.current = true;
     setAdvancedLoading(true);
     setAdvancedError(null);
     try {
@@ -155,16 +166,21 @@ export function MigratorView({
   }, []);
 
   const loadMigrated = useCallback(async () => {
+    const seq = ++migratedSeqRef.current;
     setMigratedLoading(true);
     setMigratedError(null);
     try {
       const entries = await listMigratedRecords();
+      if (seq !== migratedSeqRef.current) return;
       setMigratedItems(entries);
       onMigratedCountChange(entries.length);
     } catch (e) {
+      if (seq !== migratedSeqRef.current) return;
       setMigratedError(toErrorMessage(e));
     } finally {
-      setMigratedLoading(false);
+      if (seq === migratedSeqRef.current) {
+        setMigratedLoading(false);
+      }
     }
   }, [onMigratedCountChange]);
 
@@ -175,17 +191,19 @@ export function MigratorView({
     }
   }, [activeTab, settings.advancedMigrationAccepted, onTabChange]);
 
-  // Load current tab data lazily on active visit.
+  // Load current tab data lazily on active visit (no auto-retry loop after failure).
   useEffect(() => {
     if (!active) return;
-    if (activeTab === 'common' && !commonLoaded && !commonLoading) {
+    if (activeTab === 'common' && !commonLoaded && !commonTriggeredRef.current) {
+      commonTriggeredRef.current = true;
       void loadCommon();
     } else if (
       activeTab === 'advanced' &&
       settings.advancedMigrationAccepted &&
       !advancedLoaded &&
-      !advancedLoading
+      !advancedTriggeredRef.current
     ) {
+      advancedTriggeredRef.current = true;
       void loadAdvanced();
     } else if (activeTab === 'migrated') {
       void loadMigrated();
@@ -194,9 +212,7 @@ export function MigratorView({
     active,
     activeTab,
     commonLoaded,
-    commonLoading,
     advancedLoaded,
-    advancedLoading,
     settings.advancedMigrationAccepted,
     loadCommon,
     loadAdvanced,
@@ -267,7 +283,8 @@ export function MigratorView({
   }
 
   async function handleConfirmRemoveOrphan() {
-    if (!orphanTarget || removingOrphan) return;
+    if (!orphanTarget || removingOrphanRef.current) return;
+    removingOrphanRef.current = true;
     setRemovingOrphan(true);
     try {
       const shouldRemoveJunction =
@@ -281,6 +298,7 @@ export function MigratorView({
       onNotify({ type: 'success', message: `已清理「${removedName}」的无效迁移记录` });
       await loadMigrated();
       if (commonLoaded) void loadCommon();
+      if (advancedLoaded && settings.advancedMigrationAccepted) void loadAdvanced();
     } catch (e) {
       const msg = toErrorMessage(e);
       if (isUserCancelledUacError(msg)) {
@@ -290,6 +308,7 @@ export function MigratorView({
         onNotify({ type: 'error', message: `清理无效记录失败：${msg}` });
       }
     } finally {
+      removingOrphanRef.current = false;
       setRemovingOrphan(false);
     }
   }
@@ -392,7 +411,7 @@ export function MigratorView({
             className="rs-btn rs-btn-sm rs-btn-primary"
             disabled={disabled}
             title={actionHint}
-            onClick={() => setFlowTarget({ mode: 'migrate', candidate: item })}
+            onClick={() => openFlowTarget({ mode: 'migrate', candidate: item })}
           >
             {item.alreadyMigrated ? (
               '已迁移'
@@ -705,7 +724,7 @@ export function MigratorView({
                                 ? '回迁系统受保护目录将请求一次 Windows UAC 确认'
                                 : undefined
                             }
-                            onClick={() => setFlowTarget({ mode: 'restore', entry })}
+                            onClick={() => openFlowTarget({ mode: 'restore', entry })}
                           >
                             {requiresAdmin ? <Shield size={12} /> : <RotateCcw size={12} />}
                             {requiresAdmin ? '一键回迁（需管理员）' : '一键回迁'}
@@ -749,10 +768,16 @@ export function MigratorView({
 
       {flowTarget && (
         <MigrationFlowModal
+          key={
+            flowTarget.mode === 'migrate'
+              ? `migrate:${flowTarget.candidate.sourcePath}`
+              : `restore:${flowTarget.entry.record.id}`
+          }
           target={flowTarget}
           defaultMigrationRoot={settings.defaultMigrationRoot}
           onClose={() => setFlowTarget(null)}
           onSuccess={handleFlowSuccess}
+          onNotify={onNotify}
           onUacCancelled={() => {
             setFlowTarget(null);
             onNotify({ type: 'info', message: '已取消管理员授权' });

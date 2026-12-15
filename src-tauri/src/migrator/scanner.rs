@@ -10,13 +10,11 @@
 //!   user-selected local directory (portable / green apps).
 
 #[cfg(any(windows, test))]
-use std::collections::HashMap;
-#[cfg(windows)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +24,7 @@ use crate::migrator::preflight::{
 };
 use crate::migrator::{
     clean_display_path, normalize_comparable_path, path_is_same_or_descendant, paths_equal,
-    MigrationRecord,
+    strip_nt_and_verbatim_prefix, MigrationRecord,
 };
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
@@ -123,7 +121,12 @@ pub(crate) struct EvaluatedUninstallCandidate {
 #[cfg(any(windows, test))]
 const AMBIGUOUS_SUBDIR_NAMES: &[&str] = &[
     "bin",
+    "bin64",
+    "bin32",
+    "binaries",
     "app",
+    "application",
+    "release",
     "uninst",
     "uninstall",
     "update",
@@ -182,7 +185,6 @@ const ANTIVIRUS_KEYWORDS: &[&str] = &[
     "trellix",
     "norton",
     "诺顿",
-    "eset",
     "bitdefender",
     "avast",
     "avg antivirus",
@@ -193,6 +195,10 @@ const ANTIVIRUS_KEYWORDS: &[&str] = &[
     "金山毒霸",
     "kingsoft antivirus",
 ];
+
+/// Antivirus keywords matched on ASCII word/segment boundaries so words like
+/// `Preset`, `Reset`, or `Charset` are never falsely flagged.
+const ANTIVIRUS_WORD_BOUNDARY_KEYWORDS: &[&str] = &["eset"];
 
 const ANTICHEAT_KEYWORDS: &[&str] = &[
     "riot vanguard",
@@ -253,8 +259,15 @@ pub fn scan_common_migration_targets(
 
     #[cfg(windows)]
     {
+        let service_paths = windows_platform::read_windows_service_image_paths();
         let seeds = windows_platform::collect_common_seeds();
-        Ok(materialize_seeds(seeds, &ledger, &[], MIN_SCAN_CANDIDATE_BYTES))
+        Ok(materialize_seeds(
+            seeds,
+            &ledger,
+            &service_paths,
+            app_data_dir,
+            MIN_SCAN_CANDIDATE_BYTES,
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -275,17 +288,24 @@ pub fn scan_advanced_migration_targets(
         let mut results = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
 
+        // Read Windows Service ImagePaths once and apply across BOTH dev seeds and Win32 registry apps.
+        let service_paths = windows_platform::read_windows_service_image_paths();
+
         // Part A: Developer C-drive caches/toolchains (non-UAC).
         let dev_seeds = windows_platform::collect_dev_cache_seeds();
-        let dev_candidates =
-            materialize_seeds(dev_seeds, &ledger, &[], MIN_SCAN_CANDIDATE_BYTES);
+        let dev_candidates = materialize_seeds(
+            dev_seeds,
+            &ledger,
+            &service_paths,
+            app_data_dir,
+            MIN_SCAN_CANDIDATE_BYTES,
+        );
         for cand in dev_candidates {
             seen_paths.insert(normalize_comparable_path(Path::new(&cand.source_path)));
             results.push(cand);
         }
 
         // Part B: Installed Win32 programs from registry + Windows Services cross-check.
-        let service_paths = windows_platform::read_windows_service_image_paths();
         let raw_entries = windows_platform::read_uninstall_registry_entries();
         let evaluated = evaluate_uninstall_entries(raw_entries, &service_paths, &ledger);
 
@@ -650,18 +670,45 @@ pub(crate) fn evaluate_uninstall_entries(
     }
 
     // Group by normalized directory path to detect multi-app shared directory collisions.
-    let mut grouped: HashMap<String, Vec<Intermediate>> = HashMap::new();
+    let mut grouped_map: HashMap<String, Vec<Intermediate>> = HashMap::new();
     for item in intermediates {
-        grouped.entry(item.norm_key.clone()).or_default().push(item);
+        grouped_map.entry(item.norm_key.clone()).or_default().push(item);
     }
 
-    let mut evaluated = Vec::with_capacity(grouped.len());
-    for (_key, mut group) in grouped {
+    let mut groups: Vec<Vec<Intermediate>> = grouped_map.into_values().collect();
+    for group in &mut groups {
         group.sort_by(|a, b| a.entry.display_name.cmp(&b.entry.display_name));
+    }
 
-        let shared_conflict = has_distinct_shared_apps(&group.iter().map(|g| &g.entry).collect::<Vec<_>>());
+    // Detect parent-child path containment across distinct app groups (e.g. `VendorSuite` vs
+    // `VendorSuite\OtherApp`), marking both sides as shared-directory conflicts.
+    let mut parent_child_conflicts = vec![false; groups.len()];
+    for i in 0..groups.len() {
+        for j in (i + 1)..groups.len() {
+            let dir_i = &groups[i][0].dir;
+            let dir_j = &groups[j][0].dir;
+            if path_is_same_or_descendant(dir_i, dir_j) || path_is_same_or_descendant(dir_j, dir_i)
+            {
+                let combined: Vec<&RawUninstallEntry> = groups[i]
+                    .iter()
+                    .chain(groups[j].iter())
+                    .map(|g| &g.entry)
+                    .collect();
+                if has_distinct_shared_apps(&combined) {
+                    parent_child_conflicts[i] = true;
+                    parent_child_conflicts[j] = true;
+                }
+            }
+        }
+    }
+
+    let mut evaluated = Vec::with_capacity(groups.len());
+    for (idx, group) in groups.into_iter().enumerate() {
+        let same_dir_shared =
+            has_distinct_shared_apps(&group.iter().map(|g| &g.entry).collect::<Vec<_>>());
+        let shared_conflict = same_dir_shared || parent_child_conflicts[idx];
         let any_system_component = group.iter().any(|g| g.entry.system_component);
-        let any_ambiguous = group.iter().all(|g| g.ambiguous_subdir);
+        let any_ambiguous = group.iter().any(|g| g.ambiguous_subdir);
         let rep = &group[0];
 
         let mut block_reason: Option<String> = None;
@@ -670,8 +717,6 @@ pub(crate) fn evaluate_uninstall_entries(
             block_reason = Some("UWP / MSIX 应用商店目录（WindowsApps），禁止迁移".to_string());
         } else if any_system_component {
             block_reason = Some("Windows 系统组件（SystemComponent），禁止迁移".to_string());
-        } else if any_ambiguous {
-            block_reason = Some("目录结构不明确，暂不支持自动迁移".to_string());
         } else if shared_conflict {
             block_reason = Some("多软件共享目录，禁止整体迁移".to_string());
         } else if has_service_binary_inside(&rep.dir, service_image_paths) {
@@ -686,6 +731,9 @@ pub(crate) fn evaluate_uninstall_entries(
                     block_reason = Some(sec_reason);
                     break;
                 }
+            }
+            if block_reason.is_none() && any_ambiguous {
+                block_reason = Some("目录结构不明确，暂不支持自动迁移".to_string());
             }
         }
 
@@ -772,7 +820,7 @@ pub(crate) fn resolve_uninstall_install_dir(
 }
 
 #[cfg(any(windows, test))]
-fn classify_resolved_dir(dir: PathBuf, derived_from_exe: bool) -> ResolvedInstallDir {
+fn classify_resolved_dir(dir: PathBuf, _derived_from_exe: bool) -> ResolvedInstallDir {
     // Preserve WindowsApps paths so they are explicitly surfaced as Blocked (UWP/MSIX) rather than silently dropped.
     if path_contains_windowsapps(&dir) {
         return ResolvedInstallDir::Clean(dir);
@@ -781,16 +829,70 @@ fn classify_resolved_dir(dir: PathBuf, derived_from_exe: bool) -> ResolvedInstal
         return ResolvedInstallDir::Discarded;
     }
 
-    if derived_from_exe {
-        if let Some(last_seg) = dir.file_name().and_then(|s| s.to_str()) {
-            let lower = last_seg.trim().to_ascii_lowercase();
-            if AMBIGUOUS_SUBDIR_NAMES.contains(&lower.as_str()) {
-                return ResolvedInstallDir::AmbiguousSubdir(dir);
-            }
-        }
+    // Check trailing helper/version subdirectories on BOTH InstallLocation and exe-derived paths.
+    if has_ambiguous_trailing_subdirs(&dir) {
+        return ResolvedInstallDir::AmbiguousSubdir(dir);
     }
 
     ResolvedInstallDir::Clean(dir)
+}
+
+#[cfg(any(windows, test))]
+fn has_ambiguous_trailing_subdirs(dir: &Path) -> bool {
+    let raw = strip_nt_and_verbatim_prefix(dir)
+        .to_string_lossy()
+        .replace('/', r"\");
+    let trimmed = raw.trim_end_matches('\\');
+    let segs: Vec<&str> = trimmed
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&last_seg) = segs.last() else {
+        return false;
+    };
+    if is_ambiguous_subdir_segment(last_seg) {
+        return true;
+    }
+
+    // Inspect the second-to-last segment unless that parent itself is a known common container
+    // (such as `%LOCALAPPDATA%\Programs` in `...\Programs\Cursor`).
+    if segs.len() >= 3 {
+        let parent_seg = segs[segs.len() - 2];
+        let parent_path = PathBuf::from(segs[..segs.len() - 1].join(r"\"));
+        if !is_common_container_path(&parent_path) && is_ambiguous_subdir_segment(parent_seg) {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_ambiguous_subdir_segment(seg: &str) -> bool {
+    let lower = seg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if AMBIGUOUS_SUBDIR_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.starts_with("app-") && lower.len() > 4 {
+        return true;
+    }
+    is_version_like_segment(&lower)
+}
+
+#[cfg(any(windows, test))]
+fn is_version_like_segment(lower: &str) -> bool {
+    let candidate = lower.strip_prefix('v').unwrap_or(lower);
+    if !candidate.contains('.') {
+        return false;
+    }
+    let parts: Vec<&str> = candidate.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 #[cfg(any(windows, test))]
@@ -804,9 +906,12 @@ fn clean_directory_value(raw: &str) -> Option<PathBuf> {
     if normalized.len() < 3 {
         return None;
     }
-    // Must look like an absolute drive or Unix path.
+    // Must look like an absolute drive (`C:\...` or `C:/...`) or Unix path.
     let bytes = normalized.as_bytes();
-    let is_win_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
     let is_unix_abs = normalized.starts_with('/');
     if !is_win_drive && !is_unix_abs {
         return None;
@@ -815,16 +920,28 @@ fn clean_directory_value(raw: &str) -> Option<PathBuf> {
 }
 
 /// Extracts the primary executable path from a Windows `DisplayIcon`, `UninstallString`, or
-/// Windows Service `ImagePath` string (handling quotes, `,0` icon indices, `\??\`, and CLI args).
+/// Windows Service `ImagePath` string (handling outer quotes before `\??\`/`\SystemRoot\`,
+/// `,0` icon indices, and unquoted CLI arguments).
 #[cfg(any(windows, test))]
 pub(crate) fn extract_executable_path(raw: &str) -> Option<PathBuf> {
-    let mut s = raw.trim().to_string();
-    if s.is_empty() {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
         return None;
     }
 
-    // Handle NT object manager prefixes commonly seen in Services ImagePath.
-    if let Some(rest) = s.strip_prefix(r"\??\") {
+    // 1. Strip outer quotes FIRST so `"\??\C:\..."` and `"\SystemRoot\..."` expand cleanly.
+    let (was_quoted, extracted) = if let Some(after_quote) = trimmed_raw.strip_prefix('"') {
+        (true, after_quote.split('"').next().unwrap_or_default().trim())
+    } else {
+        (false, trimmed_raw)
+    };
+    if extracted.is_empty() {
+        return None;
+    }
+
+    // 2. Expand NT object manager / Windows system prefixes and `%ENV%` placeholders.
+    let mut s = extracted.to_string();
+    if let Some(rest) = s.strip_prefix(r"\??\").or_else(|| s.strip_prefix(r"\\?\")) {
         s = rest.to_string();
     } else if s.len() >= 12 && s[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
@@ -837,12 +954,10 @@ pub(crate) fn extract_executable_path(raw: &str) -> Option<PathBuf> {
     s = expand_env_vars(&s);
     let trimmed = s.trim();
 
-    let candidate = if let Some(after_quote) = trimmed.strip_prefix('"') {
-        after_quote.split('"').next().unwrap_or_default().trim()
+    let candidate = if was_quoted {
+        strip_icon_index(trimmed)
     } else {
-        // Strip `,0` / `,-101` DisplayIcon suffixes first if there's no space before `.exe`/`.ico`/`.dll`.
         let before_comma = strip_icon_index(trimmed);
-        // Locate executable/binary extension boundary to strip unquoted CLI arguments.
         extract_unquoted_binary_prefix(before_comma)
     };
 
@@ -852,7 +967,10 @@ pub(crate) fn extract_executable_path(raw: &str) -> Option<PathBuf> {
     }
 
     let bytes = candidate.as_bytes();
-    let is_abs = (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    let is_abs = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
         || candidate.starts_with('/');
     if !is_abs {
         return None;
@@ -880,16 +998,23 @@ fn strip_icon_index(s: &str) -> &str {
 #[cfg(any(windows, test))]
 fn extract_unquoted_binary_prefix(s: &str) -> &str {
     let lower = s.to_ascii_lowercase();
+    let mut best_match: Option<(usize, usize)> = None;
     for ext in [".exe", ".ico", ".dll", ".sys", ".bat", ".cmd", ".com"] {
-        if let Some(pos) = lower.find(ext) {
+        for (pos, _) in lower.match_indices(ext) {
             let end = pos + ext.len();
             let boundary_ok = s.as_bytes().get(end).is_none_or(|b| {
                 matches!(*b, b' ' | b'\t' | b',' | b'/' | b'-' | b'"')
             });
             if boundary_ok {
-                return &s[..end];
+                match best_match {
+                    Some((best_pos, _)) if pos >= best_pos => {}
+                    _ => best_match = Some((pos, end)),
+                }
             }
         }
+    }
+    if let Some((_, end)) = best_match {
+        return &s[..end];
     }
     s.split_whitespace().next().unwrap_or(s)
 }
@@ -1043,10 +1168,16 @@ fn match_high_risk_security_reason(
         "{} {} {}",
         name.to_ascii_lowercase(),
         publisher.unwrap_or_default().to_ascii_lowercase(),
-        strip_verbatim_prefix(path).to_string_lossy().to_ascii_lowercase()
+        strip_nt_and_verbatim_prefix(path)
+            .to_string_lossy()
+            .to_ascii_lowercase()
     );
 
-    if ANTIVIRUS_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
+    if ANTIVIRUS_KEYWORDS.iter().any(|kw| haystack.contains(kw))
+        || ANTIVIRUS_WORD_BOUNDARY_KEYWORDS
+            .iter()
+            .any(|kw| contains_ascii_word(&haystack, kw))
+    {
         return Some("安全防护或杀毒软件目录，禁止迁移".to_string());
     }
     if ANTICHEAT_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
@@ -1062,34 +1193,50 @@ fn match_high_risk_security_reason(
     None
 }
 
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    for (pos, _) in haystack.match_indices(word) {
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let end = pos + word.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_segment_subsequence(segs: &[&str], pattern: &[&str]) -> bool {
+    !pattern.is_empty() && segs.windows(pattern.len()).any(|window| window == pattern)
+}
+
 fn is_sandboxed_chromium_browser(name: &str, publisher: Option<&str>, path: &Path) -> bool {
     let name_l = name.trim().to_ascii_lowercase();
     let pub_l = publisher.unwrap_or_default().trim().to_ascii_lowercase();
-    let path_l = strip_verbatim_prefix(path)
+    let path_l = strip_nt_and_verbatim_prefix(path)
         .to_string_lossy()
         .replace('/', r"\")
         .to_ascii_lowercase();
+    let segs: Vec<&str> = path_l.split('\\').filter(|s| !s.is_empty()).collect();
 
     let is_chrome = name_l.contains("google chrome")
-        || path_l.contains(r"\google\chrome\")
-        || path_l.ends_with(r"\google\chrome")
-        || path_l.contains(r"\google\chrome beta\")
-        || path_l.contains(r"\google\chrome dev\")
-        || path_l.contains(r"\google\chrome sxs\");
+        || has_segment_subsequence(&segs, &["google", "chrome"])
+        || has_segment_subsequence(&segs, &["google", "chrome beta"])
+        || has_segment_subsequence(&segs, &["google", "chrome dev"])
+        || has_segment_subsequence(&segs, &["google", "chrome sxs"]);
 
     let is_edge = name_l.contains("microsoft edge")
-        || path_l.contains(r"\microsoft\edge\")
-        || path_l.ends_with(r"\microsoft\edge")
-        || path_l.contains(r"\microsoft\edge beta\")
-        || path_l.contains(r"\microsoft\edge dev\")
-        || path_l.contains(r"\microsoft\edge sxs\")
-        || path_l.contains(r"\microsoft\edgecore\")
-        || path_l.contains(r"\microsoft\edgewebview\");
+        || has_segment_subsequence(&segs, &["microsoft", "edge"])
+        || has_segment_subsequence(&segs, &["microsoft", "edge beta"])
+        || has_segment_subsequence(&segs, &["microsoft", "edge dev"])
+        || has_segment_subsequence(&segs, &["microsoft", "edge sxs"])
+        || has_segment_subsequence(&segs, &["microsoft", "edgecore"])
+        || has_segment_subsequence(&segs, &["microsoft", "edgewebview"]);
 
     let is_brave = name_l == "brave"
         || name_l.starts_with("brave ")
         || name_l.contains("brave browser")
-        || path_l.contains(r"\bravesoftware\brave-browser");
+        || has_segment_subsequence(&segs, &["bravesoftware", "brave-browser"]);
 
     let is_opera = name_l == "opera"
         || name_l.starts_with("opera ")
@@ -1097,9 +1244,12 @@ fn is_sandboxed_chromium_browser(name: &str, publisher: Option<&str>, path: &Pat
         || name_l.contains("opera gx")
         || name_l.contains("opera browser")
         || pub_l.contains("opera software")
-        || path_l.contains(r"\programs\opera")
-        || path_l.contains(r"\program files\opera")
-        || path_l.contains(r"\program files (x86)\opera");
+        || has_segment_subsequence(&segs, &["programs", "opera"])
+        || has_segment_subsequence(&segs, &["program files", "opera"])
+        || has_segment_subsequence(&segs, &["program files (x86)", "opera"])
+        || has_segment_subsequence(&segs, &["programs", "opera gx"])
+        || has_segment_subsequence(&segs, &["program files", "opera gx"])
+        || has_segment_subsequence(&segs, &["program files (x86)", "opera gx"]);
 
     is_chrome || is_edge || is_brave || is_opera
 }
@@ -1207,7 +1357,7 @@ fn build_suggested_subpath(name: &str, source_path: &Path) -> String {
     format!(r"RepoSlim_Migrated\{folder}")
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn sort_candidates(items: &mut [MigrationCandidate]) {
     items.sort_by(|a, b| {
         let rank = |c: &MigrationCandidate| -> u8 {
@@ -1224,7 +1374,7 @@ fn sort_candidates(items: &mut [MigrationCandidate]) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 struct CandidateSeed {
     name: String,
     category: MigrationCategory,
@@ -1233,17 +1383,21 @@ struct CandidateSeed {
     warning_note: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn materialize_seeds(
     seeds: Vec<CandidateSeed>,
     ledger: &[MigrationRecord],
     service_paths: &[PathBuf],
+    app_data_dir: &Path,
     min_bytes: u64,
 ) -> Vec<MigrationCandidate> {
     let mut deduped: Vec<CandidateSeed> = Vec::new();
     let mut seen = HashSet::new();
     for seed in seeds {
-        if is_common_container_path(&seed.path) || is_protected_system_path(&seed.path) {
+        if is_common_container_path(&seed.path)
+            || is_protected_system_path(&seed.path)
+            || is_self_or_appdata_overlap(&seed.path, app_data_dir)
+        {
             continue;
         }
         let key = normalize_comparable_path(&seed.path);
@@ -1290,6 +1444,10 @@ fn materialize_seeds(
                         MigrationRiskLevel::Blocked,
                         Some("包含常驻系统服务，禁止迁移".to_string()),
                     )
+                } else if let Some(sec_reason) =
+                    match_high_risk_security_reason(&seed.name, None, &seed.path)
+                {
+                    (size, MigrationRiskLevel::Blocked, Some(sec_reason))
                 } else {
                     (size, seed.default_risk, None)
                 }
@@ -2264,5 +2422,212 @@ mod tests {
                 item.block_reason
             );
         }
+    }
+
+    #[test]
+    fn browser_segment_and_eset_boundary_rules_block_exact_hits_without_false_positives() {
+        // EdgeWebView and Chrome Beta WITHOUT trailing slash must be blocked.
+        assert!(match_high_risk_security_reason(
+            "WebView Runtime",
+            None,
+            Path::new(r"C:\Program Files (x86)\Microsoft\EdgeWebView"),
+        )
+        .is_some());
+        assert!(match_high_risk_security_reason(
+            "Beta Browser",
+            None,
+            Path::new(r"C:\Program Files\Google\Chrome Beta"),
+        )
+        .is_some());
+
+        // ESET on word/segment boundary must be blocked.
+        assert!(match_high_risk_security_reason(
+            "ESET Endpoint Security",
+            None,
+            Path::new(r"C:\Program Files\ESET\ESET Security"),
+        )
+        .is_some());
+
+        // Operator, brave-browser-v2, Preset/Reset/Charset must NOT be falsely blocked.
+        assert!(match_high_risk_security_reason(
+            "Operator",
+            None,
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Operator"),
+        )
+        .is_none());
+        assert!(match_high_risk_security_reason(
+            "Custom Fork",
+            None,
+            Path::new(r"C:\Program Files\BraveSoftware\brave-browser-v2"),
+        )
+        .is_none());
+        assert!(match_high_risk_security_reason(
+            "Preset Manager",
+            Some("Reset Audio Labs"),
+            Path::new(r"C:\Program Files\CharsetStudio\Preset"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn materialize_seeds_enforces_service_paths_security_rules_and_appdata_exclusion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::write(app_data.join("self.dat"), b"1234567890").unwrap();
+
+        let svc_dir = tmp.path().join("MyServiceApp");
+        fs::create_dir_all(svc_dir.join("bin")).unwrap();
+        fs::write(svc_dir.join("bin/daemon.exe"), b"1234567890").unwrap();
+
+        let av_dir = tmp.path().join("ESET");
+        fs::create_dir_all(&av_dir).unwrap();
+        fs::write(av_dir.join("av.dat"), b"1234567890").unwrap();
+
+        let seeds = vec![
+            CandidateSeed {
+                name: "MyServiceApp".to_string(),
+                category: MigrationCategory::UserApp,
+                path: svc_dir.clone(),
+                default_risk: MigrationRiskLevel::Safe,
+                warning_note: None,
+            },
+            CandidateSeed {
+                name: "ESET Security".to_string(),
+                category: MigrationCategory::UserApp,
+                path: av_dir,
+                default_risk: MigrationRiskLevel::Safe,
+                warning_note: None,
+            },
+            CandidateSeed {
+                name: "RepoSlimData".to_string(),
+                category: MigrationCategory::UserApp,
+                path: app_data.clone(),
+                default_risk: MigrationRiskLevel::Safe,
+                warning_note: None,
+            },
+        ];
+
+        let service_paths = vec![svc_dir.join("bin/daemon.exe")];
+        let results = materialize_seeds(seeds, &[], &service_paths, &app_data, 1);
+
+        // AppData overlap must be skipped completely.
+        assert_eq!(results.len(), 2);
+
+        let svc_cand = results
+            .iter()
+            .find(|c| c.name == "MyServiceApp")
+            .expect("service app candidate expected");
+        assert_eq!(svc_cand.risk_level, MigrationRiskLevel::Blocked);
+        assert!(svc_cand
+            .block_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("常驻系统服务"));
+
+        let av_cand = results
+            .iter()
+            .find(|c| c.name == "ESET Security")
+            .expect("AV candidate expected");
+        assert_eq!(av_cand.risk_level, MigrationRiskLevel::Blocked);
+        assert!(av_cand
+            .block_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("杀毒软件"));
+    }
+
+    #[test]
+    fn evaluates_mixed_ambiguous_group_parent_child_shared_conflict_and_exe_parsing() {
+        // 1. Mixed group (one Clean via InstallLocation + one Ambiguous via DisplayIcon) -> Blocked.
+        let mixed = vec![
+            RawUninstallEntry {
+                display_name: "SameApp".to_string(),
+                publisher: Some("Vendor".to_string()),
+                install_location: Some(r"C:\Program Files\SameApp\bin".to_string()),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+            RawUninstallEntry {
+                display_name: "SameApp".to_string(),
+                publisher: Some("Vendor".to_string()),
+                install_location: None,
+                display_icon: Some(r"C:\Program Files\SameApp\bin\same.exe,0".to_string()),
+                uninstall_string: None,
+                system_component: false,
+            },
+        ];
+        let eval_mixed = evaluate_uninstall_entries(mixed, &[], &[]);
+        assert_eq!(eval_mixed.len(), 1);
+        assert_eq!(eval_mixed[0].risk_level, MigrationRiskLevel::Blocked);
+        assert!(eval_mixed[0]
+            .block_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("目录结构不明确"));
+
+        // 2. Parent-child distinct apps conflict (e.g. VendorSuite and VendorSuite\SubTool).
+        let parent_child = vec![
+            RawUninstallEntry {
+                display_name: "Alpha Suite".to_string(),
+                publisher: Some("Alpha Corp".to_string()),
+                install_location: Some(r"C:\Program Files\SharedParent".to_string()),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+            RawUninstallEntry {
+                display_name: "Beta Plugin".to_string(),
+                publisher: Some("Beta LLC".to_string()),
+                install_location: Some(r"C:\Program Files\SharedParent\BetaPlugin".to_string()),
+                display_icon: None,
+                uninstall_string: None,
+                system_component: false,
+            },
+        ];
+        let eval_pc = evaluate_uninstall_entries(parent_child, &[], &[]);
+        assert_eq!(eval_pc.len(), 2);
+        for item in &eval_pc {
+            assert_eq!(item.risk_level, MigrationRiskLevel::Blocked);
+            assert!(item
+                .block_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("多软件共享目录"));
+        }
+
+        // 3. Quoted NT prefix, leftmost valid extension, and strict drive separator validation.
+        assert_eq!(
+            extract_executable_path(r#""\??\C:\Program Files\Svc\svc.exe" --run"#),
+            Some(PathBuf::from(r"C:\Program Files\Svc\svc.exe"))
+        );
+        assert_eq!(
+            extract_executable_path(r"C:\Tools\my.exe.dir\runner.dll /arg C:\Other\helper.exe"),
+            Some(PathBuf::from(r"C:\Tools\my.exe.dir\runner.dll"))
+        );
+        assert_eq!(extract_executable_path("C:relative.exe"), None);
+
+        // 4. Expanded ambiguous subdir checks (app-* and version numbers + InstallLocation).
+        assert!(matches!(
+            resolve_uninstall_install_dir(Some(r"C:\Program Files\MyApp\bin"), None, None),
+            ResolvedInstallDir::AmbiguousSubdir(_)
+        ));
+        assert!(matches!(
+            resolve_uninstall_install_dir(Some(r"C:\Users\Alice\AppData\Local\Discord\app-1.0.9"), None, None),
+            ResolvedInstallDir::AmbiguousSubdir(_)
+        ));
+        assert!(matches!(
+            resolve_uninstall_install_dir(Some(r"C:\Program Files\MyApp\2.4.1\sub"), None, None),
+            ResolvedInstallDir::AmbiguousSubdir(_)
+        ));
+        assert!(matches!(
+            resolve_uninstall_install_dir(
+                Some(r"C:\Users\Alice\AppData\Local\Programs\Cursor"),
+                None,
+                None,
+            ),
+            ResolvedInstallDir::Clean(_)
+        ));
     }
 }

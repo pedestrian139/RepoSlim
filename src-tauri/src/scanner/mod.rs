@@ -133,10 +133,33 @@ pub fn measure_directory_size(dir: &Path) -> u64 {
     measure_dir_fs(&to_fs_path(dir)).size_bytes
 }
 
+/// Strips trailing path separators (preserving drive/filesystem roots like `C:\` and `/`)
+/// so Windows `symlink_metadata` inspects a directory junction itself rather than traversing it.
+pub(crate) fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let raw = strip_verbatim_prefix(path).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let mut s = raw;
+        while s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+            s.pop();
+        }
+        PathBuf::from(s)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = raw;
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        PathBuf::from(s)
+    }
+}
+
 /// Scans `root` concurrently using a custom rule set.
 pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
-    let root_fs = to_fs_path(root);
+    let trimmed_root = strip_trailing_separators(root);
+    let root_fs = to_fs_path(&trimmed_root);
     let root_display = strip_verbatim_prefix(&root_fs);
 
     if is_blacklisted(&root_fs) {

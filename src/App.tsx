@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { UnlistenFn } from '@tauri-apps/api/event';
 import { LoaderCircle, Shield, X } from 'lucide-react';
 import { AuditLogsView } from './components/AuditLogsView';
 import {
@@ -37,6 +38,7 @@ import {
   ignoreProjects,
   isUserCancelledUacError,
   listMigratedRecords,
+  onWindowCloseRequested,
   recoverAdminMigrationJournal,
   restoreIgnoredProjects,
 } from './lib/tauri';
@@ -54,6 +56,7 @@ export default function App() {
   const [os, setOs] = useState<RuntimeOS>(() =>
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? 'macos' : 'windows',
   );
+  const [osResolved, setOsResolved] = useState(false);
   const [view, setView] = useState<ViewKey>('scan');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
@@ -74,16 +77,26 @@ export default function App() {
   const [adminRecoveryError, setAdminRecoveryError] = useState<string | null>(null);
   const nextToastId = useRef(1);
   const startupMigrationChecked = useRef(false);
+  const adminRecoveringRef = useRef(false);
   const maximized = useWindowMaximized();
 
   const theme = resolveEffectiveTheme(settings.themeMode, prefersDark);
 
   useEffect(() => {
+    let alive = true;
     getRuntimeOS()
-      .then((o) => setOs(o === 'macos' || o === 'linux' ? o : 'windows'))
+      .then((o) => {
+        if (alive) setOs(o === 'macos' || o === 'linux' ? o : 'windows');
+      })
       .catch(() => {
-        /* not running inside Tauri: keep windows fallback */
+        /* not running inside Tauri: keep fallback */
+      })
+      .finally(() => {
+        if (alive) setOsResolved(true);
       });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -186,13 +199,14 @@ export default function App() {
   }, []);
 
   const refreshMigratedCount = useCallback(async () => {
+    if (os !== 'windows') return;
     try {
       const entries = await listMigratedRecords();
       setMigratedCount(entries.length);
     } catch {
       /* ignore background count refresh failure */
     }
-  }, []);
+  }, [os]);
 
   const openMigratedList = useCallback(() => {
     if (os !== 'windows') return;
@@ -212,7 +226,7 @@ export default function App() {
   }, [isWindows, view, migratorMounted]);
 
   useEffect(() => {
-    if (!isWindows || startupMigrationChecked.current) return;
+    if (!osResolved || !isWindows || startupMigrationChecked.current) return;
     startupMigrationChecked.current = true;
     let alive = true;
     (async () => {
@@ -242,7 +256,37 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [isWindows, notify]);
+  }, [osResolved, isWindows, notify]);
+
+  useEffect(() => {
+    if (!adminRecovering) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    onWindowCloseRequested((event) => {
+      event.preventDefault();
+      notify({
+        type: 'warning',
+        message: '正在执行安全迁移/恢复操作，请等待当前阶段完成',
+      });
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        /* ignore close-guard registration failure outside Tauri */
+      });
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, [adminRecovering, notify]);
 
   useEffect(() => {
     if (!adminRecoveryReport) return;
@@ -257,7 +301,8 @@ export default function App() {
   }, [adminRecoveryReport, adminRecovering]);
 
   const handleConfirmAdminRecovery = useCallback(async () => {
-    if (adminRecovering) return;
+    if (adminRecoveringRef.current) return;
+    adminRecoveringRef.current = true;
     setAdminRecovering(true);
     setAdminRecoveryError(null);
     try {
@@ -276,9 +321,10 @@ export default function App() {
         setAdminRecoveryError(msg);
       }
     } finally {
+      adminRecoveringRef.current = false;
       setAdminRecovering(false);
     }
-  }, [adminRecovering, notify, refreshMigratedCount]);
+  }, [notify, refreshMigratedCount]);
 
   // Undecorated Windows window: hairline edge keeps dark UI from melting into dark wallpapers.
   const framed = isWindows && !maximized;

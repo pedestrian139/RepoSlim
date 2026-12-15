@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::{
-    clean_display_path, normalize_comparable_path, path_is_same_or_descendant, MigrationOptions,
+    clean_display_path, normalize_comparable_path, path_is_same_or_descendant,
+    strip_nt_and_verbatim_prefix, strip_nt_and_verbatim_prefix_str, MigrationOptions,
     MigrationRequest,
 };
-use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
+use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
 /// Windows `FILE_ATTRIBUTE_SPARSE_FILE` (`0x00000200`).
 pub const FILE_ATTRIBUTE_SPARSE_FILE_FLAG: u32 = 0x0000_0200;
@@ -98,14 +99,17 @@ pub fn has_sparse_file_attribute(file_attributes: u32) -> bool {
     (file_attributes & FILE_ATTRIBUTE_SPARSE_FILE_FLAG) != 0
 }
 
-/// Returns `true` when `path` ends with a known virtual disk image extension (`.vhdx`, `.vmdk`, `.vdi`).
+/// Returns `true` when `path` ends with a known virtual disk image extension
+/// (`.vhdx`, `.vhd`, `.vmdk`, `.vdi`, `.qcow2`).
 pub fn is_virtual_disk_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
             ext.eq_ignore_ascii_case("vhdx")
+                || ext.eq_ignore_ascii_case("vhd")
                 || ext.eq_ignore_ascii_case("vmdk")
                 || ext.eq_ignore_ascii_case("vdi")
+                || ext.eq_ignore_ascii_case("qcow2")
         })
 }
 
@@ -142,6 +146,11 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
         });
     }
 
+    // 2b. Reject any existing ancestor directory that is a symlink/junction/reparse point
+    // (blocks `D:\LinkToC\App` same-volume or loop bypasses).
+    check_ancestor_reparse_points(&request.source_path, "source", &mut issues);
+    check_ancestor_reparse_points(&request.target_path, "target", &mut issues);
+
     // 3. Target must NOT exist yet (never overwrite an existing directory or file).
     let target_fs = to_fs_path(&request.target_path);
     match fs::symlink_metadata(&target_fs) {
@@ -176,6 +185,14 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                     code: PreflightErrorCode::SourceNotDirectory,
                     path: Some(source_display.clone()),
                     message: format!("source path is not a directory: {source_display}"),
+                });
+            } else if metadata_is_cloud_placeholder(&meta) {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::CloudPlaceholderDetected,
+                    path: Some(source_display.clone()),
+                    message: format!(
+                        "cloud-synced placeholder directory detected (OneDrive/cloud recall attribute): {source_display}"
+                    ),
                 });
             } else {
                 source_can_scan = true;
@@ -430,16 +447,114 @@ fn check_protected_path(
     }
 }
 
-/// Checks whether `path` is a volume root, protected OS directory, or blocked system container.
-pub(crate) fn is_protected_system_path(path: &Path) -> bool {
-    let raw = strip_verbatim_prefix(path).to_string_lossy().to_string();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
+fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<PreflightIssue>) {
+    let clean = strip_nt_and_verbatim_prefix(path);
+    let mut current = clean.parent();
+    while let Some(anc) = current {
+        // Stop at drive/filesystem roots (`C:\`, `/`).
+        if anc.parent().is_none() {
+            break;
+        }
+        #[cfg(not(windows))]
+        if matches!(anc.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            current = anc.parent();
+            continue;
+        }
+        let anc_fs = to_fs_path(anc);
+        if let Ok(meta) = fs::symlink_metadata(&anc_fs) {
+            if is_symlink_or_reparse(&meta) {
+                let code = if role == "source" {
+                    PreflightErrorCode::SourceIsReparsePoint
+                } else {
+                    PreflightErrorCode::NestedReparsePoint
+                };
+                issues.push(PreflightIssue {
+                    code,
+                    path: Some(clean_display_path(anc)),
+                    message: format!(
+                        "{role} path traverses a symlink or junction ancestor directory: {}",
+                        clean_display_path(anc)
+                    ),
+                });
+                break;
+            }
+        }
+        current = anc.parent();
+    }
+}
+
+/// Normalizes a path before blacklist matching:
+/// - Strips `\\?\`, `\\.\`, `\??\` prefixes.
+/// - On Windows, expands full path + 8.3 short names (`GetFullPathNameW` + `GetLongPathNameW`)
+///   for non-reparse existing prefixes without following reparse points.
+/// - Lexically collapses `.` / `..` and repeated separators across both Windows and Unix syntax.
+fn canonicalize_path_for_blacklist(path: &Path) -> String {
+    let raw = strip_nt_and_verbatim_prefix_str(path.to_string_lossy().trim());
+    if raw.is_empty() {
+        return String::new();
     }
 
+    #[cfg(windows)]
+    let raw = windows_volume::expand_windows_path_for_blacklist(&raw);
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Windows drive-prefixed path (e.g. `C:\.\Windows`, `C:\Program Files\Foo\..`) folded
+    // lexically cross-platform so macOS/Linux unit tests also exercise identical normalization.
     let unified = trimmed.replace('/', r"\");
-    let lower = unified.to_ascii_lowercase();
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in unified[2..].split('\\').filter(|s| !s.is_empty()) {
+            match seg {
+                "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        if stack.is_empty() {
+            return format!(r"{drive}:\");
+        }
+        return format!(r"{drive}:\{}", stack.join(r"\").to_ascii_lowercase());
+    }
+
+    // Unix / POSIX path lexical folding via Path::components().
+    let slash = trimmed.replace('\\', "/");
+    let mut stack: Vec<String> = Vec::new();
+    let is_abs = slash.starts_with('/');
+    for comp in Path::new(&slash).components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                stack.pop();
+            }
+            std::path::Component::Normal(s) => {
+                stack.push(s.to_string_lossy().to_ascii_lowercase());
+            }
+            std::path::Component::Prefix(p) => {
+                stack.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Checks whether `path` is a volume root, protected OS directory, or blocked system container.
+pub(crate) fn is_protected_system_path(path: &Path) -> bool {
+    let lower = canonicalize_path_for_blacklist(path);
+    if lower.is_empty() {
+        return true;
+    }
 
     // Volume roots: `C:\`, `C:`, `/`
     if lower == "/" || lower == r"\" {
@@ -478,8 +593,7 @@ pub(crate) fn is_protected_system_path(path: &Path) -> bool {
     }
 
     // Unix / macOS system paths (exact match or descendant), checked cross-platform.
-    let slash_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
-    let slash_trimmed = slash_lower.trim_end_matches('/');
+    let slash_trimmed = lower.trim_end_matches('/');
     const UNIX_FORBIDDEN: &[&str] = &[
         "/system",
         "/usr",
@@ -506,16 +620,12 @@ pub(crate) fn is_protected_system_path(path: &Path) -> bool {
 /// `Program Files`, `AppData\Local`, `Documents`, or `Users\<name>`) that must never be
 /// migrated as a whole, while still permitting specific child application directories beneath it.
 pub(crate) fn is_common_container_path(path: &Path) -> bool {
-    let raw = strip_verbatim_prefix(path).to_string_lossy().to_string();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let lower = canonicalize_path_for_blacklist(path);
+    if lower.is_empty() {
         return false;
     }
 
-    let unified = trimmed.replace('/', r"\");
-    let lower = unified.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let rest = lower[2..].trim_matches('\\');
         if !rest.is_empty() {
@@ -532,6 +642,10 @@ pub(crate) fn is_common_container_path(path: &Path) -> bool {
                         | "desktop"
                         | "downloads"
                 ),
+                ["program files", "common files"]
+                | ["program files (x86)", "common files"]
+                | ["users", "public"]
+                | ["users", "default"] => true,
                 ["users", _username] => true,
                 ["users", _username, folder] => {
                     matches!(*folder, "appdata" | "documents" | "desktop" | "downloads")
@@ -551,8 +665,7 @@ pub(crate) fn is_common_container_path(path: &Path) -> bool {
     }
 
     // Unix / macOS user home container patterns (cross-platform safety).
-    let slash_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
-    let slash_trimmed = slash_lower.trim_end_matches('/');
+    let slash_trimmed = lower.trim_end_matches('/');
     let unix_segs: Vec<&str> = slash_trimmed
         .trim_start_matches('/')
         .split('/')
@@ -567,13 +680,14 @@ pub(crate) fn is_common_container_path(path: &Path) -> bool {
     }
 
     // Dynamic comparison against actual environment container paths (handles redirected profiles).
-    let target_norm = normalize_comparable_path(path);
+    let target_norm = normalize_comparable_path(Path::new(&lower));
     if let Some(home) = detect_user_home_dir() {
         let home_containers = [
             home.clone(),
             home.join("AppData"),
             home.join("AppData").join("Local"),
             home.join("AppData").join("Local").join("Programs"),
+            home.join("AppData").join("LocalLow"),
             home.join("AppData").join("Roaming"),
             home.join("Documents"),
             home.join("Desktop"),
@@ -592,7 +706,10 @@ pub(crate) fn is_common_container_path(path: &Path) -> bool {
         "LOCALAPPDATA",
         "ProgramFiles",
         "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
         "ProgramData",
+        "PUBLIC",
     ] {
         if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
             let env_path = PathBuf::from(val);
@@ -629,7 +746,7 @@ fn detect_user_home_dir() -> Option<PathBuf> {
 /// info for a destination path that does not yet exist).
 #[cfg(windows)]
 pub(crate) fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
-    let clean = strip_verbatim_prefix(path);
+    let clean = strip_nt_and_verbatim_prefix(path);
     let mut cur = clean.as_path();
     loop {
         let fs_cur = to_fs_path(cur);
@@ -683,8 +800,8 @@ fn check_volumes_and_space(
             .and_then(|p| windows_volume::volume_root(p).ok())
             .or_else(|| windows_volume::fallback_drive_root(target_path));
 
-        if let Ok(ref src_root) = source_vol {
-            match windows_volume::filesystem_name(src_root) {
+        match source_vol {
+            Ok(ref src_root) => match windows_volume::filesystem_name(src_root) {
                 Ok(fs_name) if fs_name.eq_ignore_ascii_case("NTFS") => {}
                 Ok(fs_name) => {
                     issues.push(PreflightIssue {
@@ -702,6 +819,13 @@ fn check_volumes_and_space(
                         message: format!("failed to query source volume filesystem: {err}"),
                     });
                 }
+            },
+            Err(ref err) => {
+                issues.push(PreflightIssue {
+                    code: PreflightErrorCode::InspectionError,
+                    path: Some(clean_display_path(source_path)),
+                    message: format!("failed to resolve source volume root: {err}"),
+                });
             }
         }
 
@@ -779,14 +903,17 @@ fn check_volumes_and_space(
 #[cfg(windows)]
 mod windows_volume {
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetFullPathNameW, GetLongPathNameW,
+        GetVolumeInformationW, GetVolumePathNameW,
     };
 
-    use crate::rules::strip_verbatim_prefix;
+    use crate::migrator::{strip_nt_and_verbatim_prefix, strip_nt_and_verbatim_prefix_str};
+    use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
     const DRIVE_FIXED: u32 = 3;
 
@@ -799,8 +926,97 @@ mod windows_volume {
         String::from_utf16_lossy(&buf[..len])
     }
 
+    fn call_get_full_path_name(raw: &str) -> Option<String> {
+        let wide_in = to_wide_null(OsStr::new(raw));
+        let needed = unsafe { GetFullPathNameW(wide_in.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe {
+            GetFullPathNameW(
+                wide_in.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..written as usize]))
+    }
+
+    fn call_get_long_path_name(path: &Path) -> Option<PathBuf> {
+        let wide_in = to_wide_null(path.as_os_str());
+        let needed = unsafe { GetLongPathNameW(wide_in.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe { GetLongPathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..written as usize])))
+    }
+
+    /// Expands Windows relative/dot segments (`GetFullPathNameW`) and 8.3 short filenames
+    /// (`GetLongPathNameW`) on the nearest existing non-reparse prefix, never following junctions.
+    pub(super) fn expand_windows_path_for_blacklist(raw: &str) -> String {
+        let b = raw.as_bytes();
+        // Do not convert Unix-style test paths (e.g. `/usr/local`) into `C:\usr\local` on Windows.
+        if raw.starts_with('/') && !raw.starts_with("//") {
+            return raw.to_string();
+        }
+        let is_drive_or_unc = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+            || raw.starts_with(r"\\");
+        if !is_drive_or_unc {
+            return raw.to_string();
+        }
+
+        let full = call_get_full_path_name(raw)
+            .map(|s| strip_nt_and_verbatim_prefix_str(&s))
+            .unwrap_or_else(|| raw.to_string());
+
+        let full_path = PathBuf::from(&full);
+        let mut tail_segments: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = full_path.as_path();
+        let mut expanded_prefix: Option<PathBuf> = None;
+
+        loop {
+            let fs_cur = to_fs_path(cur);
+            if let Ok(meta) = fs::symlink_metadata(&fs_cur) {
+                if !is_symlink_or_reparse(&meta) {
+                    if let Some(long) = call_get_long_path_name(cur) {
+                        expanded_prefix = Some(strip_nt_and_verbatim_prefix(&long));
+                    }
+                }
+                break;
+            }
+            if let Some(name) = cur.file_name() {
+                tail_segments.push(name.to_os_string());
+            } else {
+                break;
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+
+        if let Some(mut base) = expanded_prefix {
+            for seg in tail_segments.into_iter().rev() {
+                base.push(seg);
+            }
+            strip_nt_and_verbatim_prefix_str(&base.to_string_lossy())
+        } else {
+            full
+        }
+    }
+
     pub(super) fn fallback_drive_root(path: &Path) -> Option<String> {
-        let clean = strip_verbatim_prefix(path).to_string_lossy().to_string();
+        let clean = strip_nt_and_verbatim_prefix(path).to_string_lossy().to_string();
         let b = clean.as_bytes();
         if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
             let letter = (b[0] as char).to_ascii_uppercase();
@@ -810,7 +1026,7 @@ mod windows_volume {
     }
 
     pub(super) fn volume_root(path: &Path) -> Result<String, String> {
-        let clean = strip_verbatim_prefix(path);
+        let clean = strip_nt_and_verbatim_prefix(path);
         let wide_in = to_wide_null(clean.as_os_str());
         let mut buf = vec![0u16; 260];
         let ok = unsafe {
@@ -857,7 +1073,7 @@ mod windows_volume {
     }
 
     pub(super) fn disk_free_bytes(existing_dir: &Path) -> Result<u64, String> {
-        let clean = strip_verbatim_prefix(existing_dir);
+        let clean = strip_nt_and_verbatim_prefix(existing_dir);
         let wide_dir = to_wide_null(clean.as_os_str());
         let mut free_available = 0u64;
         let ok = unsafe {
@@ -1225,5 +1441,85 @@ mod tests {
             "expected official migration guidance, got: {}",
             issue.message
         );
+    }
+
+    #[test]
+    fn blocks_obfuscated_system_and_container_paths_and_extended_virtual_disks() {
+        for blocked_sys in [
+            r"C:\.\Windows",
+            r"C:\ProgramData\\Microsoft",
+            r"\\.\C:\Windows",
+            r"\??\C:\Windows\System32",
+        ] {
+            assert!(
+                is_protected_system_path(Path::new(blocked_sys)),
+                "expected {blocked_sys} to be blocked as protected system path"
+            );
+        }
+
+        for blocked_container in [
+            r"C:\Program Files\Foo\..",
+            r"C:\Program Files\Common Files",
+            r"C:\Program Files (x86)\Common Files",
+            r"C:\Users\Public",
+            r"C:\Users\Default",
+            r"C:\Users\Alice\AppData\LocalLow",
+        ] {
+            assert!(
+                is_common_container_path(Path::new(blocked_container)),
+                "expected {blocked_container} to be blocked as common container path"
+            );
+        }
+
+        assert!(is_virtual_disk_image_path(Path::new("vm.qcow2")));
+        assert!(is_virtual_disk_image_path(Path::new("disk.vhd")));
+        assert!(is_virtual_disk_image_path(Path::new("UPPER.QCOW2")));
+        assert!(!is_virtual_disk_image_path(Path::new("readme.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocks_ancestor_junction_on_source_and_target_on_windows() {
+        use crate::migrator::create_junction;
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let real_parent = tmp.path().join("real_parent");
+        let real_app = real_parent.join("App");
+        fs::create_dir_all(&real_app).unwrap();
+        fs::write(real_app.join("file.txt"), b"data").unwrap();
+
+        let linked_parent = tmp.path().join("linked_parent");
+        create_junction(&real_parent, &linked_parent).unwrap();
+
+        // Source under a junction ancestor must fail preflight.
+        let report_src = run_preflight(&MigrationRequest {
+            app_name: "SrcAncestorLink".to_string(),
+            source_path: linked_parent.join("App"),
+            target_path: tmp.path().join("fresh_dst"),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        });
+        assert!(!report_src.passed);
+        assert!(report_src
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::SourceIsReparsePoint));
+
+        // Target under a junction ancestor must fail preflight.
+        let report_dst = run_preflight(&MigrationRequest {
+            app_name: "DstAncestorLink".to_string(),
+            source_path: real_app,
+            target_path: linked_parent.join("NewTarget"),
+            app_data_dir: app_data,
+            requires_admin: false,
+            options: test_options(),
+        });
+        assert!(!report_dst.passed);
+        assert!(report_dst
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::NestedReparsePoint));
     }
 }

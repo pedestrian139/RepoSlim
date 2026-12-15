@@ -8,6 +8,8 @@
 //! - Equal-grade transactional restore that never touches target contents until the restored copy is verified.
 
 #[cfg(windows)]
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::fs::{self, File};
 #[cfg(windows)]
 use std::io::{Read, Write};
@@ -184,7 +186,6 @@ where
     F: FnMut(MigrationProgress),
 {
     let tx_id = next_tx_id();
-    let started_at_sys = SystemTime::now();
     let started_at_ms = current_unix_ms();
 
     let source = &request.source_path;
@@ -202,6 +203,7 @@ where
         target_path: clean_display_path(target),
         staging_path: clean_display_path(&staging),
         backup_path: clean_display_path(&backup),
+        restore_path: None,
         stage: JournalStage::Copying,
         started_at: started_at_ms,
         total_files: preflight.source_files,
@@ -211,6 +213,14 @@ where
 
     // Stage 1: Copying -> isolated `<target>.__reposlim_staging__`.
     write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    let source_snapshot = match capture_tree_snapshot(source) {
+        Ok(snap) => snap,
+        Err(err) => {
+            let _ = remove_journal(&request.app_data_dir);
+            return Err(err);
+        }
+    };
 
     if let Some(target_parent) = target.parent() {
         if !target_parent.as_os_str().is_empty() {
@@ -238,8 +248,9 @@ where
     );
 
     if let Err(err) = copy_result {
-        let _ = remove_dir_all_safe(&staging, 5, 150);
-        let _ = remove_journal(&request.app_data_dir);
+        if remove_dir_all_safe(&staging, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(err);
     }
 
@@ -248,13 +259,14 @@ where
         hook(source, &staging);
     }
 
-    // Stage 2: Verifying -> exact file/byte match + source unmodified since copy started.
+    // Stage 2: Verifying -> exact file/byte match + source metadata unchanged vs pre-copy snapshot.
     journal.stage = JournalStage::Verifying;
     write_journal_atomic(&request.app_data_dir, &journal)?;
 
     if cancel_flag.load(Ordering::Acquire) {
-        let _ = remove_dir_all_safe(&staging, 5, 150);
-        let _ = remove_journal(&request.app_data_dir);
+        if remove_dir_all_safe(&staging, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(MigratorError::Cancelled);
     }
 
@@ -267,14 +279,16 @@ where
         current_file: clean_display_path(source),
     });
 
-    let verified_stats = match verify_copy_and_source_integrity(source, &staging, started_at_sys) {
-        Ok(stats) => stats,
-        Err(err) => {
-            let _ = remove_dir_all_safe(&staging, 5, 150);
-            let _ = remove_journal(&request.app_data_dir);
-            return Err(err);
-        }
-    };
+    let verified_stats =
+        match verify_copy_and_source_integrity(source, &staging, &source_snapshot) {
+            Ok(stats) => stats,
+            Err(err) => {
+                if remove_dir_all_safe(&staging, 5, 150).is_ok() {
+                    let _ = remove_journal(&request.app_data_dir);
+                }
+                return Err(err);
+            }
+        };
 
     journal.total_files = verified_stats.files;
     journal.total_bytes = verified_stats.bytes;
@@ -301,8 +315,9 @@ where
 
     // 3a. Rename staging -> target.
     if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&staging_fs, &target_fs)) {
-        let _ = remove_dir_all_safe(&staging, 5, 150);
-        let _ = remove_journal(&request.app_data_dir);
+        if remove_dir_all_safe(&staging, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(MigratorError::SwapFailed {
             stage: "rename_staging_to_target".to_string(),
             reason: err.to_string(),
@@ -311,10 +326,31 @@ where
         });
     }
 
-    // 3b. Atomically rename source -> source.__reposlim_bak__ (OS handle-lock gate).
+    // 3b. Harden target directory ACLs BEFORE touching `<source>` when migrating `Program Files`.
+    if request.options.harden_program_files_acl {
+        if let Err(reason) = crate::migrator::elevated::harden_program_files_acl(target) {
+            let cleaned = remove_dir_all_safe(target, retries, delay_ms).is_ok();
+            if cleaned {
+                let _ = remove_journal(&request.app_data_dir);
+            }
+            return Err(MigratorError::SwapFailed {
+                stage: "harden_program_files_acl".to_string(),
+                reason,
+                rolled_back: true,
+                rollback_error: if cleaned {
+                    None
+                } else {
+                    Some("failed to clean target directory after ACL hardening error".to_string())
+                },
+            });
+        }
+    }
+
+    // 3c. Atomically rename source -> source.__reposlim_bak__ (OS handle-lock gate).
     if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&source_fs, &backup_fs)) {
-        let _ = remove_dir_all_safe(target, 5, 150);
-        let _ = remove_journal(&request.app_data_dir);
+        if remove_dir_all_safe(target, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(MigratorError::SwapFailed {
             stage: "rename_source_to_backup".to_string(),
             reason: format!("source directory is locked or busy: {err}"),
@@ -323,7 +359,7 @@ where
         });
     }
 
-    // 3c. Create NTFS Junction at `<source>` pointing to `<target>`.
+    // 3d. Create NTFS Junction at `<source>` pointing to `<target>`.
     let junction_res = create_junction_with_hook(target, source, retries, delay_ms, hooks);
     if let Err(err) = junction_res {
         let (rolled_back, rollback_error) =
@@ -339,7 +375,7 @@ where
         });
     }
 
-    // 3d. Verify `<source>` junction opens cleanly and points to readable `<target>`.
+    // 3e. Verify `<source>` junction opens cleanly and points to readable `<target>`.
     if let Err(reason) = verify_live_junction(source, target) {
         let (rolled_back, rollback_error) =
             rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
@@ -354,24 +390,8 @@ where
         });
     }
 
-    // 3e. Harden target directory ACLs when migrating a `Program Files` directory.
-    if request.options.harden_program_files_acl {
-        if let Err(reason) = crate::migrator::elevated::harden_program_files_acl(target) {
-            let (rolled_back, rollback_error) =
-                rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
-            if rolled_back {
-                let _ = remove_journal(&request.app_data_dir);
-            }
-            return Err(MigratorError::SwapFailed {
-                stage: "harden_program_files_acl".to_string(),
-                reason,
-                rolled_back,
-                rollback_error,
-            });
-        }
-    }
-
-    // Stage 4: Cleaning -> persist ledger FIRST, then delete backup, then clear journal.
+    // Stage 4: Cleaning -> persist ledger FIRST, then delete backup, then clear journal
+    // (when `skip_ledger_write` is true, keep journal in `Cleaning` until parent commits ledger).
     journal.stage = JournalStage::Cleaning;
     write_journal_atomic(&request.app_data_dir, &journal)?;
 
@@ -406,7 +426,9 @@ where
         message: err,
     })?;
 
-    remove_journal(&request.app_data_dir)?;
+    if !request.options.skip_ledger_write {
+        remove_journal(&request.app_data_dir)?;
+    }
     Ok(record)
 }
 
@@ -675,7 +697,33 @@ where
         }
     }
 
-    // 3. Copy `<target>` -> `<source>.__reposlim_restore__` with progress & cancellation.
+    // 3. Persist restore WAL journal (`RestoringCopying`) and snapshot `<target>` before copy.
+    let mut journal = MigrationJournal {
+        tx_id: record.id.clone(),
+        app_name: record.app_name.clone(),
+        source_path: clean_display_path(&source),
+        target_path: clean_display_path(&target),
+        staging_path: clean_display_path(&append_path_suffix(&target, STAGING_DIR_SUFFIX)),
+        backup_path: clean_display_path(&append_path_suffix(&source, BACKUP_DIR_SUFFIX)),
+        restore_path: Some(clean_display_path(&restore_staging)),
+        stage: JournalStage::RestoringCopying,
+        started_at: current_unix_ms(),
+        total_files: target_files,
+        total_bytes: target_bytes,
+        requires_admin: record.requires_admin
+            || crate::migrator::elevated::path_requires_admin(&source),
+    };
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    let target_snapshot = match capture_tree_snapshot(&target) {
+        Ok(snap) => snap,
+        Err(err) => {
+            let _ = remove_journal(&request.app_data_dir);
+            return Err(err);
+        }
+    };
+
+    // Copy `<target>` -> `<source>.__reposlim_restore__` with progress & cancellation.
     let _ = remove_dir_all_safe(&restore_staging, 3, 100);
     if let Err(err) = copy_tree_cancellable(
         &target,
@@ -686,41 +734,60 @@ where
         cancel_flag,
         on_progress,
     ) {
-        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        if remove_dir_all_safe(&restore_staging, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(err);
     }
 
     if cancel_flag.load(Ordering::Acquire) {
-        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        if remove_dir_all_safe(&restore_staging, 5, 150).is_ok() {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(MigratorError::Cancelled);
     }
 
-    // 4. Verify restored copy matches `<target>` file count and byte size exactly.
-    let live_target = scan_tree_stats(&target, None)?;
-    let live_restore = scan_tree_stats(&restore_staging, None)?;
-    if live_target.files != live_restore.files || live_target.bytes != live_restore.bytes {
-        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
-        return Err(MigratorError::VerificationFailed {
-            expected_files: live_target.files,
-            actual_files: live_restore.files,
-            expected_bytes: live_target.bytes,
-            actual_bytes: live_restore.bytes,
-        });
-    }
+    // 4. Verify restored copy matches `<target>` and `<target>` was not modified during copy.
+    let verified_stats =
+        match verify_copy_and_source_integrity(&target, &restore_staging, &target_snapshot) {
+            Ok(stats) => stats,
+            Err(err) => {
+                if remove_dir_all_safe(&restore_staging, 5, 150).is_ok() {
+                    let _ = remove_journal(&request.app_data_dir);
+                }
+                return Err(err);
+            }
+        };
 
     let retries = request.options.swap_retry_count;
     let delay_ms = request.options.swap_retry_delay_ms;
 
-    // 5. Remove ONLY the junction at `<source>` (never penetrates `<target>`).
-    remove_junction_only(&source)?;
+    // 5. Persist `RestoringSwapping` WAL BEFORE removing the original junction at `<source>`.
+    journal.stage = JournalStage::RestoringSwapping;
+    journal.total_files = verified_stats.files;
+    journal.total_bytes = verified_stats.bytes;
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    // Remove ONLY the junction at `<source>` (never penetrates `<target>`).
+    if let Err(err) = remove_junction_only(&source) {
+        if is_valid_junction_to(&source, &target).unwrap_or(false)
+            && remove_dir_all_safe(&restore_staging, 5, 150).is_ok()
+        {
+            let _ = remove_journal(&request.app_data_dir);
+        }
+        return Err(err);
+    }
 
     // 6. Atomically rename `<source>.__reposlim_restore__` -> `<source>`.
     let restore_fs = to_fs_path(&restore_staging);
     let source_fs = to_fs_path(&source);
     if let Err(err) = retry_io(retries, delay_ms, || fs::rename(&restore_fs, &source_fs)) {
         // Emergency fallback: recreate original junction so the application keeps working.
-        let _ = create_junction(&target, &source);
-        let _ = remove_dir_all_safe(&restore_staging, 5, 150);
+        let recreated = create_junction(&target, &source).is_ok();
+        let cleaned = remove_dir_all_safe(&restore_staging, 5, 150).is_ok();
+        if recreated && cleaned {
+            let _ = remove_journal(&request.app_data_dir);
+        }
         return Err(MigratorError::RestoreFailed {
             stage: "rename_restore_to_source".to_string(),
             reason: format!("failed to rename restored directory into place: {err}"),
@@ -744,7 +811,11 @@ where
         reason: format!("restored directory is not readable: {err}"),
     })?;
 
-    // 8. Remove entry from `migrations.json` FIRST, then delete `<target>`.
+    // 8. Persist `RestoringCleaning`, remove ledger entry FIRST (unless deferred to parent),
+    // then delete `<target>`, then clear journal (unless deferred to parent).
+    journal.stage = JournalStage::RestoringCleaning;
+    write_journal_atomic(&request.app_data_dir, &journal)?;
+
     if !request.options.skip_ledger_write {
         let _ = remove_migration_record(&request.app_data_dir, &record.id)?;
     }
@@ -757,10 +828,14 @@ where
         ),
     })?;
 
+    if !request.options.skip_ledger_write {
+        remove_journal(&request.app_data_dir)?;
+    }
+
     Ok(RestoreReport {
         record,
-        restored_files: live_restore.files,
-        restored_bytes: live_restore.bytes,
+        restored_files: verified_stats.files,
+        restored_bytes: verified_stats.bytes,
     })
 }
 
@@ -908,13 +983,67 @@ where
 }
 
 #[cfg(windows)]
+type FileMetadataSnapshot = HashMap<PathBuf, (u64, Option<SystemTime>)>;
+
+#[cfg(windows)]
+fn capture_tree_snapshot(root: &Path) -> Result<FileMetadataSnapshot, MigratorError> {
+    let root_fs = to_fs_path(root);
+    let mut stack = vec![(root_fs, PathBuf::new())];
+    let mut snapshot = HashMap::new();
+
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| MigratorError::Io {
+            context: format!(
+                "failed to read directory {} during snapshot",
+                clean_display_path(&dir)
+            ),
+            message: err.to_string(),
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| MigratorError::Io {
+                context: format!("failed to iterate {} during snapshot", clean_display_path(&dir)),
+                message: err.to_string(),
+            })?;
+            let child_fs = to_fs_path(&entry.path());
+            let child_rel = rel_dir.join(entry.file_name());
+            let meta = fs::symlink_metadata(&child_fs).map_err(|err| MigratorError::Io {
+                context: format!(
+                    "failed to inspect {} during snapshot",
+                    clean_display_path(&child_fs)
+                ),
+                message: err.to_string(),
+            })?;
+
+            if is_symlink_or_reparse(&meta) {
+                return Err(MigratorError::Io {
+                    context: format!(
+                        "reparse point found during snapshot: {}",
+                        clean_display_path(&child_fs)
+                    ),
+                    message: "reparse points are forbidden".to_string(),
+                });
+            }
+
+            if meta.is_dir() {
+                stack.push((child_fs, child_rel));
+            } else if meta.is_file() {
+                snapshot.insert(child_rel, (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+
+    Ok(snapshot)
+}
+
+#[cfg(windows)]
 fn verify_copy_and_source_integrity(
     source: &Path,
     staging: &Path,
-    started_at: SystemTime,
+    pre_copy_snapshot: &FileMetadataSnapshot,
 ) -> Result<TreeStats, MigratorError> {
-    let source_stats = scan_tree_stats(source, Some(started_at))?;
-    let staging_stats = scan_tree_stats(staging, None)?;
+    let source_stats = verify_tree_matches_snapshot(source, pre_copy_snapshot)?;
+    let staging_stats = scan_tree_stats(staging)?;
 
     if source_stats.files != staging_stats.files || source_stats.bytes != staging_stats.bytes {
         return Err(MigratorError::VerificationFailed {
@@ -929,23 +1058,73 @@ fn verify_copy_and_source_integrity(
 }
 
 #[cfg(windows)]
-fn scan_tree_stats(
+fn verify_tree_matches_snapshot(
     root: &Path,
-    reject_modified_after: Option<SystemTime>,
+    snapshot: &FileMetadataSnapshot,
 ) -> Result<TreeStats, MigratorError> {
     let root_fs = to_fs_path(root);
-    if let Some(cutoff) = reject_modified_after {
-        if let Ok(root_meta) = fs::symlink_metadata(&root_fs) {
-            if let Ok(modified) = root_meta.modified() {
-                if modified > cutoff {
-                    return Err(MigratorError::SourceModifiedDuringCopy {
-                        path: clean_display_path(&root_fs),
-                    });
+    let mut stack = vec![(root_fs, PathBuf::new())];
+    let mut stats = TreeStats::default();
+
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| MigratorError::Io {
+            context: format!("failed to read directory {} during verify", clean_display_path(&dir)),
+            message: err.to_string(),
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| MigratorError::Io {
+                context: format!("failed to iterate {} during verify", clean_display_path(&dir)),
+                message: err.to_string(),
+            })?;
+            let child_fs = to_fs_path(&entry.path());
+            let child_rel = rel_dir.join(entry.file_name());
+            let meta = fs::symlink_metadata(&child_fs).map_err(|err| MigratorError::Io {
+                context: format!("failed to inspect {} during verify", clean_display_path(&child_fs)),
+                message: err.to_string(),
+            })?;
+
+            if is_symlink_or_reparse(&meta) {
+                return Err(MigratorError::Io {
+                    context: format!(
+                        "reparse point found during verification: {}",
+                        clean_display_path(&child_fs)
+                    ),
+                    message: "reparse points are forbidden".to_string(),
+                });
+            }
+
+            if meta.is_dir() {
+                stack.push((child_fs, child_rel));
+            } else if meta.is_file() {
+                let live = (meta.len(), meta.modified().ok());
+                match snapshot.get(&child_rel) {
+                    Some(expected) if *expected == live => {
+                        stats.files = stats.files.saturating_add(1);
+                        stats.bytes = stats.bytes.saturating_add(meta.len());
+                    }
+                    _ => {
+                        return Err(MigratorError::SourceModifiedDuringCopy {
+                            path: clean_display_path(&child_fs),
+                        });
+                    }
                 }
             }
         }
     }
 
+    if stats.files != snapshot.len() as u64 {
+        return Err(MigratorError::SourceModifiedDuringCopy {
+            path: clean_display_path(root),
+        });
+    }
+
+    Ok(stats)
+}
+
+#[cfg(windows)]
+fn scan_tree_stats(root: &Path) -> Result<TreeStats, MigratorError> {
+    let root_fs = to_fs_path(root);
     let mut stack = vec![root_fs];
     let mut stats = TreeStats::default();
 
@@ -965,16 +1144,6 @@ fn scan_tree_stats(
                 context: format!("failed to inspect {} during verify", clean_display_path(&child_fs)),
                 message: err.to_string(),
             })?;
-
-            if let Some(cutoff) = reject_modified_after {
-                if let Ok(modified) = meta.modified() {
-                    if modified > cutoff {
-                        return Err(MigratorError::SourceModifiedDuringCopy {
-                            path: clean_display_path(&child_fs),
-                        });
-                    }
-                }
-            }
 
             if is_symlink_or_reparse(&meta) {
                 return Err(MigratorError::Io {
@@ -1331,5 +1500,93 @@ mod tests {
             fs::read(source.join("assets/readonly.lock")).unwrap(),
             b"readonly-content-verified"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn future_timestamp_file_does_not_trigger_false_positive_during_verify() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("FutureTimeApp");
+        let target = tmp.path().join("Migrated/FutureTimeApp");
+        seed_sample_app(&source);
+
+        // Set a file's mtime 365 days into the future; snapshot verification must still pass.
+        let future_file = source.join("bin/app.exe");
+        let file = fs::OpenOptions::new().write(true).open(&future_file).unwrap();
+        let future_time = SystemTime::now() + std::time::Duration::from_secs(86_400 * 365);
+        file.set_modified(future_time).unwrap();
+        drop(file);
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let req = MigrationRequest {
+            app_name: "FutureTimeApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        };
+
+        let record = migrate_directory_internal(
+            &req,
+            &cancel,
+            |_| {},
+            &lock,
+            &EngineHooks::default(),
+        )
+        .expect("future-dated file must not fail snapshot verification");
+        assert!(is_valid_junction_to(&source, &target).unwrap());
+
+        // Restore with future-dated file on target must also succeed cleanly.
+        let restore_req = RestoreRequest {
+            record_id: record.id,
+            app_data_dir: app_data,
+            options: test_options(),
+        };
+        restore_migrated_dir_internal(&restore_req, &cancel, |_| {}, &lock)
+            .expect("restore with future-dated file should succeed");
+        assert!(fs::symlink_metadata(&source).unwrap().is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skip_ledger_write_preserves_cleaning_journal_until_parent_commits() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("ElevatedWorkerApp");
+        let target = tmp.path().join("Migrated/ElevatedWorkerApp");
+        seed_sample_app(&source);
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let mut opts = test_options();
+        opts.skip_ledger_write = true;
+
+        let req = MigrationRequest {
+            app_name: "ElevatedWorkerApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: true,
+            options: opts,
+        };
+
+        let _record = migrate_directory_internal(
+            &req,
+            &cancel,
+            |_| {},
+            &lock,
+            &EngineHooks::default(),
+        )
+        .expect("worker-mode migration should succeed");
+
+        assert!(!append_path_suffix(&source, BACKUP_DIR_SUFFIX).exists());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+        let pending_journal = read_journal(&app_data)
+            .unwrap()
+            .expect("worker must keep Cleaning journal until parent commits migrations.json");
+        assert_eq!(pending_journal.stage, JournalStage::Cleaning);
     }
 }

@@ -406,6 +406,8 @@ pub mod migrator_ipc {
                         record.requires_admin = true;
                         migrator::journal::upsert_migration_record(&app_data_dir, record.clone())
                             .map_err(|err| err.to_string())?;
+                        migrator::journal::remove_journal(&app_data_dir)
+                            .map_err(|err| err.to_string())?;
                         Ok(record)
                     }
                     _ => Err("提权 Worker 返回了意外的迁移结果类型".to_string()),
@@ -501,6 +503,8 @@ pub mod migrator_ipc {
                             &report.record.id,
                         )
                         .map_err(|err| err.to_string())?;
+                        migrator::journal::remove_journal(&app_data_dir)
+                            .map_err(|err| err.to_string())?;
                         Ok(())
                     }
                     _ => Err("提权 Worker 返回了意外的回迁结果类型".to_string()),
@@ -609,9 +613,14 @@ pub mod migrator_ipc {
     #[tauri::command]
     pub async fn check_and_recover_migration_journal(
         app: tauri::AppHandle,
+        state: tauri::State<'_, MigrationState>,
     ) -> Result<Option<JournalRecoveryReport>, String> {
         let app_data_dir = resolve_app_data_dir(&app)?;
+        let run_mutex = state.run_mutex.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let Ok(_run_guard) = run_mutex.try_lock() else {
+                return Ok(None);
+            };
             migrator::recover_incomplete_journal(&app_data_dir).map_err(|err| err.to_string())
         })
         .await
@@ -652,9 +661,18 @@ pub mod migrator_ipc {
                 ElevatedJobResult::RecoveredJournal {
                     report,
                     completed_record,
+                    removed_record_id,
                 } => {
                     if let Some(rec) = completed_record {
                         migrator::journal::upsert_migration_record(&app_data_dir, rec)
+                            .map_err(|err| err.to_string())?;
+                    }
+                    if let Some(rec_id) = removed_record_id {
+                        let _ = migrator::journal::remove_migration_record(&app_data_dir, &rec_id)
+                            .map_err(|err| err.to_string())?;
+                    }
+                    if report.is_some() {
+                        migrator::journal::remove_journal(&app_data_dir)
                             .map_err(|err| err.to_string())?;
                     }
                     report.ok_or_else(|| "未检测到待恢复的管理员迁移事务日志".to_string())

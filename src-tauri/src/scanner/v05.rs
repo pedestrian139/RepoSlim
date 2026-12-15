@@ -199,11 +199,27 @@ pub fn scan_workspace_with_cache_and_ignored(
     ignored_keys: &HashSet<String>,
 ) -> Result<(ScanResult, HashMap<String, CachedSlimTarget>), ScanError> {
     let started = Instant::now();
-    let raw_scan = scanner::scan_directory(workspace_path)?;
+
+    // Top-level defense-in-depth: inspect workspace_path itself (without trailing separator)
+    // using `symlink_metadata` so a migrated NTFS junction or symlink root is never traversed.
+    let ws_trimmed = scanner::strip_trailing_separators(workspace_path);
+    let ws_fs = to_fs_path(&ws_trimmed);
+    if let Ok(meta) = std::fs::symlink_metadata(&ws_fs) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(ScanError::SymlinkRoot(
+                strip_verbatim_prefix(&ws_fs).display().to_string(),
+            ));
+        }
+    }
+
+    let raw_scan = scanner::scan_directory(&ws_trimmed)?;
     let workspace_root = raw_scan.root_path;
 
     let mut groups: HashMap<String, ProjectAccumulator> = HashMap::new();
     for item in raw_scan.items {
+        if path_chain_has_reparse_point(&workspace_root, &item.path) {
+            continue;
+        }
         let project_root = resolve_project_root(&item.path, &workspace_root);
         let group_key = path_identity_key(&project_root);
         let slim = build_slim_item(&item, &project_root);
@@ -266,6 +282,43 @@ pub fn scan_workspace_with_cache_and_ignored(
     };
 
     Ok((result, cache))
+}
+
+fn path_chain_has_reparse_point(workspace_root: &Path, item_path: &Path) -> bool {
+    let root_clean = scanner::strip_trailing_separators(workspace_root);
+    let item_clean = scanner::strip_trailing_separators(item_path);
+
+    let root_meta = match std::fs::symlink_metadata(to_fs_path(&root_clean)) {
+        Ok(m) => m,
+        Err(_) => return true,
+    };
+    if is_symlink_or_reparse(&root_meta) {
+        return true;
+    }
+
+    let root_comps: Vec<_> = root_clean.components().collect();
+    let item_comps: Vec<_> = item_clean.components().collect();
+    if item_comps.len() < root_comps.len()
+        || !item_comps
+            .iter()
+            .zip(root_comps.iter())
+            .all(|(a, b)| components_equal(a, b))
+    {
+        return true;
+    }
+
+    let root_len = root_comps.len();
+    let mut cur = root_clean.clone();
+    for comp in &item_comps[root_len..] {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(to_fs_path(&cur)) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+
+    false
 }
 
 fn build_slim_item(item: &ScanItem, project_root: &Path) -> SlimItem {
@@ -1083,5 +1136,47 @@ mod tests {
         let names: BTreeSet<&str> = scan.projects.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains("ue-project"));
         assert!(names.contains("flutter-app"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v05_scan_blocks_top_level_migrated_junction_and_skips_subdir_junction() {
+        let tmp = TempDir::new().unwrap();
+        let migrated_target = tmp.path().join("migrated_drive_app");
+        write_bytes(
+            &migrated_target.join("package.json"),
+            br#"{"name":"migrated-app"}"#,
+        );
+        write_bytes(
+            &migrated_target.join("node_modules/pkg/index.js"),
+            &[b'x'; 2048],
+        );
+
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        // 1. Migrated project placed as a junction subdirectory inside workspace must be skipped.
+        let sub_junction = workspace.join("migrated-proj");
+        create_dir_link(&migrated_target, &sub_junction);
+
+        let scan_ws = scan_workspace(&workspace).expect("workspace scan should succeed");
+        assert!(
+            scan_ws.projects.is_empty(),
+            "junction subdir inside workspace must never be traversed"
+        );
+        assert_eq!(scan_ws.total_items, 0);
+
+        // 2. Migrated junction passed directly as workspace root (without & with trailing `\`) must fail with SymlinkRoot.
+        assert!(matches!(
+            scan_workspace(&sub_junction),
+            Err(ScanError::SymlinkRoot(_))
+        ));
+        let trailing = PathBuf::from(format!(r"{}\", sub_junction.display()));
+        assert!(matches!(
+            scan_workspace(&trailing),
+            Err(ScanError::SymlinkRoot(_))
+        ));
+
+        let _ = fs::remove_dir(&sub_junction);
     }
 }

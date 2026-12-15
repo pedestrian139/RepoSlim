@@ -391,24 +391,75 @@ pub(crate) fn next_tx_id() -> String {
 
 /// Appends a suffix directly to the final path component (staying in the same parent directory
 /// so `fs::rename` stays atomic on the same volume).
-#[cfg(any(windows, test))]
 pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let clean = strip_verbatim_prefix(path);
+    let clean = strip_nt_and_verbatim_prefix(path);
     let mut os = clean.into_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-/// Produces a clean display path with any `\\?\` verbatim prefix removed and `.`/`..` collapsed.
+/// Strips Windows verbatim (`\\?\`, `\\?\UNC\`), device (`\\.\` drive/UNC), and NT object
+/// namespace (`\??\`, `\??\UNC\`) prefixes from a string path.
+pub(crate) fn strip_nt_and_verbatim_prefix_str(raw: &str) -> String {
+    let mut s = raw;
+    loop {
+        if s.len() >= 8
+            && (s[..8].eq_ignore_ascii_case(r"\\?\unc\")
+                || s[..8].eq_ignore_ascii_case(r"\??\unc\")
+                || s[..8].eq_ignore_ascii_case(r"\\.\unc\"))
+        {
+            return format!(r"\\{}", &s[8..]);
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix(r"\??\") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix(r"\\.\") {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                s = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    strip_verbatim_prefix_str(s)
+}
+
+/// Strips Windows verbatim (`\\?\`) and NT object namespace (`\??\`) prefixes from a [`Path`].
+pub(crate) fn strip_nt_and_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = strip_nt_and_verbatim_prefix_str(&raw);
+    if stripped.as_str() == raw.as_ref() {
+        strip_verbatim_prefix(path)
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+/// Normalizes a path for Windows NTFS junction APIs: strips `\\?\` / `\??\`, converts `/` to `\`,
+/// and lexically collapses `.` and `..`.
+#[cfg(windows)]
+pub(crate) fn normalize_windows_junction_path(path: &Path) -> PathBuf {
+    let stripped = strip_nt_and_verbatim_prefix(path);
+    let unified = stripped.to_string_lossy().replace('/', r"\");
+    lexical_normalize_path(Path::new(&unified))
+}
+
+/// Produces a clean display path with any `\\?\` or `\??\` prefix removed and `.`/`..` collapsed.
 pub(crate) fn clean_display_path(path: &Path) -> String {
-    let stripped = strip_verbatim_prefix(path);
+    let stripped = strip_nt_and_verbatim_prefix(path);
     let normalized = lexical_normalize_path(&stripped);
-    strip_verbatim_prefix_str(&normalized.to_string_lossy())
+    strip_nt_and_verbatim_prefix_str(&normalized.to_string_lossy())
 }
 
 /// Lexically resolves `.` and `..` without touching the filesystem or following symlinks.
 pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let stripped = strip_verbatim_prefix(path);
+    let stripped = strip_nt_and_verbatim_prefix(path);
     let mut out = PathBuf::new();
     for comp in stripped.components() {
         match comp {
@@ -428,17 +479,18 @@ pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
 }
 
 /// Normalizes a path into a canonical comparable string (case-folded on Windows, no trailing slash
-/// except drive/filesystem root).
+/// except drive/filesystem root). Strips `\??\` and `\\?\` BEFORE checking `is_absolute()`.
 pub(crate) fn normalize_comparable_path(path: &Path) -> String {
-    let abs = if path.is_absolute() {
-        lexical_normalize_path(path)
+    let stripped = strip_nt_and_verbatim_prefix(path);
+    let abs = if stripped.is_absolute() {
+        lexical_normalize_path(&stripped)
     } else if let Ok(cwd) = std::env::current_dir() {
-        lexical_normalize_path(&cwd.join(path))
+        lexical_normalize_path(&cwd.join(&stripped))
     } else {
-        lexical_normalize_path(path)
+        lexical_normalize_path(&stripped)
     };
 
-    let mut raw = strip_verbatim_prefix_str(&abs.to_string_lossy());
+    let mut raw = strip_nt_and_verbatim_prefix_str(&abs.to_string_lossy());
 
     #[cfg(windows)]
     {
@@ -661,15 +713,21 @@ fn unlink_reparse_or_symlink(fs_path: &Path, meta: &fs::Metadata) -> Result<(), 
     }
 }
 
+#[cfg(windows)]
+fn junction_link_fs_path(link: &Path) -> PathBuf {
+    let clean = normalize_windows_junction_path(link);
+    if clean.as_os_str().len() > 240 {
+        to_fs_path(&clean)
+    } else {
+        clean
+    }
+}
+
 /// Creates an NTFS directory junction at `link` pointing to `target`.
 #[cfg(windows)]
 pub(crate) fn create_junction(target: &Path, link: &Path) -> Result<(), MigratorError> {
-    let target_clean = strip_verbatim_prefix(target);
-    let link_path = if link.as_os_str().len() > 240 {
-        to_fs_path(link)
-    } else {
-        strip_verbatim_prefix(link)
-    };
+    let target_clean = normalize_windows_junction_path(target);
+    let link_path = junction_link_fs_path(link);
     junction::create(&target_clean, &link_path).map_err(|err| MigratorError::Io {
         context: format!(
             "failed to create NTFS junction {} -> {}",
@@ -684,7 +742,8 @@ pub(crate) fn create_junction(target: &Path, link: &Path) -> Result<(), Migrator
 /// never traversing or deleting the target directory contents.
 #[cfg(windows)]
 pub(crate) fn remove_junction_only(link: &Path) -> Result<(), MigratorError> {
-    let fs_link = to_fs_path(link);
+    let clean_link = normalize_windows_junction_path(link);
+    let fs_link = to_fs_path(&clean_link);
     let meta = match fs::symlink_metadata(&fs_link) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -706,11 +765,7 @@ pub(crate) fn remove_junction_only(link: &Path) -> Result<(), MigratorError> {
         });
     }
 
-    let link_for_junction = if link.as_os_str().len() > 240 {
-        fs_link.clone()
-    } else {
-        strip_verbatim_prefix(link)
-    };
+    let link_for_junction = junction_link_fs_path(&clean_link);
 
     if junction::exists(&link_for_junction).unwrap_or(false) {
         junction::delete(&link_for_junction).map_err(|err| MigratorError::Io {
@@ -725,7 +780,16 @@ pub(crate) fn remove_junction_only(link: &Path) -> Result<(), MigratorError> {
     match fs::symlink_metadata(&fs_link) {
         Ok(remaining_meta) => {
             clear_readonly_flag(&fs_link, &remaining_meta);
-            fs::remove_dir(&fs_link).map_err(|err| MigratorError::Io {
+            retry_io(
+                DEFAULT_SWAP_RETRY_COUNT,
+                DEFAULT_SWAP_RETRY_DELAY_MS,
+                || match fs::remove_dir(&fs_link) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            )
+            .map_err(|err| MigratorError::Io {
                 context: format!(
                     "failed to remove empty junction directory shell {}",
                     clean_display_path(link)
@@ -755,7 +819,8 @@ pub(crate) fn remove_junction_only(_link: &Path) -> Result<(), MigratorError> {
 /// Reads the resolved target path of an NTFS junction at `link`, or `Ok(None)` if not a junction.
 #[cfg(windows)]
 pub(crate) fn read_junction_target(link: &Path) -> Result<Option<PathBuf>, MigratorError> {
-    let fs_link = to_fs_path(link);
+    let clean_link = normalize_windows_junction_path(link);
+    let fs_link = to_fs_path(&clean_link);
     let meta = match fs::symlink_metadata(&fs_link) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -774,16 +839,12 @@ pub(crate) fn read_junction_target(link: &Path) -> Result<Option<PathBuf>, Migra
         return Ok(None);
     }
 
-    let link_path = if link.as_os_str().len() > 240 {
-        fs_link.clone()
-    } else {
-        strip_verbatim_prefix(link)
-    };
+    let link_path = junction_link_fs_path(&clean_link);
 
     match junction::get_target(&link_path) {
-        Ok(target) => Ok(Some(strip_verbatim_prefix(&target))),
+        Ok(target) => Ok(Some(strip_nt_and_verbatim_prefix(&target))),
         Err(_) => match fs::read_link(&fs_link) {
-            Ok(raw_target) => Ok(Some(strip_verbatim_prefix(&raw_target))),
+            Ok(raw_target) => Ok(Some(strip_nt_and_verbatim_prefix(&raw_target))),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(_) => Ok(None),
         },
@@ -804,5 +865,48 @@ pub(crate) fn is_valid_junction_to(
     match read_junction_target(link)? {
         Some(actual) => Ok(paths_equal(&actual, expected_target)),
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod path_norm_tests {
+    use super::*;
+
+    #[test]
+    fn strips_nt_and_verbatim_prefixes_before_path_comparison() {
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\??\D:\RepoSlim\App"),
+            r"D:\RepoSlim\App"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\\?\D:\RepoSlim\App"),
+            r"D:\RepoSlim\App"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\??\UNC\fileserver\share\App"),
+            r"\\fileserver\share\App"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\\?\unc\fileserver\share\App"),
+            r"\\fileserver\share\App"
+        );
+
+        assert!(paths_equal(
+            Path::new(r"\??\D:\RepoSlim-Moved\MyApp"),
+            Path::new(r"D:\RepoSlim-Moved\MyApp"),
+        ));
+
+        #[cfg(windows)]
+        assert!(paths_equal(
+            Path::new(r"\??\D:\RepoSlim-Moved\MyApp\"),
+            Path::new(r"\\?\D:\RepoSlim-Moved\MyApp"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_junction_paths_with_slashes_and_dot_segments() {
+        let normalized = normalize_windows_junction_path(Path::new(r"\??\D:/Moved/tmp/../App"));
+        assert_eq!(normalized.to_string_lossy(), r"D:\Moved\App");
     }
 }

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import type { CleanRule } from '../types';
 import type {
@@ -234,6 +235,19 @@ export function onMigrationProgress(
   return listen<MigrationProgress>(MIGRATION_PROGRESS_EVENT, (event) => {
     handler(event.payload);
   });
+}
+
+export function onWindowCloseRequested(
+  handler: (event: CloseRequestedEvent) => void | Promise<void>,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+  try {
+    return getCurrentWindow().onCloseRequested(handler);
+  } catch {
+    return Promise.resolve(() => {});
+  }
 }
 
 export async function pickDirectory(options?: {
