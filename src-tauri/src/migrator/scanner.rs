@@ -803,24 +803,31 @@ pub(crate) fn resolve_uninstall_install_dir(
         let Some(exe_path) = extract_executable_path(raw_exe) else {
             continue;
         };
-        let exe_name = exe_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let Some((parent, exe_name)) = split_executable_parent_and_name(&exe_path) else {
+            continue;
+        };
         if SYSTEM_HELPER_EXECUTABLES.contains(&exe_name.as_str()) {
             continue;
         }
-        let Some(parent) = exe_path.parent() else {
-            continue;
-        };
-        if parent.as_os_str().is_empty() {
-            continue;
-        }
-        return classify_resolved_dir(parent.to_path_buf(), true);
+        return classify_resolved_dir(parent, true);
     }
 
     ResolvedInstallDir::Discarded
+}
+
+/// Splits an executable path into `(parent_dir, lowercase_file_name)` using both `\` and `/`
+/// separators so Windows registry paths resolve identically on POSIX hosts (macOS CI).
+#[cfg(any(windows, test))]
+fn split_executable_parent_and_name(exe_path: &Path) -> Option<(PathBuf, String)> {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let idx = trimmed.rfind(['\\', '/'])?;
+    let parent_str = &trimmed[..idx];
+    let file_name = &trimmed[idx + 1..];
+    if parent_str.is_empty() || file_name.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(parent_str), file_name.to_ascii_lowercase()))
 }
 
 #[cfg(any(windows, test))]
@@ -1485,7 +1492,7 @@ pub(crate) fn expand_wechat_save_path(raw: &str, documents_dir: &Path) -> Option
         return None;
     }
     if trimmed.eq_ignore_ascii_case("MyDocument:") {
-        return Some(documents_dir.join("WeChat Files"));
+        return Some(join_preserving_path_style(documents_dir, "WeChat Files"));
     }
     if let Some(tail) = trimmed
         .strip_prefix("MyDocument:")
@@ -1493,17 +1500,32 @@ pub(crate) fn expand_wechat_save_path(raw: &str, documents_dir: &Path) -> Option
     {
         let rel = tail.trim_start_matches(['\\', '/']);
         if rel.is_empty() {
-            return Some(documents_dir.join("WeChat Files"));
+            return Some(join_preserving_path_style(documents_dir, "WeChat Files"));
         }
-        return Some(documents_dir.join(rel));
+        return Some(join_preserving_path_style(documents_dir, rel));
     }
 
     let base = PathBuf::from(trimmed);
-    let nested = base.join("WeChat Files");
+    let nested = join_preserving_path_style(&base, "WeChat Files");
     if nested.is_dir() {
         Some(nested)
     } else {
         Some(base)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn join_preserving_path_style(base: &Path, child: &str) -> PathBuf {
+    let base_str = base.to_string_lossy();
+    let bytes = base_str.as_bytes();
+    let is_win = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || base_str.contains('\\');
+    if is_win {
+        let base_clean = base_str.trim_end_matches(['\\', '/']);
+        let child_clean = child.trim_start_matches(['\\', '/']).replace('/', r"\");
+        PathBuf::from(format!(r"{base_clean}\{child_clean}"))
+    } else {
+        base.join(child)
     }
 }
 

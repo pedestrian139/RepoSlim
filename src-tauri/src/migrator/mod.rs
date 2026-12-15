@@ -481,10 +481,77 @@ pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+fn is_windows_style_path_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    let is_drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || matches!(b[2], b'\\' | b'/'));
+    is_drive || s.starts_with(r"\\")
+}
+
+fn normalize_windows_style_comparable(raw: &str) -> Option<String> {
+    let unified = raw.replace('/', r"\");
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in unified[2..].split('\\').filter(|s| !s.is_empty()) {
+            match seg {
+                "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        return if stack.is_empty() {
+            Some(format!(r"{drive}:\"))
+        } else {
+            Some(format!(r"{drive}:\{}", stack.join(r"\").to_ascii_lowercase()))
+        };
+    }
+
+    if let Some(rest) = unified.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        if let (Some(host), Some(share)) = (parts.next(), parts.next()) {
+            let mut stack: Vec<&str> = Vec::new();
+            for seg in parts {
+                match seg {
+                    "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    other => stack.push(other),
+                }
+            }
+            let base = format!(
+                r"\\{}\{}",
+                host.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            );
+            return if stack.is_empty() {
+                Some(base)
+            } else {
+                Some(format!(r"{base}\{}", stack.join(r"\").to_ascii_lowercase()))
+            };
+        }
+    }
+
+    None
+}
+
 /// Normalizes a path into a canonical comparable string (case-folded on Windows, no trailing slash
 /// except drive/filesystem root). Strips `\??\` and `\\?\` BEFORE checking `is_absolute()`.
 pub(crate) fn normalize_comparable_path(path: &Path) -> String {
     let stripped = strip_nt_and_verbatim_prefix(path);
+    let stripped_str = stripped.to_string_lossy();
+    if is_windows_style_path_str(&stripped_str) {
+        if let Some(norm) = normalize_windows_style_comparable(&stripped_str) {
+            return norm;
+        }
+    }
+
     let abs = if stripped.is_absolute() {
         lexical_normalize_path(&stripped)
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -528,7 +595,11 @@ pub(crate) fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> b
     #[cfg(windows)]
     let sep = '\\';
     #[cfg(not(windows))]
-    let sep = '/';
+    let sep = if is_windows_style_path_str(&anc) {
+        '\\'
+    } else {
+        '/'
+    };
 
     if anc.ends_with(sep) {
         cand.starts_with(&anc)
