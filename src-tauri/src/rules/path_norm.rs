@@ -2,7 +2,7 @@
 //! and symlink / Windows reparse-point detection.
 
 use std::fs::Metadata;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -218,6 +218,57 @@ pub fn to_fs_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Walks every existing path component from the volume/filesystem root down to `path` itself
+/// using `symlink_metadata`, returning `Ok(true)` if any existing ancestor or the target itself
+/// is a symbolic link or Windows reparse point (e.g. an NTFS directory junction).
+pub fn has_reparse_ancestor(path: &Path) -> std::io::Result<bool> {
+    if path.as_os_str().is_empty() {
+        return Ok(false);
+    }
+
+    #[cfg(windows)]
+    let normalized = normalize_windows_long_path(path);
+
+    #[cfg(not(windows))]
+    let normalized = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cur = PathBuf::new();
+    for comp in normalized.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                cur.push(comp);
+                #[cfg(not(windows))]
+                if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Ok(true);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +370,33 @@ mod tests {
             normalize_windows_long_path_str(r"\\?\a中文\node_modules", r"D:\work"),
             r"\\?\a中文\node_modules"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_reparse_ancestor_detects_ancestor_junction_on_windows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_parent = tmp.path().join("real_parent");
+        let real_project = real_parent.join("Project");
+        std::fs::create_dir_all(&real_project).unwrap();
+
+        assert!(!has_reparse_ancestor(&real_project).unwrap());
+
+        let link_parent = tmp.path().join("Link");
+        let link_win = link_parent.to_string_lossy().replace('/', r"\");
+        let target_win = real_parent.to_string_lossy().replace('/', r"\");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_win)
+            .arg(&target_win)
+            .output()
+            .expect("failed to execute mklink /J");
+        assert!(status.status.success());
+
+        assert!(has_reparse_ancestor(&link_parent).unwrap());
+        assert!(has_reparse_ancestor(&link_parent.join("Project")).unwrap());
+        assert!(has_reparse_ancestor(&link_parent.join("Project").join("node_modules")).unwrap());
+
+        let _ = std::fs::remove_dir(&link_parent);
     }
 }

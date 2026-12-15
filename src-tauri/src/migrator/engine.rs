@@ -12,7 +12,7 @@ use std::collections::HashMap;
 #[cfg(windows)]
 use std::fs::{self, File};
 #[cfg(windows)]
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 #[cfg(any(windows, test))]
 use std::path::Path;
@@ -82,6 +82,10 @@ pub(crate) type AfterCopyHook = Box<dyn Fn(&Path, &Path) + Send + Sync>;
 pub(crate) struct EngineHooks {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub after_copy_before_verify: Option<AfterCopyHook>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub after_swap_before_backup_clean: Option<AfterCopyHook>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub after_restore_swap_before_target_clean: Option<AfterCopyHook>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fail_junction_create: bool,
 }
@@ -193,6 +197,11 @@ where
     let staging = append_path_suffix(target, STAGING_DIR_SUFFIX);
     let backup = append_path_suffix(source, BACKUP_DIR_SUFFIX);
 
+    // Defense-in-depth: refuse to start if staging or backup temp path already exists.
+    // Never auto-delete pre-existing paths outside WAL crash recovery.
+    ensure_temp_path_absent(&staging, "temporary staging", source, target)?;
+    ensure_temp_path_absent(&backup, "temporary backup", source, target)?;
+
     let effective_requires_admin =
         request.requires_admin || crate::migrator::elevated::path_requires_admin(source);
 
@@ -233,9 +242,6 @@ where
             })?;
         }
     }
-
-    // Ensure no stale staging leftover exists before copy begins.
-    let _ = remove_dir_all_safe(&staging, 3, 100);
 
     let copy_result = copy_tree_cancellable(
         source,
@@ -390,6 +396,31 @@ where
         });
     }
 
+    #[cfg(test)]
+    if let Some(ref hook) = hooks.after_swap_before_backup_clean {
+        hook(&backup, target);
+    }
+
+    // 3f. Re-verify frozen `<backup>` against the pre-copy source snapshot BEFORE advancing to
+    // `Cleaning` or deleting `<backup>` (closes the Verifying -> Swapping live-write window).
+    if let Err(verify_err) = verify_tree_matches_snapshot(&backup, &source_snapshot) {
+        let (rolled_back, rollback_error) =
+            rollback_after_source_renamed(source, &backup, target, retries, delay_ms);
+        if rolled_back {
+            let _ = remove_journal(&request.app_data_dir);
+            return Err(verify_err);
+        }
+        return Err(MigratorError::SwapFailed {
+            stage: "verify_backup_post_swap".to_string(),
+            reason: format!(
+                "source directory changed during swap window ({verify_err}); automatic rollback failed, original backup {} has been preserved intact",
+                clean_display_path(&backup)
+            ),
+            rolled_back: false,
+            rollback_error,
+        });
+    }
+
     // Stage 4: Cleaning -> persist ledger FIRST, then delete backup, then clear journal
     // (when `skip_ledger_write` is true, keep journal in `Cleaning` until parent commits ledger).
     journal.stage = JournalStage::Cleaning;
@@ -529,6 +560,39 @@ fn rollback_after_source_renamed(
     (true, None)
 }
 
+#[cfg(windows)]
+fn ensure_temp_path_absent(
+    temp_path: &Path,
+    label: &str,
+    source: &Path,
+    target: &Path,
+) -> Result<(), MigratorError> {
+    let display = clean_display_path(temp_path);
+    match fs::symlink_metadata(to_fs_path(temp_path)) {
+        Ok(_) => Err(MigratorError::PreflightFailed(PreflightReport {
+            passed: false,
+            source_path: clean_display_path(source),
+            target_path: clean_display_path(target),
+            source_bytes: 0,
+            source_files: 0,
+            target_free_bytes: None,
+            required_free_bytes: 0,
+            issues: vec![PreflightIssue {
+                code: PreflightErrorCode::TargetAlreadyExists,
+                path: Some(display.clone()),
+                message: format!(
+                    "{label} path already exists and will not be overwritten or deleted: {display}"
+                ),
+            }],
+        })),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MigratorError::Io {
+            context: format!("failed to inspect {label} path {display}"),
+            message: err.to_string(),
+        }),
+    }
+}
+
 /// Layer 5 equal-grade transactional lossless restore using the process-wide lock.
 pub fn restore_migrated_dir<F>(
     request: &RestoreRequest,
@@ -568,14 +632,27 @@ where
         app_data_dir: app_data_dir.to_path_buf(),
         options,
     };
-    execute_restore_windows(&req, record, cancel_flag, &mut on_progress)
+    execute_restore_windows(&req, record, cancel_flag, &mut on_progress, &EngineHooks::noop())
 }
 
 pub(crate) fn restore_migrated_dir_internal<F>(
     request: &RestoreRequest,
     cancel_flag: &AtomicBool,
+    on_progress: F,
+    lock: &MigrationLock,
+) -> Result<RestoreReport, MigratorError>
+where
+    F: FnMut(MigrationProgress),
+{
+    restore_migrated_dir_with_hooks(request, cancel_flag, on_progress, lock, &EngineHooks::noop())
+}
+
+pub(crate) fn restore_migrated_dir_with_hooks<F>(
+    request: &RestoreRequest,
+    cancel_flag: &AtomicBool,
     mut on_progress: F,
     lock: &MigrationLock,
+    hooks: &EngineHooks,
 ) -> Result<RestoreReport, MigratorError>
 where
     F: FnMut(MigrationProgress),
@@ -597,7 +674,7 @@ where
 
     #[cfg(not(windows))]
     {
-        let _ = (cancel_flag, &mut on_progress, record);
+        let _ = (cancel_flag, &mut on_progress, record, hooks);
         return Err(MigratorError::UnsupportedPlatform(
             "NTFS junction restore is only supported on Windows".to_string(),
         ));
@@ -605,7 +682,7 @@ where
 
     #[cfg(windows)]
     {
-        execute_restore_windows(request, record, cancel_flag, &mut on_progress)
+        execute_restore_windows(request, record, cancel_flag, &mut on_progress, hooks)
     }
 }
 
@@ -615,13 +692,40 @@ fn execute_restore_windows<F>(
     record: MigrationRecord,
     cancel_flag: &AtomicBool,
     on_progress: &mut F,
+    hooks: &EngineHooks,
 ) -> Result<RestoreReport, MigratorError>
 where
     F: FnMut(MigrationProgress),
 {
+    #[cfg(not(test))]
+    let _ = hooks;
+
     let source = PathBuf::from(&record.source_path);
     let target = PathBuf::from(&record.target_path);
     let restore_staging = append_path_suffix(&source, RESTORE_DIR_SUFFIX);
+
+    // 0. Refuse to start if `<source>.__reposlim_restore__` already exists (never auto-delete).
+    match fs::symlink_metadata(to_fs_path(&restore_staging)) {
+        Ok(_) => {
+            return Err(MigratorError::RestoreFailed {
+                stage: "check_restore_staging".to_string(),
+                reason: format!(
+                    "temporary restore path already exists and will not be overwritten or deleted: {}",
+                    clean_display_path(&restore_staging)
+                ),
+            });
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(MigratorError::RestoreFailed {
+                stage: "check_restore_staging".to_string(),
+                reason: format!(
+                    "failed to inspect temporary restore path {}: {err}",
+                    clean_display_path(&restore_staging)
+                ),
+            });
+        }
+    }
 
     // 1. Validate source is currently a valid junction pointing to target, and target exists.
     if !is_valid_junction_to(&source, &target)? {
@@ -697,6 +801,10 @@ where
         }
     }
 
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(MigratorError::Cancelled);
+    }
+
     // 3. Persist restore WAL journal (`RestoringCopying`) and snapshot `<target>` before copy.
     let mut journal = MigrationJournal {
         tx_id: record.id.clone(),
@@ -724,7 +832,6 @@ where
     };
 
     // Copy `<target>` -> `<source>.__reposlim_restore__` with progress & cancellation.
-    let _ = remove_dir_all_safe(&restore_staging, 3, 100);
     if let Err(err) = copy_tree_cancellable(
         &target,
         &restore_staging,
@@ -748,6 +855,15 @@ where
     }
 
     // 4. Verify restored copy matches `<target>` and `<target>` was not modified during copy.
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Verifying,
+        copied_bytes: target_bytes,
+        total_bytes: target_bytes,
+        copied_files: target_files,
+        total_files: target_files,
+        current_file: clean_display_path(&target),
+    });
+
     let verified_stats =
         match verify_copy_and_source_integrity(&target, &restore_staging, &target_snapshot) {
             Ok(stats) => stats,
@@ -767,6 +883,15 @@ where
     journal.total_files = verified_stats.files;
     journal.total_bytes = verified_stats.bytes;
     write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Swapping,
+        copied_bytes: verified_stats.bytes,
+        total_bytes: verified_stats.bytes,
+        copied_files: verified_stats.files,
+        total_files: verified_stats.files,
+        current_file: clean_display_path(&source),
+    });
 
     // Remove ONLY the junction at `<source>` (never penetrates `<target>`).
     if let Err(err) = remove_junction_only(&source) {
@@ -811,10 +936,49 @@ where
         reason: format!("restored directory is not readable: {err}"),
     })?;
 
+    #[cfg(test)]
+    if let Some(ref hook) = hooks.after_restore_swap_before_target_clean {
+        hook(&source, &target);
+    }
+
+    // 7b. Re-verify `<target>` against pre-copy snapshot AFTER swap and BEFORE advancing to
+    // `RestoringCleaning` or deleting `<target>` (closes Verifying -> Swapping write window).
+    if let Err(verify_err) = verify_tree_matches_snapshot(&target, &target_snapshot) {
+        let rollback_err = match retry_io(retries, delay_ms, || fs::rename(&source_fs, &restore_fs))
+        {
+            Ok(()) => match create_junction(&target, &source) {
+                Ok(()) => {
+                    if remove_dir_all_safe(&restore_staging, retries, delay_ms).is_ok() {
+                        let _ = remove_journal(&request.app_data_dir);
+                    }
+                    return Err(verify_err);
+                }
+                Err(j_err) => format!("failed to recreate junction after moving source aside: {j_err}"),
+            },
+            Err(r_err) => format!("failed to rename restored directory back to temporary path: {r_err}"),
+        };
+        return Err(MigratorError::RestoreFailed {
+            stage: "verify_target_post_swap".to_string(),
+            reason: format!(
+                "target directory changed during restore swap window ({verify_err}); automatic rollback failed ({rollback_err}); original target {}, WAL journal, and migration ledger have been preserved intact",
+                record.target_path
+            ),
+        });
+    }
+
     // 8. Persist `RestoringCleaning`, remove ledger entry FIRST (unless deferred to parent),
     // then delete `<target>`, then clear journal (unless deferred to parent).
     journal.stage = JournalStage::RestoringCleaning;
     write_journal_atomic(&request.app_data_dir, &journal)?;
+
+    on_progress(MigrationProgress {
+        phase: MigrationPhase::Cleaning,
+        copied_bytes: verified_stats.bytes,
+        total_bytes: verified_stats.bytes,
+        copied_files: verified_stats.files,
+        total_files: verified_stats.files,
+        current_file: clean_display_path(&target),
+    });
 
     if !request.options.skip_ledger_write {
         let _ = remove_migration_record(&request.app_data_dir, &record.id)?;
@@ -854,7 +1018,7 @@ where
 {
     let src_root_fs = to_fs_path(src_root);
     let dst_root_fs = to_fs_path(dst_root);
-    fs::create_dir_all(&dst_root_fs).map_err(|err| MigratorError::Io {
+    fs::create_dir(&dst_root_fs).map_err(|err| MigratorError::Io {
         context: format!("failed to create staging root {}", clean_display_path(dst_root)),
         message: err.to_string(),
     })?;
@@ -1322,17 +1486,20 @@ mod tests {
             app_data_dir: app_data.clone(),
             options: test_options(),
         };
-        let mut restore_events = 0usize;
+        let mut restore_phases = Vec::new();
         let restore_report = restore_migrated_dir_internal(
             &restore_req,
             &cancel,
-            |_| restore_events += 1,
+            |p| restore_phases.push(p.phase),
             &lock,
         )
         .expect("lossless restore should succeed");
 
         assert_eq!(restore_report.restored_files, 3);
-        assert!(restore_events > 0);
+        assert!(restore_phases.contains(&MigrationPhase::Restoring));
+        assert!(restore_phases.contains(&MigrationPhase::Verifying));
+        assert!(restore_phases.contains(&MigrationPhase::Swapping));
+        assert!(restore_phases.contains(&MigrationPhase::Cleaning));
 
         // Source is once again a real non-reparse directory; content matches byte-for-byte; target & ledger cleared.
         let restored_meta = fs::symlink_metadata(&source).unwrap();
@@ -1419,7 +1586,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 fs::write(src.join("bin/runtime_new.log"), b"app wrote during copy").unwrap();
             })),
-            fail_junction_create: false,
+            ..EngineHooks::default()
         };
 
         let req = MigrationRequest {
@@ -1460,8 +1627,8 @@ mod tests {
         let lock = MigrationLock::new();
         let cancel = AtomicBool::new(false);
         let hooks = EngineHooks {
-            after_copy_before_verify: None,
             fail_junction_create: true,
+            ..EngineHooks::default()
         };
 
         let req = MigrationRequest {
@@ -1588,5 +1755,156 @@ mod tests {
             .unwrap()
             .expect("worker must keep Cleaning journal until parent commits migrations.json");
         assert_eq!(pending_journal.stage, JournalStage::Cleaning);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocks_preexisting_staging_backup_and_restore_paths_without_deleting() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("GuardApp");
+        let target = tmp.path().join("Migrated/GuardApp");
+        seed_sample_app(&source);
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let req = MigrationRequest {
+            app_name: "GuardApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        };
+
+        // 1. Pre-existing staging dir must block forward migration and remain untouched.
+        let staging = append_path_suffix(&target, STAGING_DIR_SUFFIX);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("precious.txt"), b"user-staging").unwrap();
+        let err_stg =
+            migrate_directory_internal(&req, &cancel, |_| {}, &lock, &EngineHooks::default())
+                .expect_err("existing staging dir must block migration");
+        assert!(matches!(err_stg, MigratorError::PreflightFailed(_)));
+        assert_eq!(fs::read(staging.join("precious.txt")).unwrap(), b"user-staging");
+        fs::remove_dir_all(&staging).unwrap();
+
+        // 2. Migrate cleanly, then create pre-existing restore staging dir and verify restore blocks.
+        let record =
+            migrate_directory_internal(&req, &cancel, |_| {}, &lock, &EngineHooks::default())
+                .expect("migration should succeed once staging is gone");
+        let restore_staging = append_path_suffix(&source, RESTORE_DIR_SUFFIX);
+        fs::create_dir_all(&restore_staging).unwrap();
+        fs::write(restore_staging.join("precious.txt"), b"user-restore").unwrap();
+
+        let restore_req = RestoreRequest {
+            record_id: record.id,
+            app_data_dir: app_data,
+            options: test_options(),
+        };
+        let err_rst = restore_migrated_dir_internal(&restore_req, &cancel, |_| {}, &lock)
+            .expect_err("existing restore staging dir must block restore");
+        assert!(matches!(err_rst, MigratorError::RestoreFailed { .. }));
+        assert_eq!(
+            fs::read(restore_staging.join("precious.txt")).unwrap(),
+            b"user-restore"
+        );
+        assert!(is_valid_junction_to(&source, &target).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn post_swap_backup_snapshot_mismatch_rolls_back_and_preserves_modified_data() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("SwapWindowApp");
+        let target = tmp.path().join("Migrated/SwapWindowApp");
+        seed_sample_app(&source);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let hooks = EngineHooks {
+            after_swap_before_backup_clean: Some(Box::new(|bak, _tgt| {
+                fs::write(bak.join("bin/late_write.dat"), b"written-in-swap-window").unwrap();
+            })),
+            ..EngineHooks::default()
+        };
+
+        let req = MigrationRequest {
+            app_name: "SwapWindowApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        };
+
+        let err = migrate_directory_internal(&req, &cancel, |_| {}, &lock, &hooks)
+            .expect_err("post-swap backup modification must abort before deleting backup");
+        assert!(matches!(err, MigratorError::SourceModifiedDuringCopy { .. }));
+
+        // Source was rolled back from backup with the late-written file completely intact.
+        let src_meta = fs::symlink_metadata(&source).unwrap();
+        assert!(src_meta.is_dir() && !is_symlink_or_reparse(&src_meta));
+        assert_eq!(
+            fs::read(source.join("bin/late_write.dat")).unwrap(),
+            b"written-in-swap-window"
+        );
+        assert!(!append_path_suffix(&source, BACKUP_DIR_SUFFIX).exists());
+        assert!(!target.exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+        assert!(load_migrations(&app_data).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn post_restore_swap_target_snapshot_mismatch_rolls_back_and_preserves_target() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let source = tmp.path().join("RestoreWindowApp");
+        let target = tmp.path().join("Migrated/RestoreWindowApp");
+        seed_sample_app(&source);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let lock = MigrationLock::new();
+        let cancel = AtomicBool::new(false);
+        let req = MigrationRequest {
+            app_name: "RestoreWindowApp".to_string(),
+            source_path: source.clone(),
+            target_path: target.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        };
+        let record =
+            migrate_directory_internal(&req, &cancel, |_| {}, &lock, &EngineHooks::default())
+                .expect("initial migration should succeed");
+
+        let hooks = EngineHooks {
+            after_restore_swap_before_target_clean: Some(Box::new(|_src, tgt| {
+                fs::write(tgt.join("bin/late_target.dat"), b"written-during-restore-swap").unwrap();
+            })),
+            ..EngineHooks::default()
+        };
+        let restore_req = RestoreRequest {
+            record_id: record.id.clone(),
+            app_data_dir: app_data.clone(),
+            options: test_options(),
+        };
+
+        let err =
+            restore_migrated_dir_with_hooks(&restore_req, &cancel, |_| {}, &lock, &hooks)
+                .expect_err("post-restore target modification must abort before deleting target");
+        assert!(matches!(err, MigratorError::SourceModifiedDuringCopy { .. }));
+
+        // Target is preserved with the late write, junction restored, ledger still intact.
+        assert!(is_valid_junction_to(&source, &target).unwrap());
+        assert_eq!(
+            fs::read(target.join("bin/late_target.dat")).unwrap(),
+            b"written-during-restore-swap"
+        );
+        assert!(!append_path_suffix(&source, RESTORE_DIR_SUFFIX).exists());
+        assert!(read_journal(&app_data).unwrap().is_none());
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
     }
 }

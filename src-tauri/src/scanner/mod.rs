@@ -11,6 +11,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::rules::path_norm::has_reparse_ancestor;
 use crate::rules::{
     default_rules, is_blacklisted, is_symlink_or_reparse, match_directory_with_rules,
     strip_verbatim_prefix, to_fs_path, CleanRule, Ecosystem,
@@ -166,6 +167,14 @@ pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<Sca
         return Err(ScanError::BlacklistedRoot(
             root_display.display().to_string(),
         ));
+    }
+
+    match has_reparse_ancestor(&root_fs) {
+        Ok(true) => return Err(ScanError::SymlinkRoot(root_display.display().to_string())),
+        Ok(false) => {}
+        Err(err) => {
+            return Err(ScanError::Io(format!("{}: {err}", root_display.display())));
+        }
     }
 
     let meta = std::fs::symlink_metadata(&root_fs).map_err(|err| match err.kind() {

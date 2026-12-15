@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本规范，记录每个发布版本的核心功能变更与工程改进。
 
+## [0.6.1]
+
+### 修复与安全加固
+- **迁移引擎 UTF-8 路径切片修复**：将 `migrator` 前缀剥离逻辑改为基于 `as_bytes()` 安全字节切片，彻底消除 `D:\中文软件` 等多字节路径触发 UTF-8 边界 Panic 的隐患。
+- **迁移/回迁临时目录冲突拦截**：在 `preflight` 与事务入口通过 `symlink_metadata` 预检 `.__reposlim_staging__`、`.__reposlim_bak__` 与 `.__reposlim_restore__`，若已存在则直接报错拦截，禁止非 WAL 恢复路径自动删除。
+- **交换窗口二次快照复核**：在正向迁移删除原备份目录前、以及无损回迁删除原目标目录前，再次校验快照一致性，封堵 `Verifying -> Swapping` 写入窗口；检测到变更时严禁删除旧数据并自动回滚。
+- **回迁 WAL 崩溃恢复防误删**：收紧 `RestoringSwapping` 崩溃恢复判定，严禁仅凭 `<source>` 为普通目录而删除 `<target>`，存在冲突目录或未推进至 `RestoringCleaning` 终态时完整保留真实数据与 WAL 账本。
+- **清理引擎全路径链祖先 Junction 防穿透**：新增共享 `has_reparse_ancestor` 校验，在工作区扫描入口与回收站/永久删除前复核从卷根到目标的每一级祖先路径，阻断上级目录联接点穿透与 TOCTOU 替换风险。
+- **回迁进程锁检测与复制期取消体验**：回迁前改为对真实数据目录 `targetPath` 执行 Restart Manager 占用检测；细化回迁阶段事件（`restoring -> verifying -> swapping -> cleaning`），解锁复制阶段的取消按钮并保持原子切换期严格锁定。
+
 ## [0.6.0]
 
 ### 新增

@@ -16,6 +16,7 @@ use crate::cleaner::{
 use crate::models::{
     AuditLogEntry, AuditStatus, CleanFailure, CleanMode, CleanReport, CleanRequest,
 };
+use crate::rules::path_norm::has_reparse_ancestor;
 use crate::rules::{default_rules, is_blacklisted, is_symlink_or_reparse, strip_verbatim_prefix};
 use crate::scanner::measure_directory_size;
 use crate::scanner::v05::{CachedSlimTarget, ScanSessionState};
@@ -182,6 +183,33 @@ fn clean_whole_target(target: &VerifiedTarget, mode: CleanMode) -> TargetCleanOu
         }
         CleanMode::Recycle => {
             let estimated_bytes = measure_directory_size(&target.fs_path);
+            match has_reparse_ancestor(&target.fs_path) {
+                Ok(true) => {
+                    return TargetCleanOutcome {
+                        freed_bytes: 0,
+                        failures: vec![CleanFailure {
+                            path: target.display_path.display().to_string(),
+                            reason: format!(
+                                "refusing to move path with symlink or reparse-point ancestor to recycle bin: {}",
+                                target.display_path.display()
+                            ),
+                        }],
+                    };
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return TargetCleanOutcome {
+                        freed_bytes: 0,
+                        failures: vec![CleanFailure {
+                            path: target.display_path.display().to_string(),
+                            reason: format!(
+                                "failed to re-verify path ancestors before recycle delete {}: {err}",
+                                target.display_path.display()
+                            ),
+                        }],
+                    };
+                }
+            }
             let trash_path = prepare_trash_path(&target.fs_path);
             match trash::delete(&trash_path) {
                 Ok(()) => TargetCleanOutcome {
@@ -278,6 +306,23 @@ fn clean_rust_target_preserving_release(
         }
 
         if meta.is_dir() {
+            match has_reparse_ancestor(&child_fs) {
+                Ok(true) => {
+                    failures.push(CleanFailure {
+                        path: child_display,
+                        reason: "refusing to delete child directory with symlink or reparse-point ancestor".to_string(),
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    failures.push(CleanFailure {
+                        path: child_display,
+                        reason: format!("failed to re-verify child path ancestors: {err}"),
+                    });
+                    continue;
+                }
+            }
             match mode {
                 CleanMode::Permanent => {
                     let outcome = remove_dir_recursive(&child_fs, &meta);
@@ -716,5 +761,59 @@ mod tests {
         // Maven & Scala target/ (including target/release/) are fully deleted
         assert!(!maven_app.join("target").exists());
         assert!(!scala_app.join("target").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_items_v05_blocks_target_after_ancestor_replaced_with_junction() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("ws");
+        let project = workspace.join("Project");
+        write_bytes(&project.join("package.json"), br#"{"name":"orig"}"#);
+        write_bytes(&project.join("node_modules/a/index.js"), &[b'A'; 512]);
+
+        let other_project = tmp.path().join("precious_other_project");
+        write_bytes(&other_project.join("package.json"), br#"{"name":"other"}"#);
+        let other_nm_file = other_project.join("node_modules/keep/secret.js");
+        write_bytes(&other_nm_file, &[b'P'; 1024]);
+
+        // 1. Scan clean workspace first so item_id is cached in ScanSessionState.
+        let (scan, cache) = scan_workspace_with_cache(&workspace).unwrap();
+        let session = ScanSessionState::new();
+        session.replace_all(cache);
+        let item_id = scan.projects[0].items[0].id.clone();
+
+        // 2. TOCTOU simulation: replace `ws\Project` with a junction pointing to `precious_other_project`.
+        fs::remove_dir_all(&project).unwrap();
+        create_dir_link(&other_project, &project);
+
+        // 3. Both v05 cleaner and low-level cleaner must block deletion and keep external files intact.
+        for mode in [CleanMode::Permanent, CleanMode::Recycle] {
+            let report = clean_items_v05(
+                &CleanRequest {
+                    item_ids: vec![item_id.clone()],
+                    mode,
+                    keep_rust_release: false,
+                },
+                &session,
+                None,
+            );
+            assert_eq!(report.succeeded_count, 0);
+            assert_eq!(report.failed_items.len(), 1);
+            assert_eq!(report.freed_bytes, 0);
+        }
+
+        let low_level = crate::cleaner::clean_items(
+            &[CleanRequestItem {
+                path: project.join("node_modules"),
+                rule_id: Some("node-modules".to_string()),
+            }],
+            crate::cleaner::CleanMode::Permanent,
+        );
+        assert_eq!(low_level.succeeded_count, 0);
+        assert_eq!(low_level.failed_count, 1);
+
+        assert_eq!(fs::read(&other_nm_file).unwrap(), vec![b'P'; 1024]);
+        let _ = fs::remove_dir(&project);
     }
 }

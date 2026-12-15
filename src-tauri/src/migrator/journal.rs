@@ -641,45 +641,55 @@ where
             }
         }
         JournalStage::RestoringSwapping => {
-            if is_existing_real_dir(&source) {
-                // Rename `<restore> -> <source>` already completed before crash.
-                let _ = remove_dir_all_safe(&restore, 3, 150);
-                if skip_ledger_write {
-                    journal.stage = JournalStage::RestoringCleaning;
-                    write_journal_atomic(app_data_dir, &journal)?;
-                    ledger_op.remove_record_id = Some(journal.tx_id.clone());
-                } else {
-                    let _ = remove_migration_record(app_data_dir, &journal.tx_id)?;
+            let source_fs = to_fs_path(&source);
+            let source_meta = fs::symlink_metadata(&source_fs).ok();
+            let source_is_reparse = source_meta.as_ref().is_some_and(is_symlink_or_reparse);
+            let source_is_real_path = source_meta.is_some() && !source_is_reparse;
+
+            if source_is_real_path {
+                // NEVER treat a regular directory/file at `<source>` during `RestoringSwapping`
+                // as proof of completed restore or delete `<target>`. Only `RestoringCleaning`
+                // (persisted strictly after rename + post-swap snapshot check) authorizes target
+                // deletion and ledger removal.
+                if path_exists_no_follow(&restore) {
+                    return Err(MigratorError::JournalError(format!(
+                        "检测到回迁冲突：原路径 {} 已存在普通目录或文件，且回迁暂存目录 {} 仍未完成改名；为防止误删真实数据，已完整保留原目标目录 {}、暂存目录与 WAL 日志，请先手动核对并处理冲突目录",
+                        clean_display_path(&source),
+                        clean_display_path(&restore),
+                        clean_display_path(&target)
+                    )));
                 }
-                remove_dir_all_safe(&target, 5, 200).map_err(|err| {
+                return Err(MigratorError::JournalError(format!(
+                    "回迁事务停留在 RestoringSwapping 阶段且尚未进入 RestoringCleaning 终态，不能仅凭 {} 为普通目录而删除目标目录 {}；已完整保留 {} 与 WAL 日志，请手动核对后处理",
+                    clean_display_path(&source),
+                    clean_display_path(&target),
+                    clean_display_path(&target)
+                )));
+            } else if is_valid_junction_to(&source, &target)? {
+                // Crashed before removing the original junction; clean restore staging and keep migration intact.
+                remove_dir_all_safe(&restore, 5, 200).map_err(|err| {
                     MigratorError::JournalError(format!(
-                        "failed to clean migrated target after restore swap recovery: {err}"
+                        "failed to clean restore staging while junction intact: {err}"
                     ))
                 })?;
-                if !skip_ledger_write {
-                    remove_journal(app_data_dir)?;
-                }
+                remove_journal(app_data_dir)?;
                 RecoveryReport {
                     tx_id: journal.tx_id,
                     found_stage: JournalStage::RestoringSwapping,
-                    action: RecoveryAction::CompletedRestoreFromStaging,
+                    action: RecoveryAction::CleanedStaging,
                     detail: format!(
-                        "confirmed restored directory {}, reconciled ledger, and cleaned {}",
+                        "original junction {} -> {} still intact; removed restore staging {}",
                         clean_display_path(&source),
-                        clean_display_path(&target)
+                        clean_display_path(&target),
+                        clean_display_path(&restore)
                     ),
                     needs_admin_recovery: false,
                     pending_source_path: None,
                 }
-            } else if is_existing_real_dir(&restore)
-                && !is_valid_junction_to(&source, &target)?
-            {
+            } else if is_existing_real_dir(&restore) {
                 // Crashed after removing junction (or with partial reparse point) before rename completed.
-                let source_fs = to_fs_path(&source);
-                if let Ok(meta) = fs::symlink_metadata(&source_fs) {
-                    if is_symlink_or_reparse(&meta) {
-                        remove_junction_only(&source)?;
-                    }
+                if source_is_reparse {
+                    remove_junction_only(&source)?;
                 }
                 let restore_fs = to_fs_path(&restore);
                 retry_io(5, 200, || fs::rename(&restore_fs, &source_fs)).map_err(|err| {
@@ -689,9 +699,10 @@ where
                         clean_display_path(&source)
                     ))
                 })?;
+                // Atomically advance WAL to `RestoringCleaning` before reconciling ledger & deleting target.
+                journal.stage = JournalStage::RestoringCleaning;
+                write_journal_atomic(app_data_dir, &journal)?;
                 if skip_ledger_write {
-                    journal.stage = JournalStage::RestoringCleaning;
-                    write_journal_atomic(app_data_dir, &journal)?;
                     ledger_op.remove_record_id = Some(journal.tx_id.clone());
                 } else {
                     let _ = remove_migration_record(app_data_dir, &journal.tx_id)?;
@@ -714,27 +725,6 @@ where
                         clean_display_path(&restore),
                         clean_display_path(&source),
                         clean_display_path(&target)
-                    ),
-                    needs_admin_recovery: false,
-                    pending_source_path: None,
-                }
-            } else if is_valid_junction_to(&source, &target)? {
-                // Crashed before removing the original junction; clean restore staging and keep migration intact.
-                remove_dir_all_safe(&restore, 5, 200).map_err(|err| {
-                    MigratorError::JournalError(format!(
-                        "failed to clean restore staging while junction intact: {err}"
-                    ))
-                })?;
-                remove_journal(app_data_dir)?;
-                RecoveryReport {
-                    tx_id: journal.tx_id,
-                    found_stage: JournalStage::RestoringSwapping,
-                    action: RecoveryAction::CleanedStaging,
-                    detail: format!(
-                        "original junction {} -> {} still intact; removed restore staging {}",
-                        clean_display_path(&source),
-                        clean_display_path(&target),
-                        clean_display_path(&restore)
                     ),
                     needs_admin_recovery: false,
                     pending_source_path: None,
@@ -1248,5 +1238,102 @@ mod tests {
             .expect_err("tampered staging_path must fail closed");
         assert!(matches!(err, MigratorError::JournalError(_)));
         assert!(victim.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn restore_swapping_recovery_never_deletes_target_when_source_recreated_with_restore_present() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        // Simulate crash during RestoringSwapping after junction removal where the app auto-started
+        // and recreated an empty `<source>` directory while `<source>.__reposlim_restore__` still exists.
+        let src = tmp.path().join("RecreatedApp");
+        let dst = tmp.path().join("Migrated/RecreatedApp");
+        let rst = append_path_suffix(&src, RESTORE_DIR_SUFFIX);
+
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("empty_init.cfg"), b"app-recreated").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("real_user_data.db"), b"precious-user-database").unwrap();
+        fs::create_dir_all(&rst).unwrap();
+        fs::write(rst.join("real_user_data.db"), b"precious-user-database").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-restore-conflict".to_string(),
+            app_name: "RecreatedApp".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            total_bytes: 22,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: false,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j = make_journal(&src, &dst, JournalStage::RestoringSwapping);
+        j.tx_id = "tx-restore-conflict".to_string();
+        j.restore_path = Some(clean_display_path(&rst));
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("recreated source directory must block target deletion");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+
+        // Target, restore staging, ledger record, and WAL journal must ALL remain intact.
+        assert_eq!(
+            fs::read(dst.join("real_user_data.db")).unwrap(),
+            b"precious-user-database"
+        );
+        assert_eq!(
+            fs::read(rst.join("real_user_data.db")).unwrap(),
+            b"precious-user-database"
+        );
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
+        assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_swapping_recovery_never_deletes_target_before_cleaning_stage() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        // Even if `<restore>` is missing, `RestoringSwapping` (not `RestoringCleaning`) must never
+        // assume `<source>` is valid and delete `<target>`.
+        let src = tmp.path().join("UnconfirmedRestoreApp");
+        let dst = tmp.path().join("Migrated/UnconfirmedRestoreApp");
+        let rst = append_path_suffix(&src, RESTORE_DIR_SUFFIX);
+
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("keep.dat"), b"do-not-delete-before-cleaning").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-restore-unconfirmed".to_string(),
+            app_name: "UnconfirmedRestoreApp".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            total_bytes: 29,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: false,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j = make_journal(&src, &dst, JournalStage::RestoringSwapping);
+        j.tx_id = "tx-restore-unconfirmed".to_string();
+        j.restore_path = Some(clean_display_path(&rst));
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("RestoringSwapping with existing source must not delete target");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert_eq!(
+            fs::read(dst.join("keep.dat")).unwrap(),
+            b"do-not-delete-before-cleaning"
+        );
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
+        assert!(read_journal(&app_data).unwrap().is_some());
     }
 }

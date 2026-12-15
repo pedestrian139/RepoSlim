@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::{
-    clean_display_path, normalize_comparable_path, path_is_same_or_descendant,
+    append_path_suffix, clean_display_path, normalize_comparable_path, path_is_same_or_descendant,
     strip_nt_and_verbatim_prefix, strip_nt_and_verbatim_prefix_str, MigrationOptions,
-    MigrationRequest,
+    MigrationRequest, BACKUP_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
 use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
@@ -165,6 +165,52 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
             path: Some(target_display.clone()),
             message: format!("failed to inspect target path {target_display}: {err}"),
         }),
+    }
+
+    // 3b. Refuse to start if temporary staging or backup paths already exist (never auto-delete
+    // a user-owned directory or unresolved leftover outside WAL crash recovery).
+    if !is_protected_system_path(&request.target_path) {
+        let staging_path = append_path_suffix(&request.target_path, STAGING_DIR_SUFFIX);
+        let staging_display = clean_display_path(&staging_path);
+        match fs::symlink_metadata(to_fs_path(&staging_path)) {
+            Ok(_) => issues.push(PreflightIssue {
+                code: PreflightErrorCode::TargetAlreadyExists,
+                path: Some(staging_display.clone()),
+                message: format!(
+                    "temporary staging path already exists and will not be overwritten or deleted: {staging_display}"
+                ),
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(staging_display.clone()),
+                message: format!(
+                    "failed to inspect temporary staging path {staging_display}: {err}"
+                ),
+            }),
+        }
+    }
+
+    if !is_protected_system_path(&request.source_path) {
+        let backup_path = append_path_suffix(&request.source_path, BACKUP_DIR_SUFFIX);
+        let backup_display = clean_display_path(&backup_path);
+        match fs::symlink_metadata(to_fs_path(&backup_path)) {
+            Ok(_) => issues.push(PreflightIssue {
+                code: PreflightErrorCode::TargetAlreadyExists,
+                path: Some(backup_display.clone()),
+                message: format!(
+                    "temporary backup path already exists and will not be overwritten or deleted: {backup_display}"
+                ),
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(backup_display.clone()),
+                message: format!(
+                    "failed to inspect temporary backup path {backup_display}: {err}"
+                ),
+            }),
+        }
     }
 
     // 4. Source existence, directory type, and top-level reparse-point check.
@@ -1521,5 +1567,61 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == PreflightErrorCode::NestedReparsePoint));
+    }
+
+    #[test]
+    fn blocks_preexisting_staging_and_backup_paths_without_deleting_them() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let src = tmp.path().join("MyApp");
+        let dst = tmp.path().join("Moved").join("MyApp");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app.bin"), b"payload").unwrap();
+
+        let staging = append_path_suffix(&dst, STAGING_DIR_SUFFIX);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("user_file.txt"), b"keep-staging").unwrap();
+
+        let report_staging = run_preflight(&MigrationRequest {
+            app_name: "MyApp".to_string(),
+            source_path: src.clone(),
+            target_path: dst.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            options: test_options(),
+        });
+        assert!(!report_staging.passed);
+        assert!(report_staging
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::TargetAlreadyExists));
+        assert_eq!(
+            fs::read(staging.join("user_file.txt")).unwrap(),
+            b"keep-staging"
+        );
+
+        fs::remove_dir_all(&staging).unwrap();
+
+        let backup = append_path_suffix(&src, BACKUP_DIR_SUFFIX);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("user_backup.txt"), b"keep-backup").unwrap();
+
+        let report_backup = run_preflight(&MigrationRequest {
+            app_name: "MyApp".to_string(),
+            source_path: src,
+            target_path: dst,
+            app_data_dir: app_data,
+            requires_admin: false,
+            options: test_options(),
+        });
+        assert!(!report_backup.passed);
+        assert!(report_backup
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::TargetAlreadyExists));
+        assert_eq!(
+            fs::read(backup.join("user_backup.txt")).unwrap(),
+            b"keep-backup"
+        );
     }
 }

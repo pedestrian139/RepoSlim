@@ -10,6 +10,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::rules::path_norm::has_reparse_ancestor;
 use crate::rules::{
     default_rules, is_blacklisted, is_symlink_or_reparse, match_directory_with_rules,
     strip_verbatim_prefix, to_fs_path, CleanRule,
@@ -193,6 +194,28 @@ pub(crate) fn verify_target_before_delete(
         ));
     }
 
+    match has_reparse_ancestor(&fs_path) {
+        Ok(true) => {
+            return Err((
+                display_path.clone(),
+                format!(
+                    "refusing to delete symlink/reparse point or path with reparse-point ancestor: {}",
+                    display_path.display()
+                ),
+            ));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            return Err((
+                display_path.clone(),
+                format!(
+                    "failed to inspect path ancestors for {}: {err}",
+                    display_path.display()
+                ),
+            ));
+        }
+    }
+
     let meta = std::fs::symlink_metadata(&fs_path).map_err(|err| {
         let msg = match err.kind() {
             ErrorKind::NotFound => format!("target does not exist: {}", display_path.display()),
@@ -252,6 +275,33 @@ pub(crate) fn verify_target_before_delete(
 
 fn execute_trash_delete(target: &VerifiedTarget) -> CleanItemResult {
     let estimated_bytes = measure_directory_size(&target.fs_path);
+    match has_reparse_ancestor(&target.fs_path) {
+        Ok(true) => {
+            return CleanItemResult {
+                path: target.display_path.clone(),
+                rule_id: Some(target.rule_id.to_string()),
+                success: false,
+                freed_bytes: 0,
+                error: Some(format!(
+                    "refusing to move path with symlink or reparse-point ancestor to trash: {}",
+                    target.display_path.display()
+                )),
+            };
+        }
+        Ok(false) => {}
+        Err(err) => {
+            return CleanItemResult {
+                path: target.display_path.clone(),
+                rule_id: Some(target.rule_id.to_string()),
+                success: false,
+                freed_bytes: 0,
+                error: Some(format!(
+                    "failed to re-verify path ancestors before trash delete {}: {err}",
+                    target.display_path.display()
+                )),
+            };
+        }
+    }
     let trash_path = prepare_trash_path(&target.fs_path);
 
     match trash::delete(&trash_path) {

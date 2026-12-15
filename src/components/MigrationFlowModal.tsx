@@ -77,6 +77,7 @@ export function MigrationFlowModal({
 }: Props) {
   const isMigrate = target.mode === 'migrate';
   const sourcePath = isMigrate ? target.candidate.sourcePath : target.entry.record.sourcePath;
+  const lockCheckPath = isMigrate ? target.candidate.sourcePath : target.entry.record.targetPath;
   const appName = isMigrate ? target.candidate.name : target.entry.record.appName;
   const requiresAdmin = isMigrate
     ? target.candidate.requiresAdmin || isAdminProtectedPath(target.candidate.sourcePath)
@@ -338,7 +339,7 @@ export function MigrationFlowModal({
     setCheckingLocks(true);
     setLockError(null);
     try {
-      const found = await checkMigrationLocks(sourcePath);
+      const found = await checkMigrationLocks(lockCheckPath);
       if (disposedRef.current) return;
       if (found.length === 0 && proceedIfClear) {
         handedOffToExecution = true;
@@ -442,7 +443,9 @@ export function MigrationFlowModal({
   }
 
   async function handleCancelActive() {
-    if (!running || cancellingRef.current || progress?.phase !== 'copying') return;
+    const isCancellablePhase =
+      progress?.phase === 'copying' || progress?.phase === 'restoring';
+    if (!running || cancellingRef.current || !isCancellablePhase) return;
     cancellingRef.current = true;
     setCancelling(true);
     try {
@@ -475,7 +478,10 @@ export function MigrationFlowModal({
       ? Math.min(100, Math.round((progressCopiedBytes / progressTotalBytes) * 100))
       : 0;
   const inAtomicCritical = progress !== null && isAtomicCriticalPhase(progress.phase);
-  const canCancelCopy = running && progress?.phase === 'copying' && !cancelling;
+  const canCancelCopy =
+    running &&
+    (progress?.phase === 'copying' || progress?.phase === 'restoring') &&
+    !cancelling;
 
   return (
     <div
@@ -960,7 +966,7 @@ export function MigrationFlowModal({
                   onClick={() => void handleCancelActive()}
                 >
                   {cancelling && <LoaderCircle size={14} className="animate-spin" />}
-                  {cancelling ? '正在取消…' : '取消迁移'}
+                  {cancelling ? '正在取消…' : isMigrate ? '取消迁移' : '取消回迁'}
                 </button>
               ) : (
                 <button type="button" className="rs-btn rs-btn-primary" onClick={onClose}>

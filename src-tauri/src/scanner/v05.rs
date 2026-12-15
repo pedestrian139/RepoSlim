@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::ignored::is_project_ignored;
 use crate::models::{ProjectGroup, ScanResult, SlimItem};
+use crate::rules::path_norm::has_reparse_ancestor;
 use crate::rules::{
     is_blacklisted, is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path, Ecosystem,
 };
@@ -200,15 +201,23 @@ pub fn scan_workspace_with_cache_and_ignored(
 ) -> Result<(ScanResult, HashMap<String, CachedSlimTarget>), ScanError> {
     let started = Instant::now();
 
-    // Top-level defense-in-depth: inspect workspace_path itself (without trailing separator)
-    // using `symlink_metadata` so a migrated NTFS junction or symlink root is never traversed.
+    // Top-level defense-in-depth: inspect workspace_path and every existing ancestor from the
+    // volume root using `symlink_metadata` so an NTFS junction/symlink at or above workspace_path
+    // (e.g. `D:\Link\Project`) is never traversed.
     let ws_trimmed = scanner::strip_trailing_separators(workspace_path);
     let ws_fs = to_fs_path(&ws_trimmed);
-    if let Ok(meta) = std::fs::symlink_metadata(&ws_fs) {
-        if is_symlink_or_reparse(&meta) {
+    match has_reparse_ancestor(&ws_fs) {
+        Ok(true) => {
             return Err(ScanError::SymlinkRoot(
                 strip_verbatim_prefix(&ws_fs).display().to_string(),
             ));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            return Err(ScanError::Io(format!(
+                "{}: {err}",
+                strip_verbatim_prefix(&ws_fs).display()
+            )));
         }
     }
 
@@ -1178,5 +1187,37 @@ mod tests {
         ));
 
         let _ = fs::remove_dir(&sub_junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v05_scan_blocks_workspace_beneath_ancestor_junction() {
+        let tmp = TempDir::new().unwrap();
+        let real_container = tmp.path().join("real_container");
+        let real_project = real_container.join("Project");
+        write_bytes(
+            &real_project.join("package.json"),
+            br#"{"name":"linked-project"}"#,
+        );
+        write_bytes(
+            &real_project.join("node_modules/pkg/index.js"),
+            &[b'z'; 1024],
+        );
+
+        let link_dir = tmp.path().join("Link");
+        create_dir_link(&real_container, &link_dir);
+
+        // Scanning `...\Link\Project` where `Link` is a junction ancestor must be blocked.
+        let via_ancestor_link = link_dir.join("Project");
+        assert!(matches!(
+            scan_workspace(&via_ancestor_link),
+            Err(ScanError::SymlinkRoot(_))
+        ));
+        assert!(matches!(
+            scanner::scan_directory(&via_ancestor_link),
+            Err(ScanError::SymlinkRoot(_))
+        ));
+
+        let _ = fs::remove_dir(&link_dir);
     }
 }

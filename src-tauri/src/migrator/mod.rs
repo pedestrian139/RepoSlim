@@ -403,12 +403,13 @@ pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub(crate) fn strip_nt_and_verbatim_prefix_str(raw: &str) -> String {
     let mut s = raw;
     loop {
-        if s.len() >= 8
-            && (s[..8].eq_ignore_ascii_case(r"\\?\unc\")
-                || s[..8].eq_ignore_ascii_case(r"\??\unc\")
-                || s[..8].eq_ignore_ascii_case(r"\\.\unc\"))
-        {
-            return format!(r"\\{}", &s[8..]);
+        if let Some(head) = s.as_bytes().get(..8) {
+            if head.eq_ignore_ascii_case(br"\\?\unc\")
+                || head.eq_ignore_ascii_case(br"\??\unc\")
+                || head.eq_ignore_ascii_case(br"\\.\unc\")
+            {
+                return format!(r"\\{}", &s[8..]);
+            }
         }
         if let Some(rest) = s.strip_prefix(r"\\?\") {
             s = rest;
@@ -908,5 +909,36 @@ mod path_norm_tests {
     fn normalizes_junction_paths_with_slashes_and_dot_segments() {
         let normalized = normalize_windows_junction_path(Path::new(r"\??\D:/Moved/tmp/../App"));
         assert_eq!(normalized.to_string_lossy(), r"D:\Moved\App");
+    }
+
+    #[test]
+    fn strips_nt_and_verbatim_prefixes_with_multibyte_utf8_paths_without_panic() {
+        // Byte offset 8 lands inside multi-byte CJK characters; must never panic.
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"D:\中文软件"),
+            r"D:\中文软件"
+        );
+        assert_eq!(
+            clean_display_path(Path::new(r"D:\中文软件")),
+            r"D:\中文软件"
+        );
+        let _ = normalize_comparable_path(Path::new(r"D:\中文软件"));
+
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\\?\UNC\server\中文"),
+            r"\\server\中文"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\??\UNC\server\中文"),
+            r"\\server\中文"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\\.\unc\server\中文"),
+            r"\\server\中文"
+        );
+        assert_eq!(
+            strip_nt_and_verbatim_prefix_str(r"\\?\D:\中文软件\数据"),
+            r"D:\中文软件\数据"
+        );
     }
 }
