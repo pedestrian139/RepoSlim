@@ -1,15 +1,11 @@
-import { HardDrive, ScrollText, Settings } from 'lucide-react';
+import { FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
 
-export type ViewKey = 'scan' | 'logs' | 'settings';
-
-const NAV = [
-  { key: 'scan', label: '扫描清理', Icon: HardDrive },
-  { key: 'logs', label: '清理日志', Icon: ScrollText },
-] as const;
+export type ViewKey = 'scan' | 'migrator' | 'logs' | 'settings';
 
 type Props = {
   view: ViewKey;
   isMac: boolean;
+  showMigrator: boolean;
   onNavigate: (view: ViewKey) => void;
 };
 
@@ -24,7 +20,13 @@ function Brand() {
   );
 }
 
-export function Sidebar({ view, isMac, onNavigate }: Props) {
+export function Sidebar({ view, isMac, showMigrator, onNavigate }: Props) {
+  const navItems = [
+    { key: 'scan' as const, label: '扫描清理', Icon: HardDrive },
+    ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
+    { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
+  ];
+
   return (
     <aside className={`rs-sidebar flex shrink-0 flex-col pb-3 ${isMac ? 'w-[220px]' : 'w-56'}`}>
       {/* macOS: empty strip is the traffic-light safe area; Windows: brand sits in the caption row. */}
@@ -38,7 +40,7 @@ export function Sidebar({ view, isMac, onNavigate }: Props) {
       )}
 
       <nav className={`mt-2 flex flex-col px-3 ${isMac ? 'gap-[5px]' : 'gap-0.5'}`} aria-label="主导航">
-        {NAV.map(({ key, label, Icon }) => (
+        {navItems.map(({ key, label, Icon }) => (
           <button
             key={key}
             type="button"

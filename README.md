@@ -24,11 +24,11 @@
 
 无需配置环境，前往 [**GitHub Releases**](https://github.com/pedestrian139/RepoSlim/releases) 的 **Assets** 区域按系统下载即可：
 
-| 系统 | 推荐文件 | 体积 | 适用场景 |
-| :--- | :--- | :--- | :--- |
-| **Windows（安装版）** | `RepoSlim_0.5.0_x64-setup.exe` | ~2.2 MB | 标准安装向导，自动创建快捷方式与卸载入口 |
-| **Windows（绿色版）** | `RepoSlim_v0.5.0-beta.1_x64_portable.exe` | ~10.0 MB | 单文件免安装，双击直接运行 |
-| **macOS（通用版）** | `RepoSlim_0.5.0_universal.dmg` | ~7.4 MB | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
+| 系统 | 推荐文件 | 适用场景 |
+| :--- | :--- | :--- |
+| **Windows（安装版）** | `RepoSlim_0.6.0_x64-setup.exe` | 标准安装向导，自动创建快捷方式与卸载入口 |
+| **Windows（绿色版）** | `RepoSlim_v0.6.0_x64_portable.exe` | 单文件免安装，双击直接运行 |
+| **macOS（通用版）** | `RepoSlim_0.6.0_universal.dmg` | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
 
 <details>
 <summary>💡 首次启动弹出「未知发布者 / 无法验证开发者」提示？（点此展开解决方法）</summary>
@@ -61,11 +61,15 @@
 
 清理工具的核心门槛不在于“删得快”，而在于**零误报、防穿透、不破坏可用产物与过程可追溯**。RepoSlim 在引擎层做了以下针对性设计：
 
-### 1. 项目聚合与真实源码活跃度算法
+### 1. 15 大技术栈 T1 清理规则与 IDE 矢量图标 UI
+- **40 条强锚点规则**：覆盖 Node.js/前端、Rust、Python、Java（Gradle/Maven）、C/C++（CMake）、C#/.NET、Swift、Zig、Scala、Elixir、Flutter、Unity、Godot、Unreal 等 15 大技术栈，仅在同级或约定位置存在合法项目锚点时命中，杜绝仅凭文件夹名误删。
+- **紧凑技术栈胶囊**：项目卡片采用 Antigravity 风格紧凑 IDE 矢量图标胶囊展示技术栈与产物类别，信息密度高且视觉克制。
+
+### 2. 项目聚合与真实源码活跃度算法
 - **防越界向上溯源 (`ProjectGroup`)**：对每个命中的构建目录向上追溯所属项目根路径，**严格锁定溯源边界不超过用户传入的 `workspace_path`**——优先匹配最近的 `.git` 目录，无 `.git` 时回退至工作区内包含项目锚点文件的最外层目录，将混合仓库（如 Tauri 根目录 `node_modules` + `src-tauri/target`）自动归并至同一张卡片。
 - **抗干扰活跃度统计 (`sourceActiveDays`)**：计算项目活跃天数时跳过 `.git`、`target`、`node_modules`、`dist`、`build`、`.next`、`.venv` 等生成目录与隐藏缓存，不跟随符号链接，仅取真实源码文件的最新 `mtime`，避免构建或索引行为刷新项目活跃时间。
 
-### 2. 纵深安全边界
+### 3. 纵深安全边界
 | 防御维度 | 实现方式 |
 | :--- | :--- |
 | **T1 强锚点校验** | 仅当同级目录存在对应项目锚点（如 `package.json`、`Cargo.toml`、`pyproject.toml` / `pyvenv.cfg` 等）时才识别为合法目标，无锚点同名目录零误报。 |
@@ -74,15 +78,28 @@
 | **系统禁区与权限容错** | 内置系统核心目录与磁盘根目录黑名单；Windows 下兼容长路径与只读文件属性剥离；单个条目因进程占用失败时记录至 `failedItems`，不中断批量清理流程。 |
 | **强制 Dry-Run 与回收站默认** | 默认采用系统回收站模式；无论回收站或彻底删除，UI 层均强制经过 Dry-Run 确认弹窗并锁定并发重复提交。 |
 
-### 3. Rust `target/release` 细粒度保护 (`keepRustRelease`)
+### 4. Windows 专属「软件搬家」独立模块
+- **双端职责边界**：Windows 端在侧边栏提供独立的「软件搬家」入口，用于将占用 C 盘的大型应用目录无损迁移至其他分区；macOS 端保持专注代码构建产物清理。
+- **双区隔离与安全门禁**：划分为「常用软件」与「高阶迁移（开发者大户 / 已安装 Win32 / 自定义绿色软件目录）」两个区域；进入高阶迁移前需通过三项勾选安全门禁确认。
+- **5 层安全防线**：
+  1. **静态红线预检**：拦截系统目录、公共容器、重解析点（Symlink/Junction）、云盘占位符、虚拟磁盘、Windows 服务关联目录及强沙盒浏览器数据目录。
+  2. **进程占用检测与温和关闭**：基于 Windows Restart Manager 识别锁文件进程，支持两段式温和关闭后再执行迁移。
+  3. **WAL 原子事务与崩溃恢复**：全流程写入预写日志（WAL）状态机，异常中断后启动自检并引导恢复或回滚。
+  4. **NTFS Junction 无损跨盘迁移与一键回迁**：跨分区复制并校验完成后，在原路径建立 NTFS Junction 保持应用透明可用，支持随时一键回迁还原。
+  5. **按需 UAC 提权与 ACL 收紧**：主进程始终以普通权限运行；仅在涉及受保护目录（如 `Program Files`）时通过单二进制自拉起按需 UAC 提权通道完成受控操作并收紧目标目录 ACL，全程零外部壳命令。
+
+### 5. 结构化错误码与设置页速查
+- 后端扫描、迁移与提权链路统一返回结构化错误码（`RS-MIG-*` / `RS-UAC-*` / `RS-SCN-*`），前端提供友好中文提示与可折叠技术详情，并在「设置 → 数据与关于」内置完整错误码速查表，便于快速定位问题。
+
+### 6. Rust `target/release` 细粒度保护 (`keepRustRelease`)
 - 扫描阶段检测 Rust `target/` 下是否存在非软链的 `release` 子目录（`hasRustRelease`）。
 - 开启保护后清理 `target/` 时，**不删除 `target` 根目录**，而是遍历其直接子项，跳过 `release`（Windows 下大小写不敏感匹配），仅清理 `debug`、`incremental`、`doc` 等中间产物，保住耗时的 Release 编译成果。
 
-### 4. 原子化本地审计日志
+### 7. 原子化本地审计日志
 - 每次清理按项目汇总生成 `AuditLogEntry`（记录状态 `success / partial / failed`、释放字节数、Unix 毫秒时间戳及明细），写入系统 AppData 目录下的 `audit_logs.json`。
 - 采用**同目录临时文件写入 + `rename` 覆盖**的原子策略，防止异常中断写坏 JSON；自动按时间倒序截断保留最新 **200 条**，且日志 I/O 异常仅输出警告，不阻塞或覆盖清理主流程。
 
-### 5. 双端原生适配与性能取舍
+### 8. 双端原生适配与性能取舍
 - 启动时调用 `get_runtime_os` 在 `<html>` 挂载 `data-os="windows" | "macos"`，90% 组件共用 + 10% CSS 令牌差异：
   - **Windows (Fluent 2)**：采用纯色多层层级（主动规避在 Win10 下易引发拖窗掉帧的 Acrylic 模糊），启动钩子切换无边框沉浸顶栏并绘制原生比例控制键。
   - **macOS (Apple HIG)**：采用 `titleBarStyle: "Overlay"` 保留原生圆角与红黄绿交通灯，融合半透明质感侧边栏与胶囊选中态。
@@ -128,22 +145,30 @@ npm install
 # 2. 启动桌面开发模式（热重载）
 npm run tauri dev
 
-# 3. 运行 Rust 后端单元测试与安全边界测试（含项目聚合、活跃度隔离、release 保护、防软链穿透、审计截断等 37 项用例）
-cargo test --manifest-path src-tauri/Cargo.toml
+# 3. 运行前端核心逻辑单元测试（Vitest）
+npm test
 
 # 4. 前端类型检查与生产构建
 npm run build
 
-# 5. 构建本地安装包
+# 5. Rust Clippy 零告警静态检查
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# 6. 运行 Rust 后端单元测试与安全边界测试
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 7. 构建本地安装包
 npm run tauri build
 ```
 
+> CI 门禁：项目已配置 Windows / macOS 双端 GitHub Actions 工作流，每次提交自动运行 Vitest 前端单测、前端构建、Clippy `-D warnings` 零告警检查及 Rust 全量测试。
+
 ---
 
-## 🗺️ 反馈与贡献
+## 🗺️ 更新日志与贡献
 
-目前为 `v0.5 Beta` 公开测试阶段，欢迎提 [**Issue**](https://github.com/pedestrian139/RepoSlim/issues) 或 PR：
-- 补充更多语言/框架的 T1 强锚点清理规则（如 Java/Gradle、Go、Unity、C/C++ CMake、.NET 等）
-- 复杂工作区结构（Monorepo、Git Submodule、特殊符号链接）的边界问题反馈
+完整版本变更记录请查阅 [CHANGELOG.md](CHANGELOG.md)。欢迎提 [**Issue**](https://github.com/pedestrian139/RepoSlim/issues) 或 PR：
+- 补充更多语言/框架的 T1 强锚点清理规则
+- 复杂工作区结构（Monorepo、Git Submodule、特殊符号链接）及 Windows 软件搬家边界场景反馈
 
 如果 RepoSlim 帮你省下了几十 GB 空间或给你带来了工程参考，欢迎点个 **Star ⭐** 支持！

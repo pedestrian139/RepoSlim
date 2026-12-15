@@ -1,6 +1,6 @@
 [package]
 name = "reposlim"
-version = "0.5.0-beta.1"
+version = "0.6.0"
 description = "Cross-platform developer disk cleaner"
 authors = ["RepoSlim Contributors"]
 edition = "2021"
@@ -22,3 +22,19 @@ tauri-plugin-dialog = "2.9.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+junction = "1"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_RestartManager",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { LoaderCircle, Shield, X } from 'lucide-react';
 import { AuditLogsView } from './components/AuditLogsView';
 import {
   DEFAULT_TOAST_DURATION,
@@ -6,10 +8,13 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { MigratorView, type MigratorTab } from './components/MigratorView';
+import { Notice } from './components/Notice';
 import { ScanView } from './components/ScanView';
 import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { Sidebar, type ViewKey } from './components/Sidebar';
 import { Titlebar, useWindowMaximized } from './components/Titlebar';
+import { stripExtendedPrefix, toErrorMessage } from './lib/format';
 import {
   clearPathHistory,
   loadPathHistory,
@@ -17,6 +22,7 @@ import {
   removeHistoryItem,
   savePathHistory,
 } from './lib/pathHistory';
+import { formatJournalRecoveryMessage } from './lib/migrator';
 import {
   loadSettings,
   resetSettings,
@@ -26,12 +32,22 @@ import {
   type AppSettings,
 } from './lib/settings';
 import {
+  checkAndRecoverMigrationJournal,
   getIgnoredProjects,
   getRuntimeOS,
   ignoreProjects,
+  isUserCancelledUacError,
+  listMigratedRecords,
+  onWindowCloseRequested,
+  recoverAdminMigrationJournal,
   restoreIgnoredProjects,
 } from './lib/tauri';
-import type { IgnoreProjectInput, IgnoredProjectEntry, RuntimeOS } from './types/contract';
+import type {
+  IgnoreProjectInput,
+  IgnoredProjectEntry,
+  JournalRecoveryReport,
+  RuntimeOS,
+} from './types/contract';
 
 const DARK_QUERY = '(prefers-color-scheme: dark)';
 const LEGACY_LAST_PATH_KEY = 'reposlim.lastPath';
@@ -40,8 +56,12 @@ export default function App() {
   const [os, setOs] = useState<RuntimeOS>(() =>
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? 'macos' : 'windows',
   );
+  const [osResolved, setOsResolved] = useState(false);
   const [view, setView] = useState<ViewKey>('scan');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
+  const [migratorMounted, setMigratorMounted] = useState(false);
+  const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [pathHistory, setPathHistory] = useState<string[]>(() => loadPathHistory());
   const [ignoredProjects, setIgnoredProjects] = useState<IgnoredProjectEntry[]>([]);
@@ -50,17 +70,33 @@ export default function App() {
   );
   const [logsVersion, setLogsVersion] = useState(0);
   const [toast, setToast] = useState<ToastItem | null>(null);
+  const [adminRecoveryReport, setAdminRecoveryReport] = useState<JournalRecoveryReport | null>(
+    null,
+  );
+  const [adminRecovering, setAdminRecovering] = useState(false);
+  const [adminRecoveryError, setAdminRecoveryError] = useState<string | null>(null);
   const nextToastId = useRef(1);
+  const startupMigrationChecked = useRef(false);
+  const adminRecoveringRef = useRef(false);
   const maximized = useWindowMaximized();
 
   const theme = resolveEffectiveTheme(settings.themeMode, prefersDark);
 
   useEffect(() => {
+    let alive = true;
     getRuntimeOS()
-      .then((o) => setOs(o === 'macos' || o === 'linux' ? o : 'windows'))
+      .then((o) => {
+        if (alive) setOs(o === 'macos' || o === 'linux' ? o : 'windows');
+      })
       .catch(() => {
-        /* not running inside Tauri: keep windows fallback */
+        /* not running inside Tauri: keep fallback */
+      })
+      .finally(() => {
+        if (alive) setOsResolved(true);
       });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -162,14 +198,141 @@ export default function App() {
     setToast((prev) => (prev && prev.id === id ? null : prev));
   }, []);
 
+  const refreshMigratedCount = useCallback(async () => {
+    if (os !== 'windows') return;
+    try {
+      const entries = await listMigratedRecords();
+      setMigratedCount(entries.length);
+    } catch {
+      /* ignore background count refresh failure */
+    }
+  }, [os]);
+
+  const openMigratedList = useCallback(() => {
+    if (os !== 'windows') return;
+    setMigratorTab('migrated');
+    setMigratorMounted(true);
+    setView('migrator');
+  }, [os]);
+
   const isWindows = os === 'windows';
+
+  useEffect(() => {
+    if (!isWindows && view === 'migrator') {
+      setView('scan');
+    } else if (isWindows && view === 'migrator' && !migratorMounted) {
+      setMigratorMounted(true);
+    }
+  }, [isWindows, view, migratorMounted]);
+
+  useEffect(() => {
+    if (!osResolved || !isWindows || startupMigrationChecked.current) return;
+    startupMigrationChecked.current = true;
+    let alive = true;
+    (async () => {
+      try {
+        const report = await checkAndRecoverMigrationJournal();
+        if (alive && report) {
+          if (report.needsAdminRecovery) {
+            setAdminRecoveryError(null);
+            setAdminRecoveryReport(report);
+          } else {
+            notify({
+              type: 'warning',
+              message: formatJournalRecoveryMessage(report),
+            });
+          }
+        }
+      } catch {
+        /* silent startup journal check failure */
+      }
+      try {
+        const entries = await listMigratedRecords();
+        if (alive) setMigratedCount(entries.length);
+      } catch {
+        /* silent startup count failure */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [osResolved, isWindows, notify]);
+
+  useEffect(() => {
+    if (!adminRecovering) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    onWindowCloseRequested((event) => {
+      event.preventDefault();
+      notify({
+        type: 'warning',
+        message: '正在执行安全迁移/恢复操作，请等待当前阶段完成',
+      });
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        /* ignore close-guard registration failure outside Tauri */
+      });
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, [adminRecovering, notify]);
+
+  useEffect(() => {
+    if (!adminRecoveryReport) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !adminRecovering) {
+        setAdminRecoveryReport(null);
+        setAdminRecoveryError(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [adminRecoveryReport, adminRecovering]);
+
+  const handleConfirmAdminRecovery = useCallback(async () => {
+    if (adminRecoveringRef.current) return;
+    adminRecoveringRef.current = true;
+    setAdminRecovering(true);
+    setAdminRecoveryError(null);
+    try {
+      const recovered = await recoverAdminMigrationJournal();
+      setAdminRecoveryReport(null);
+      notify({
+        type: 'success',
+        message: formatJournalRecoveryMessage(recovered),
+      });
+      await refreshMigratedCount();
+    } catch (e) {
+      const msg = toErrorMessage(e);
+      if (isUserCancelledUacError(msg)) {
+        notify({ type: 'info', message: '已取消管理员授权' });
+      } else {
+        setAdminRecoveryError(msg);
+      }
+    } finally {
+      adminRecoveringRef.current = false;
+      setAdminRecovering(false);
+    }
+  }, [notify, refreshMigratedCount]);
+
   // Undecorated Windows window: hairline edge keeps dark UI from melting into dark wallpapers.
   const framed = isWindows && !maximized;
 
   return (
     <div className={`flex h-screen overflow-hidden bg-app text-fg ${framed ? 'rs-frame-border' : ''}`}>
       <DynamicIslandToast toast={toast} onDismiss={handleDismissToast} />
-      <Sidebar view={view} isMac={os === 'macos'} onNavigate={setView} />
+      <Sidebar view={view} isMac={os === 'macos'} showMigrator={isWindows} onNavigate={setView} />
       <main className="flex min-w-0 flex-1 flex-col">
         <Titlebar showControls={isWindows} maximized={maximized} />
         <div className="min-h-0 flex-1">
@@ -188,6 +351,20 @@ export default function App() {
               onNotify={notify}
             />
           </div>
+          {isWindows && migratorMounted && (
+            <div className="h-full" hidden={view !== 'migrator'}>
+              <MigratorView
+                active={view === 'migrator'}
+                activeTab={migratorTab}
+                onTabChange={setMigratorTab}
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
+                migratedCount={migratedCount}
+                onMigratedCountChange={setMigratedCount}
+                onNotify={notify}
+              />
+            </div>
+          )}
           {view === 'logs' && <AuditLogsView refreshKey={logsVersion} onNotify={notify} />}
           {view === 'settings' && (
             <SettingsView
@@ -197,16 +374,116 @@ export default function App() {
               settings={settings}
               pathHistoryCount={pathHistory.length}
               ignoredProjects={ignoredProjects}
+              migratedCount={migratedCount}
               onUpdateSettings={handleUpdateSettings}
               onResetSettings={handleResetSettings}
               onClearPathHistory={handleClearHistory}
               onLogsCleared={() => setLogsVersion((v) => v + 1)}
               onRestoreIgnoredProjects={handleRestoreIgnoredProjects}
+              onOpenMigratedList={openMigratedList}
+              onRefreshMigratedCount={refreshMigratedCount}
               onNotify={notify}
             />
           )}
         </div>
       </main>
+
+      {adminRecoveryReport && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-6"
+          onClick={() => {
+            if (!adminRecovering) {
+              setAdminRecoveryReport(null);
+              setAdminRecoveryError(null);
+            }
+          }}
+        >
+          <div
+            className="rs-card flex w-full max-w-lg flex-col shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-recovery-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="flex items-start gap-3 border-b border-line px-5 py-4">
+              <div className="min-w-0 flex-1">
+                <h2 id="admin-recovery-title" className="text-base font-semibold">
+                  检测到未完成的系统目录迁移
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  检测到上次系统受保护目录的迁移未完成，您的原始数据仍保留在备份目录中。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rs-btn rs-btn-ghost rs-btn-sm px-1.5"
+                aria-label="关闭"
+                disabled={adminRecovering}
+                onClick={() => {
+                  setAdminRecoveryReport(null);
+                  setAdminRecoveryError(null);
+                }}
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            <div className="flex flex-col gap-3 px-5 py-4 text-xs">
+              {adminRecoveryReport.pendingSourcePath && (
+                <div className="rounded-card border border-line px-4 py-3">
+                  <div className="font-medium text-muted">受影响的系统目录</div>
+                  <div
+                    className="mt-1 truncate font-mono text-fg"
+                    title={stripExtendedPrefix(adminRecoveryReport.pendingSourcePath)}
+                  >
+                    {stripExtendedPrefix(adminRecoveryReport.pendingSourcePath)}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-start gap-2.5 rounded-card border border-line bg-hover/40 px-4 py-2.5 text-muted">
+                <Shield size={14} className="mt-0.5 shrink-0 text-accent" />
+                <span>
+                  点击下方按钮将弹出一次 Windows UAC 确认框，自动回滚或补齐残留迁移事务；RepoSlim 主程序不会常驻管理员权限。
+                </span>
+              </div>
+
+              {adminRecoveryError && (
+                <Notice tone="danger" title="自动恢复失败">
+                  {adminRecoveryError}
+                </Notice>
+              )}
+            </div>
+
+            <footer className="flex justify-end gap-2 border-t border-line px-5 py-3">
+              <button
+                type="button"
+                className="rs-btn"
+                disabled={adminRecovering}
+                onClick={() => {
+                  setAdminRecoveryReport(null);
+                  setAdminRecoveryError(null);
+                }}
+              >
+                稍后处理
+              </button>
+              <button
+                type="button"
+                className="rs-btn rs-btn-primary"
+                disabled={adminRecovering}
+                onClick={() => void handleConfirmAdminRecovery()}
+              >
+                {adminRecovering ? (
+                  <LoaderCircle size={14} className="animate-spin" />
+                ) : (
+                  <Shield size={14} />
+                )}
+                {adminRecovering ? '正在恢复…' : '使用管理员权限自动恢复'}
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

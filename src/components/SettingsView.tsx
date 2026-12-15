@@ -7,8 +7,10 @@ import {
   ExternalLink,
   EyeOff,
   FolderOpen,
+  FolderSync,
   Layers,
   LoaderCircle,
+  Lock,
   Monitor,
   Moon,
   RotateCcw,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react';
 import pkg from '../../package.json';
 import { formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
+import { formatJournalRecoveryMessage, normalizeWinPath } from '../lib/migrator';
 import {
   MAX_INACTIVE_DAYS,
   MIN_INACTIVE_DAYS,
@@ -29,7 +32,13 @@ import {
   type StartupPathBehavior,
   type ThemeMode,
 } from '../lib/settings';
-import { clearAuditLogs, getAuditLogs, openAppDataDir } from '../lib/tauri';
+import {
+  checkAndRecoverMigrationJournal,
+  clearAuditLogs,
+  getAuditLogs,
+  openAppDataDir,
+  pickDirectory,
+} from '../lib/tauri';
 import type { IgnoredProjectEntry, RuntimeOS } from '../types/contract';
 import { Checkbox } from './Checkbox';
 import type { ToastInput } from './DynamicIslandToast';
@@ -61,11 +70,14 @@ type Props = {
   settings: AppSettings;
   pathHistoryCount: number;
   ignoredProjects: IgnoredProjectEntry[];
+  migratedCount: number;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onResetSettings: () => void;
   onClearPathHistory: () => void;
   onLogsCleared: () => void;
   onRestoreIgnoredProjects: (paths: string[]) => Promise<IgnoredProjectEntry[]>;
+  onOpenMigratedList: () => void;
+  onRefreshMigratedCount: () => Promise<void>;
   onNotify: (input: ToastInput) => void;
 };
 
@@ -76,14 +88,18 @@ export function SettingsView({
   settings,
   pathHistoryCount,
   ignoredProjects,
+  migratedCount,
   onUpdateSettings,
   onResetSettings,
   onClearPathHistory,
   onLogsCleared,
   onRestoreIgnoredProjects,
+  onOpenMigratedList,
+  onRefreshMigratedCount,
   onNotify,
 }: Props) {
   const tab = activeTab;
+  const isWindows = os === 'windows';
 
   const [daysInput, setDaysInput] = useState(() => String(settings.inactiveDaysThreshold));
   const [auditCount, setAuditCount] = useState<number | null>(null);
@@ -97,6 +113,8 @@ export function SettingsView({
   const [ignoreQuery, setIgnoreQuery] = useState('');
   const [restoring, setRestoring] = useState(false);
   const [restoringSinglePath, setRestoringSinglePath] = useState<string | null>(null);
+  const [pickingMigrationRoot, setPickingMigrationRoot] = useState(false);
+  const [checkingJournal, setCheckingJournal] = useState(false);
 
   useEffect(() => {
     setDaysInput(String(settings.inactiveDaysThreshold));
@@ -232,8 +250,72 @@ export function SettingsView({
     setConfirmReset(false);
     onNotify({
       type: 'success',
-      message: '已恢复默认设置，已忽略项目与清理日志均已保留',
+      message: '已恢复默认设置，已迁移账本、忽略清单与清理日志均已保留',
     });
+  }
+
+  async function handlePickDefaultMigrationRoot() {
+    if (pickingMigrationRoot) return;
+    setPickingMigrationRoot(true);
+    try {
+      const picked = await pickDirectory({
+        title: '选择默认软件搬家存放目录',
+        defaultPath: settings.defaultMigrationRoot || undefined,
+      });
+      if (!picked) return;
+      const normalized = normalizeWinPath(picked);
+      onUpdateSettings({ defaultMigrationRoot: normalized });
+      onNotify({ type: 'success', message: `已设置默认搬家目录：${normalized}` });
+    } catch (e) {
+      onNotify({ type: 'error', message: `选择搬家目录失败：${toErrorMessage(e)}` });
+    } finally {
+      setPickingMigrationRoot(false);
+    }
+  }
+
+  function handleResetDefaultMigrationRoot() {
+    if (!settings.defaultMigrationRoot) return;
+    onUpdateSettings({ defaultMigrationRoot: '' });
+    onNotify({
+      type: 'success',
+      message: '已恢复为自动派生目标盘下的 RepoSlim-Moved',
+    });
+  }
+
+  function handleRelockAdvancedMigration() {
+    if (!settings.advancedMigrationAccepted) return;
+    onUpdateSettings({ advancedMigrationAccepted: false });
+    onNotify({
+      type: 'success',
+      message: '已重新锁定高阶迁移，下次进入需重新确认安全条款',
+    });
+  }
+
+  async function handleCheckMigrationJournal() {
+    if (checkingJournal) return;
+    setCheckingJournal(true);
+    try {
+      const report = await checkAndRecoverMigrationJournal();
+      if (report) {
+        onNotify({
+          type: 'warning',
+          message: formatJournalRecoveryMessage(report),
+        });
+        await onRefreshMigratedCount();
+      } else {
+        onNotify({
+          type: 'success',
+          message: '事务日志检查完成，未发现残留的未完成迁移事务',
+        });
+      }
+    } catch (e) {
+      onNotify({
+        type: 'error',
+        message: `检查残留事务失败：${toErrorMessage(e)}`,
+      });
+    } finally {
+      setCheckingJournal(false);
+    }
   }
 
   async function handleCopyUrl(key: 'repo' | 'releases', url: string) {
@@ -460,13 +542,97 @@ export function SettingsView({
       )}
 
       {tab === 'rules' && (
-        <RulesView
-          embedded
-          defaultCleanMode={settings.defaultCleanMode}
-          onDefaultCleanModeChange={(defaultCleanMode) => onUpdateSettings({ defaultCleanMode })}
-          keepRustRelease={settings.keepRustRelease}
-          onKeepRustReleaseChange={(keepRustRelease) => onUpdateSettings({ keepRustRelease })}
-        />
+        <div className="flex flex-col gap-5">
+          <RulesView
+            embedded
+            defaultCleanMode={settings.defaultCleanMode}
+            onDefaultCleanModeChange={(defaultCleanMode) => onUpdateSettings({ defaultCleanMode })}
+            keepRustRelease={settings.keepRustRelease}
+            onKeepRustReleaseChange={(keepRustRelease) => onUpdateSettings({ keepRustRelease })}
+          />
+
+          {isWindows && (
+            <section className="rs-card divide-y divide-line overflow-hidden">
+              <div className="flex items-center gap-2 px-5 py-3.5">
+                <FolderSync size={16} className="text-accent" />
+                <h2 className="text-sm font-semibold">软件搬家设置</h2>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium">默认搬家存放目录</div>
+                  <div className="mt-0.5 text-xs text-muted">
+                    {settings.defaultMigrationRoot ? (
+                      <span
+                        className="block truncate font-mono text-fg"
+                        title={stripExtendedPrefix(settings.defaultMigrationRoot)}
+                      >
+                        {stripExtendedPrefix(settings.defaultMigrationRoot)}
+                      </span>
+                    ) : (
+                      <>
+                        自动使用目标盘根目录下的 <code className="font-mono text-fg">RepoSlim-Moved</code>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm"
+                    disabled={pickingMigrationRoot}
+                    onClick={() => void handlePickDefaultMigrationRoot()}
+                  >
+                    {pickingMigrationRoot ? (
+                      <LoaderCircle size={13} className="animate-spin" />
+                    ) : (
+                      <FolderOpen size={13} />
+                    )}
+                    选择目录
+                  </button>
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm"
+                    disabled={!settings.defaultMigrationRoot}
+                    onClick={handleResetDefaultMigrationRoot}
+                  >
+                    恢复默认
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">高阶迁移安全闸门</span>
+                    <span
+                      className={`rs-pill ${
+                        settings.advancedMigrationAccepted
+                          ? 'bg-success/15 text-success'
+                          : 'bg-hover text-muted'
+                      }`}
+                    >
+                      {settings.advancedMigrationAccepted ? '已解锁' : '已锁定'}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-xs text-muted">
+                    控制是否允许直接进入「软件搬家 → 高阶迁移」，重新锁定后下次进入需再次确认安全条款。
+                  </div>
+                </div>
+                {settings.advancedMigrationAccepted && (
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm shrink-0"
+                    onClick={handleRelockAdvancedMigration}
+                  >
+                    <Lock size={13} />
+                    重新锁定
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
       )}
 
       {tab === 'ignored' &&
@@ -617,6 +783,12 @@ export function SettingsView({
                 <div className="mt-0.5 text-xs text-muted">
                   存放本地清理审计日志（<code className="font-mono text-fg">audit_logs.json</code>）与永久忽略清单（
                   <code className="font-mono text-fg">ignored_projects.json</code>）
+                  {isWindows && (
+                    <>
+                      ，以及软件搬家账本（<code className="font-mono text-fg">migrations.json</code>）与事务日志（
+                      <code className="font-mono text-fg">migration_journal.json</code>）
+                    </>
+                  )}
                 </div>
               </div>
               <button
@@ -677,12 +849,46 @@ export function SettingsView({
               </div>
             </div>
 
+            {isWindows && (
+              <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium">软件搬家账本与事务自检</div>
+                  <div className="mt-0.5 text-xs text-muted tabular-nums">
+                    当前共有 <span className="font-medium text-fg">{migratedCount}</span> 条已迁移记录，可跳转查看或手动排查异常退出残留事务。
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm"
+                    onClick={onOpenMigratedList}
+                  >
+                    <FolderSync size={13} />
+                    前往已迁移
+                  </button>
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm"
+                    disabled={checkingJournal}
+                    onClick={() => void handleCheckMigrationJournal()}
+                  >
+                    {checkingJournal ? (
+                      <LoaderCircle size={13} className="animate-spin" />
+                    ) : (
+                      <ShieldCheck size={13} />
+                    )}
+                    检查残留事务
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-col gap-3 px-5 py-4">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <div className="font-medium">重置默认设置</div>
                   <div className="mt-0.5 text-xs text-muted">
-                    恢复主题、未活跃阈值、启动行为、默认视图与默认清理模式为出厂配置。不会清除已忽略项目与清理日志。
+                    恢复主题、未活跃阈值、启动行为、默认视图与默认清理模式为出厂配置。不会删除已迁移账本、忽略清单与清理日志。
                   </div>
                 </div>
                 {!confirmReset ? (

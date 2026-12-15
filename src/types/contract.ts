@@ -177,6 +177,117 @@ export interface DirBrowseResult {
   truncated: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Software Migration (M2) Contracts
+// ---------------------------------------------------------------------------
+
+export type MigrationCategory = 'social' | 'userApp' | 'devCache' | 'systemApp' | 'custom';
+
+export type MigrationRiskLevel = 'safe' | 'caution' | 'blocked';
+
+export interface MigrationCandidate {
+  id: string;
+  name: string;
+  category: MigrationCategory;
+  sourcePath: string;
+  sizeBytes: number;
+  riskLevel: MigrationRiskLevel;
+  requiresAdmin: boolean;
+  alreadyMigrated: boolean;
+  blockReason: string | null;
+  warningNote: string | null;
+  suggestedTargetSubpath: string;
+}
+
+export interface DriveInfo {
+  driveLetter: string;
+  rootPath: string;
+  label: string;
+  filesystem: string;
+  totalBytes: number;
+  freeBytes: number;
+}
+
+export interface LockingProcess {
+  pid: number;
+  name: string;
+  exePath: string | null;
+  canClose: boolean;
+  blockReason: string | null;
+}
+
+export interface CloseProcessReport {
+  closedPids: number[];
+  stillRunning: LockingProcess[];
+  blocked: LockingProcess[];
+}
+
+export type MigrationPhase =
+  | 'preflight'
+  | 'copying'
+  | 'verifying'
+  | 'swapping'
+  | 'cleaning'
+  | 'restoring';
+
+export interface MigrationProgress {
+  phase: MigrationPhase;
+  copiedBytes: number;
+  totalBytes: number;
+  copiedFiles: number;
+  totalFiles: number;
+  currentFile: string;
+}
+
+export interface MigrationRequest {
+  appName: string;
+  sourcePath: string;
+  targetPath: string;
+  requiresAdmin?: boolean;
+  category?: MigrationCategory;
+}
+
+export interface MigrationRecord {
+  id: string;
+  appName: string;
+  sourcePath: string;
+  targetPath: string;
+  totalBytes: number;
+  totalFiles: number;
+  migratedAt: number;
+  requiresAdmin?: boolean;
+}
+
+export type MigrationHealthStatus =
+  | 'healthy'
+  | 'sourceJunctionMissing'
+  | 'targetMissing'
+  | 'targetMismatch';
+
+export interface MigrationHealthEntry {
+  record: MigrationRecord;
+  status: MigrationHealthStatus;
+  actualJunctionTarget: string | null;
+  detail: string;
+}
+
+export type JournalStage = 'copying' | 'verifying' | 'swapping' | 'cleaning';
+
+export type RecoveryAction =
+  | 'cleanedStaging'
+  | 'rolledBackSourceFromBackup'
+  | 'completedCleaningFromValidJunction'
+  | 'clearedStaleJournal';
+
+export interface JournalRecoveryReport {
+  txId: string;
+  foundStage: JournalStage;
+  action: RecoveryAction;
+  detail: string;
+  needsAdminRecovery?: boolean;
+  pendingSourcePath?: string | null;
+}
+
 /**
  * Frozen v0.5 Beta Tauri command contract map.
  */
@@ -224,5 +335,57 @@ export interface TauriCommandsV05 {
   clear_audit_logs: {
     args: Record<string, never>;
     returns: void;
+  };
+  list_migration_drives: {
+    args: Record<string, never>;
+    returns: DriveInfo[];
+  };
+  scan_common_migration_targets: {
+    args: Record<string, never>;
+    returns: MigrationCandidate[];
+  };
+  scan_advanced_migration_targets: {
+    args: Record<string, never>;
+    returns: MigrationCandidate[];
+  };
+  inspect_custom_migration_target: {
+    args: { path: string };
+    returns: MigrationCandidate;
+  };
+  check_migration_locks: {
+    args: { sourcePath: string };
+    returns: LockingProcess[];
+  };
+  close_migration_locks: {
+    args: { pids: number[]; force: boolean };
+    returns: CloseProcessReport;
+  };
+  run_directory_migration: {
+    args: { req: MigrationRequest };
+    returns: MigrationRecord;
+  };
+  cancel_active_migration: {
+    args: Record<string, never>;
+    returns: void;
+  };
+  list_migrated_records: {
+    args: Record<string, never>;
+    returns: MigrationHealthEntry[];
+  };
+  restore_migrated_record: {
+    args: { recordId: string };
+    returns: void;
+  };
+  remove_orphan_migration_record: {
+    args: { recordId: string; removeDanglingJunction: boolean };
+    returns: void;
+  };
+  check_and_recover_migration_journal: {
+    args: Record<string, never>;
+    returns: JournalRecoveryReport | null;
+  };
+  recover_admin_migration_journal: {
+    args: Record<string, never>;
+    returns: JournalRecoveryReport;
   };
 }
