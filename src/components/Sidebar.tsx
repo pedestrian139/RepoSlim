@@ -1,10 +1,11 @@
-import { FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
+import { FolderSync, HardDrive, ScrollText, Settings, Sparkles } from 'lucide-react';
 
-export type ViewKey = 'scan' | 'migrator' | 'logs' | 'settings';
+export type ViewKey = 'scan' | 'basic' | 'migrator' | 'logs' | 'settings';
 
 type Props = {
   view: ViewKey;
   isMac: boolean;
+  showBasicCleanup: boolean;
   showMigrator: boolean;
   onNavigate: (view: ViewKey) => void;
 };
@@ -20,9 +21,10 @@ function Brand() {
   );
 }
 
-export function Sidebar({ view, isMac, showMigrator, onNavigate }: Props) {
+export function Sidebar({ view, isMac, showBasicCleanup, showMigrator, onNavigate }: Props) {
   const navItems = [
     { key: 'scan' as const, label: '扫描清理', Icon: HardDrive },
+    ...(showBasicCleanup ? [{ key: 'basic' as const, label: '一键清理', Icon: Sparkles }] : []),
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
   ];

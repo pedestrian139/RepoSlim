@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { LoaderCircle, Shield, X } from 'lucide-react';
 import { AuditLogsView } from './components/AuditLogsView';
+import { BasicCleanupView } from './components/BasicCleanupView';
 import {
   DEFAULT_TOAST_DURATION,
   DynamicIslandToast,
@@ -60,6 +61,7 @@ export default function App() {
   const [view, setView] = useState<ViewKey>('scan');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
+  const [basicMounted, setBasicMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -215,15 +217,24 @@ export default function App() {
     setView('migrator');
   }, [os]);
 
+  const openMigratorCommon = useCallback(() => {
+    if (os !== 'windows') return;
+    setMigratorTab('common');
+    setMigratorMounted(true);
+    setView('migrator');
+  }, [os]);
+
   const isWindows = os === 'windows';
 
   useEffect(() => {
-    if (!isWindows && view === 'migrator') {
+    if (!isWindows && (view === 'migrator' || view === 'basic')) {
       setView('scan');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
+    } else if (isWindows && view === 'basic' && !basicMounted) {
+      setBasicMounted(true);
     }
-  }, [isWindows, view, migratorMounted]);
+  }, [isWindows, view, migratorMounted, basicMounted]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -332,7 +343,13 @@ export default function App() {
   return (
     <div className={`flex h-screen overflow-hidden bg-app text-fg ${framed ? 'rs-frame-border' : ''}`}>
       <DynamicIslandToast toast={toast} onDismiss={handleDismissToast} />
-      <Sidebar view={view} isMac={os === 'macos'} showMigrator={isWindows} onNavigate={setView} />
+      <Sidebar
+        view={view}
+        isMac={os === 'macos'}
+        showBasicCleanup={isWindows}
+        showMigrator={isWindows}
+        onNavigate={setView}
+      />
       <main className="flex min-w-0 flex-1 flex-col">
         <Titlebar showControls={isWindows} maximized={maximized} />
         <div className="min-h-0 flex-1">
@@ -351,6 +368,15 @@ export default function App() {
               onNotify={notify}
             />
           </div>
+          {isWindows && basicMounted && (
+            <div className="h-full" hidden={view !== 'basic'}>
+              <BasicCleanupView
+                active={view === 'basic'}
+                onOpenMigrator={openMigratorCommon}
+                onNotify={notify}
+              />
+            </div>
+          )}
           {isWindows && migratorMounted && (
             <div className="h-full" hidden={view !== 'migrator'}>
               <MigratorView

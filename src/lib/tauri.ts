@@ -265,3 +265,134 @@ export async function pickDirectory(options?: {
   });
   return typeof selected === 'string' && selected.trim() ? selected : null;
 }
+
+// ---------------------------------------------------------------------------
+// Windows Basic Cleanup ("一键清理") IPC Wrappers & Pure Helpers
+// ---------------------------------------------------------------------------
+
+export interface FixedDrivesInfo {
+  drives: string[];
+  default_drive: string | null;
+}
+
+export interface BasicCleanupItem {
+  id: string;
+  label: string;
+  description: string;
+  default_checked: boolean;
+  risk_note: string | null;
+  available_on_drive: boolean;
+  resolved_drive: string | null;
+  bytes: number;
+  file_count: number;
+  running_processes: string[];
+  note: string | null;
+}
+
+export interface BasicCleanupScanResult {
+  drive: string;
+  items: BasicCleanupItem[];
+}
+
+export interface BasicCleanupItemRunResult {
+  id: string;
+  label: string;
+  freed_bytes: number;
+  deleted_files: number;
+  skipped_files: number;
+  skipped_reason: string | null;
+}
+
+export interface BasicCleanupRunResult {
+  drive: string;
+  freed_bytes: number;
+  deleted_files: number;
+  skipped_files: number;
+  items: BasicCleanupItemRunResult[];
+}
+
+export function listFixedDrives(): Promise<FixedDrivesInfo> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve({ drives: [], default_drive: null });
+  }
+  return invoke<FixedDrivesInfo>('list_fixed_drives');
+}
+
+export function scanBasicCleanup(drive: string): Promise<BasicCleanupScanResult> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve({ drive, items: [] });
+  }
+  return invoke<BasicCleanupScanResult>('scan_basic_cleanup', { drive });
+}
+
+export function runBasicCleanup(
+  drive: string,
+  itemIds: string[],
+): Promise<BasicCleanupRunResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('当前为浏览器预览模式，无法执行一键清理'));
+  }
+  return invoke<BasicCleanupRunResult>('run_basic_cleanup', { drive, itemIds });
+}
+
+/** Returns default checked IDs for a scan result (only items available on the selected drive). */
+export function getDefaultBasicCleanupCheckedIds(
+  items: ReadonlyArray<BasicCleanupItem>,
+): string[] {
+  return items
+    .filter((item) => item.available_on_drive && item.default_checked)
+    .map((item) => item.id);
+}
+
+/** Filters existing checked IDs after a drive switch or rescan, auto-unchecking unavailable items. */
+export function reconcileBasicCleanupCheckedIds(
+  prevChecked: ReadonlyArray<string>,
+  items: ReadonlyArray<BasicCleanupItem>,
+  applyDefaults = false,
+): string[] {
+  if (applyDefaults) {
+    return getDefaultBasicCleanupCheckedIds(items);
+  }
+  const prevSet = new Set(prevChecked);
+  return items
+    .filter((item) => item.available_on_drive && prevSet.has(item.id))
+    .map((item) => item.id);
+}
+
+/** Computes total reclaimable bytes across items that are both available on drive and checked. */
+export function calcBasicCleanupSelectedBytes(
+  items: ReadonlyArray<BasicCleanupItem>,
+  checkedIds: ReadonlyArray<string>,
+): number {
+  const checkedSet = new Set(checkedIds);
+  return items.reduce((sum, item) => {
+    if (!item.available_on_drive || !checkedSet.has(item.id)) return sum;
+    return sum + Math.max(0, item.bytes);
+  }, 0);
+}
+
+export function formatBasicCleanupBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  if (unitIndex === 0) return `${Math.round(value)} B`;
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unitIndex]}`;
+}
+
+/** Formats the cleanup completion summary including skipped in-use file count. */
+export function formatBasicCleanupResultSummary(result: BasicCleanupRunResult): string {
+  const freed = formatBasicCleanupBytes(result.freed_bytes);
+  if (result.skipped_files > 0) {
+    return `已释放 ${freed}，跳过 ${result.skipped_files} 个正在使用的文件`;
+  }
+  if (result.deleted_files > 0 || result.freed_bytes > 0) {
+    return `已释放 ${freed}，跳过 0 个正在使用的文件`;
+  }
+  return `已释放 0 B，跳过 0 个正在使用的文件`;
+}

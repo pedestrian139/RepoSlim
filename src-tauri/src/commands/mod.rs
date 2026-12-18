@@ -685,6 +685,42 @@ pub mod migrator_ipc {
     }
 }
 
+/// Windows-only beginner basic cleanup ("一键清理") Tauri command handlers.
+pub mod sys_cleaner_ipc {
+    use crate::sys_cleaner::{
+        self, BasicCleanupRunResult, BasicCleanupScanResult, FixedDrivesInfo,
+    };
+
+    /// Lists local fixed drives (`DRIVE_FIXED`) on Windows and resolves the default drive.
+    #[tauri::command]
+    pub async fn list_fixed_drives() -> Result<FixedDrivesInfo, String> {
+        tauri::async_runtime::spawn_blocking(sys_cleaner::list_fixed_drives)
+            .await
+            .map_err(|err| format!("Fixed drives query task failed: {err}"))?
+    }
+
+    /// Scans the five basic cleanup categories for `drive` (e.g. `C:\`).
+    #[tauri::command]
+    pub async fn scan_basic_cleanup(drive: String) -> Result<BasicCleanupScanResult, String> {
+        tauri::async_runtime::spawn_blocking(move || sys_cleaner::scan_basic_cleanup(drive))
+            .await
+            .map_err(|err| format!("Basic cleanup scan task failed: {err}"))?
+    }
+
+    /// Runs basic cleanup for selected category IDs belonging to `drive`.
+    #[tauri::command]
+    pub async fn run_basic_cleanup(
+        drive: String,
+        item_ids: Vec<String>,
+    ) -> Result<BasicCleanupRunResult, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            sys_cleaner::run_basic_cleanup(drive, item_ids)
+        })
+        .await
+        .map_err(|err| format!("Basic cleanup run task failed: {err}"))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

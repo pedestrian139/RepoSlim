@@ -7,6 +7,7 @@ pub mod migrator;
 pub mod models;
 pub mod rules;
 pub mod scanner;
+pub mod sys_cleaner;
 
 use tauri::Manager;
 
@@ -53,6 +54,9 @@ pub fn run() {
             commands::migrator_ipc::remove_orphan_migration_record,
             commands::migrator_ipc::check_and_recover_migration_journal,
             commands::migrator_ipc::recover_admin_migration_journal,
+            commands::sys_cleaner_ipc::list_fixed_drives,
+            commands::sys_cleaner_ipc::scan_basic_cleanup,
+            commands::sys_cleaner_ipc::run_basic_cleanup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");
