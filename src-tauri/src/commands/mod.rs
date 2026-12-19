@@ -721,6 +721,32 @@ pub mod sys_cleaner_ipc {
     }
 }
 
+/// Windows-only no-UAC memory release ("内存释放") Tauri command handlers.
+pub mod memory_cleaner_ipc {
+    use crate::memory_cleaner::{self, MemorySnapshot, MemoryTrimResult};
+
+    /// Reads current physical memory usage and estimated system cache size.
+    #[tauri::command]
+    pub async fn get_memory_snapshot() -> Result<MemorySnapshot, String> {
+        tauri::async_runtime::spawn_blocking(memory_cleaner::get_memory_snapshot)
+            .await
+            .map_err(|err| format!("Memory snapshot task failed: {err}"))?
+    }
+
+    /// Trims working sets of eligible background processes while skipping protected targets.
+    #[tauri::command]
+    pub async fn trim_memory(
+        protected_processes: Vec<String>,
+        app: tauri::AppHandle,
+    ) -> Result<MemoryTrimResult, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            memory_cleaner::trim_memory(protected_processes, &app)
+        })
+        .await
+        .map_err(|err| format!("Memory trim task failed: {err}"))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

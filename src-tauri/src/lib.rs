@@ -3,6 +3,7 @@ pub mod cleaner;
 pub mod commands;
 pub mod fs_browser;
 pub mod ignored;
+pub mod memory_cleaner;
 pub mod migrator;
 pub mod models;
 pub mod rules;
@@ -57,6 +58,8 @@ pub fn run() {
             commands::sys_cleaner_ipc::list_fixed_drives,
             commands::sys_cleaner_ipc::scan_basic_cleanup,
             commands::sys_cleaner_ipc::run_basic_cleanup,
+            commands::memory_cleaner_ipc::get_memory_snapshot,
+            commands::memory_cleaner_ipc::trim_memory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

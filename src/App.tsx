@@ -9,6 +9,7 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
 import { ScanView } from './components/ScanView';
@@ -62,6 +63,7 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
   const [basicMounted, setBasicMounted] = useState(false);
+  const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -227,14 +229,16 @@ export default function App() {
   const isWindows = os === 'windows';
 
   useEffect(() => {
-    if (!isWindows && (view === 'migrator' || view === 'basic')) {
+    if (!isWindows && (view === 'migrator' || view === 'basic' || view === 'memory')) {
       setView('scan');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
     } else if (isWindows && view === 'basic' && !basicMounted) {
       setBasicMounted(true);
+    } else if (isWindows && view === 'memory' && !memoryMounted) {
+      setMemoryMounted(true);
     }
-  }, [isWindows, view, migratorMounted, basicMounted]);
+  }, [isWindows, view, migratorMounted, basicMounted, memoryMounted]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -347,6 +351,7 @@ export default function App() {
         view={view}
         isMac={os === 'macos'}
         showBasicCleanup={isWindows}
+        showMemoryRelease={isWindows}
         showMigrator={isWindows}
         onNavigate={setView}
       />
@@ -375,6 +380,11 @@ export default function App() {
                 onOpenMigrator={openMigratorCommon}
                 onNotify={notify}
               />
+            </div>
+          )}
+          {isWindows && memoryMounted && (
+            <div className="h-full" hidden={view !== 'memory'}>
+              <MemoryReleaseView active={view === 'memory'} onNotify={notify} />
             </div>
           )}
           {isWindows && migratorMounted && (

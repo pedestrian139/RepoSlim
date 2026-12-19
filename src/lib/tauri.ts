@@ -396,3 +396,171 @@ export function formatBasicCleanupResultSummary(result: BasicCleanupRunResult): 
   }
   return `已释放 0 B，跳过 0 个正在使用的文件`;
 }
+
+// ---------------------------------------------------------------------------
+// Windows Memory Release ("内存释放") IPC Wrappers & Pure Helpers
+// ---------------------------------------------------------------------------
+
+export interface MemorySnapshot {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  systemCacheBytes: number;
+  usagePercent: number;
+  supported: boolean;
+}
+
+export interface MemoryTrimResult {
+  beforeUsedBytes: number;
+  afterUsedBytes: number;
+  beforeAvailableBytes: number;
+  afterAvailableBytes: number;
+  totalBytes: number;
+  freedBytes: number;
+  trimmedProcessCount: number;
+  skippedProcessCount: number;
+  protectedProcessCount: number;
+  afterSnapshot: MemorySnapshot;
+}
+
+export const MEMORY_TRIM_PROGRESS_EVENT = 'memory-trim-progress';
+export const MEMORY_TRIM_MEANINGFUL_BYTES = 10 * 1024 * 1024;
+export const MEMORY_PROTECTED_STORAGE_KEY = 'reposlim.memoryProtectedProcesses';
+export const QUICK_PROTECT_PROCESS_PRESETS = [
+  'javaw.exe',
+  'obs64.exe',
+  'steamwebhelper.exe',
+] as const;
+
+export function getMemorySnapshot(): Promise<MemorySnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve({
+      totalBytes: 0,
+      usedBytes: 0,
+      availableBytes: 0,
+      systemCacheBytes: 0,
+      usagePercent: 0,
+      supported: false,
+    });
+  }
+  return invoke<MemorySnapshot>('get_memory_snapshot');
+}
+
+export function trimMemory(protectedProcesses: string[]): Promise<MemoryTrimResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('当前为浏览器预览模式，无法执行内存释放'));
+  }
+  return invoke<MemoryTrimResult>('trim_memory', { protectedProcesses });
+}
+
+export function onMemoryTrimProgress(
+  handler: (snapshot: MemorySnapshot) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+  return listen<MemorySnapshot>(MEMORY_TRIM_PROGRESS_EVENT, (event) => {
+    handler(event.payload);
+  });
+}
+
+/** Normalizes a process name input to lowercase `<name>.exe`, returning null if empty. */
+export function normalizeProtectedProcessInput(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  const stem = (lower.endsWith('.exe') ? lower.slice(0, -4) : lower).trim();
+  if (!stem) return null;
+  return `${stem}.exe`;
+}
+
+/** Normalizes and deduplicates a protected process list while preserving order. */
+export function sanitizeProtectedProcessList(list: ReadonlyArray<string>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of list) {
+    const normalized = normalizeProtectedProcessInput(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+export function addProtectedProcess(
+  list: ReadonlyArray<string>,
+  rawInput: string,
+): { list: string[]; added: string | null; reason?: 'empty' | 'duplicate' } {
+  const sanitized = sanitizeProtectedProcessList(list);
+  const normalized = normalizeProtectedProcessInput(rawInput);
+  if (!normalized) {
+    return { list: sanitized, added: null, reason: 'empty' };
+  }
+  if (sanitized.includes(normalized)) {
+    return { list: sanitized, added: null, reason: 'duplicate' };
+  }
+  return { list: [...sanitized, normalized], added: normalized };
+}
+
+export function removeProtectedProcess(
+  list: ReadonlyArray<string>,
+  target: string,
+): string[] {
+  const normalizedTarget = normalizeProtectedProcessInput(target);
+  if (!normalizedTarget) return sanitizeProtectedProcessList(list);
+  return sanitizeProtectedProcessList(list).filter((item) => item !== normalizedTarget);
+}
+
+export function loadProtectedProcesses(
+  storage?: Pick<Storage, 'getItem'> | null,
+): string[] {
+  const store =
+    storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+  if (!store) return [];
+  try {
+    const raw = store.getItem(MEMORY_PROTECTED_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return sanitizeProtectedProcessList(
+      parsed.filter((entry): entry is string => typeof entry === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveProtectedProcesses(
+  list: ReadonlyArray<string>,
+  storage?: Pick<Storage, 'setItem'> | null,
+): string[] {
+  const sanitized = sanitizeProtectedProcessList(list);
+  const store =
+    storage !== undefined ? storage : typeof window !== 'undefined' ? window.localStorage : null;
+  if (!store) return sanitized;
+  try {
+    store.setItem(MEMORY_PROTECTED_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    /* ignore storage quota or privacy-mode errors */
+  }
+  return sanitized;
+}
+
+export function formatMemoryBytes(bytes: number): string {
+  return formatBasicCleanupBytes(bytes);
+}
+
+/** Formats honest before/after feedback for a working-set trim result. */
+export function formatMemoryTrimFeedback(result: MemoryTrimResult): {
+  meaningful: boolean;
+  message: string;
+} {
+  if (result.freedBytes >= MEMORY_TRIM_MEANINGFUL_BYTES) {
+    return {
+      meaningful: true,
+      message: `已用 ${formatMemoryBytes(result.beforeUsedBytes)} → ${formatMemoryBytes(result.afterUsedBytes)}，本次腾出约 ${formatMemoryBytes(result.freedBytes)}（已整理 ${result.trimmedProcessCount} 个后台进程）`,
+    };
+  }
+  return {
+    meaningful: false,
+    message: `当前内存已较空闲，暂无明显可回收空间（已整理 ${result.trimmedProcessCount} 个后台进程）`,
+  };
+}

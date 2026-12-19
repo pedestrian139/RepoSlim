@@ -1,0 +1,705 @@
+//! Windows-only no-UAC memory release (working-set trim) module.
+//! Never spawns external commands and never requests `PROCESS_ALL_ACCESS`.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// Core Windows system processes that must never be trimmed.
+pub const BUILTIN_PROTECTED_PROCESSES: &[&str] = &[
+    "system",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+    "memory compression",
+    "audiodg.exe",
+    "svchost.exe",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySnapshot {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub system_cache_bytes: u64,
+    pub usage_percent: f64,
+    pub supported: bool,
+}
+
+/// Tauri event emitted after each settled-wait memory sample during `trim_memory`.
+pub const MEMORY_TRIM_PROGRESS_EVENT: &str = "memory-trim-progress";
+
+/// Adaptive dual-track settling parameters after trimming background working sets.
+pub const SETTLE_POLL_INTERVAL_MS: u64 = 250;
+pub const SETTLE_MAX_SAMPLES: usize = 16;
+pub const SETTLE_NEW_LOW_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const SETTLE_EFFECTIVE_RELEASE_BYTES: u64 = 16 * 1024 * 1024;
+pub const SETTLE_REBOUND_DROP_BYTES: u64 = 8 * 1024 * 1024;
+pub const SETTLE_MIN_TICKS_REBOUND: usize = 2;
+pub const SETTLE_REBOUND_STREAK_TARGET: usize = 2;
+pub const SETTLE_MIN_TICKS_QUIET: usize = 3;
+pub const SETTLE_QUIET_STREAK_TARGET: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleConfig {
+    pub poll_interval: Duration,
+    pub max_samples: usize,
+    pub new_low_threshold_bytes: u64,
+    pub effective_release_bytes: u64,
+    pub rebound_drop_bytes: u64,
+    pub min_ticks_rebound: usize,
+    pub rebound_streak_target: usize,
+    pub min_ticks_quiet: usize,
+    pub quiet_streak_target: usize,
+}
+
+impl Default for SettleConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(SETTLE_POLL_INTERVAL_MS),
+            max_samples: SETTLE_MAX_SAMPLES,
+            new_low_threshold_bytes: SETTLE_NEW_LOW_THRESHOLD_BYTES,
+            effective_release_bytes: SETTLE_EFFECTIVE_RELEASE_BYTES,
+            rebound_drop_bytes: SETTLE_REBOUND_DROP_BYTES,
+            min_ticks_rebound: SETTLE_MIN_TICKS_REBOUND,
+            rebound_streak_target: SETTLE_REBOUND_STREAK_TARGET,
+            min_ticks_quiet: SETTLE_MIN_TICKS_QUIET,
+            quiet_streak_target: SETTLE_QUIET_STREAK_TARGET,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryTrimResult {
+    pub before_used_bytes: u64,
+    pub after_used_bytes: u64,
+    pub before_available_bytes: u64,
+    pub after_available_bytes: u64,
+    pub total_bytes: u64,
+    pub freed_bytes: u64,
+    pub trimmed_process_count: u32,
+    pub skipped_process_count: u32,
+    pub protected_process_count: u32,
+    pub after_snapshot: MemorySnapshot,
+}
+
+/// Normalizes a process name for case-insensitive matching with or without `.exe`.
+pub fn normalize_process_name(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower).trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+/// Builds the combined protected process set from built-in core names and user entries.
+pub fn build_protected_name_set(user_protected: &[String]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for name in BUILTIN_PROTECTED_PROCESSES {
+        if let Some(norm) = normalize_process_name(name) {
+            set.insert(norm);
+        }
+    }
+    for name in user_protected {
+        if let Some(norm) = normalize_process_name(name) {
+            set.insert(norm);
+        }
+    }
+    set
+}
+
+/// Checks whether a process name matches any entry in `protected_set`.
+pub fn is_protected_process_name(process_name: &str, protected_set: &HashSet<String>) -> bool {
+    normalize_process_name(process_name).is_some_and(|norm| protected_set.contains(&norm))
+}
+
+/// Computes reclaimed bytes without underflowing if available memory decreased.
+pub fn compute_freed_bytes(before_available_bytes: u64, after_available_bytes: u64) -> u64 {
+    after_available_bytes.saturating_sub(before_available_bytes)
+}
+
+/// Polls memory snapshots with dual-track exit (quiet plateau or rebound after effective release)
+/// and emits every sample via `on_progress`.
+pub fn wait_for_settled_snapshot<F, S, P>(
+    before_available_bytes: u64,
+    config: SettleConfig,
+    mut sample_fn: F,
+    mut sleep_fn: S,
+    mut on_progress: P,
+) -> Result<MemorySnapshot, String>
+where
+    F: FnMut() -> Result<MemorySnapshot, String>,
+    S: FnMut(Duration),
+    P: FnMut(&MemorySnapshot),
+{
+    let max_samples = config.max_samples.max(1);
+    let mut best_available = before_available_bytes;
+    let mut prev_available = before_available_bytes;
+    let mut quiet_streak = 0_usize;
+    let mut rebound_streak = 0_usize;
+    let mut tick = 0_usize;
+
+    loop {
+        tick += 1;
+        if !config.poll_interval.is_zero() {
+            sleep_fn(config.poll_interval);
+        }
+
+        let curr = sample_fn()?;
+        on_progress(&curr);
+
+        if curr.available_bytes >= best_available.saturating_add(config.new_low_threshold_bytes) {
+            best_available = curr.available_bytes;
+            quiet_streak = 0;
+            rebound_streak = 0;
+        } else {
+            quiet_streak += 1;
+            if curr.available_bytes < prev_available
+                && best_available.saturating_sub(curr.available_bytes) >= config.rebound_drop_bytes
+            {
+                rebound_streak += 1;
+            } else {
+                rebound_streak = 0;
+            }
+        }
+        prev_available = curr.available_bytes;
+
+        let rebound_exit = tick >= config.min_ticks_rebound
+            && best_available >= before_available_bytes.saturating_add(config.effective_release_bytes)
+            && rebound_streak >= config.rebound_streak_target;
+        let quiet_exit = tick >= config.min_ticks_quiet && quiet_streak >= config.quiet_streak_target;
+        let cap_exit = tick >= max_samples;
+
+        if rebound_exit || quiet_exit || cap_exit {
+            return Ok(curr);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::mem::size_of;
+
+    use tauri::{AppHandle, Emitter};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    use super::{
+        build_protected_name_set, compute_freed_bytes, is_protected_process_name,
+        wait_for_settled_snapshot, MemorySnapshot, MemoryTrimResult, SettleConfig,
+        MEMORY_TRIM_PROGRESS_EVENT,
+    };
+
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn new(handle: HANDLE) -> Option<Self> {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        fn as_raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn get_foreground_pid() -> Option<u32> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                None
+            } else {
+                Some(pid)
+            }
+        }
+    }
+
+    fn decode_exe_name(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    pub fn get_memory_snapshot() -> Result<MemorySnapshot, String> {
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok == 0 {
+            return Err("无法读取系统物理内存状态 (GlobalMemoryStatusEx 失败)".to_string());
+        }
+
+        let total_bytes = status.ullTotalPhys;
+        let available_bytes = status.ullAvailPhys.min(total_bytes);
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+        let usage_percent = if total_bytes > 0 {
+            (((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0).clamp(0.0, 100.0)
+        } else {
+            f64::from(status.dwMemoryLoad)
+        };
+
+        let mut perf: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+        perf.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let system_cache_bytes = unsafe {
+            if GetPerformanceInfo(&mut perf, perf.cb) != 0 {
+                (perf.SystemCache as u64).saturating_mul(perf.PageSize as u64)
+            } else {
+                0
+            }
+        };
+
+        Ok(MemorySnapshot {
+            total_bytes,
+            used_bytes,
+            available_bytes,
+            system_cache_bytes,
+            usage_percent,
+            supported: true,
+        })
+    }
+
+    pub fn trim_memory(
+        protected_processes: Vec<String>,
+        app: &AppHandle,
+    ) -> Result<MemoryTrimResult, String> {
+        let before = get_memory_snapshot()?;
+        let self_pid = std::process::id();
+        let foreground_pid = get_foreground_pid();
+        let protected_names = build_protected_name_set(&protected_processes);
+
+        let mut trimmed_process_count: u32 = 0;
+        let mut skipped_process_count: u32 = 0;
+        let mut protected_process_count: u32 = 0;
+
+        {
+            let snapshot = OwnedHandle::new(unsafe {
+                CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            })
+            .ok_or_else(|| "无法创建进程快照 (CreateToolhelp32Snapshot 失败)".to_string())?;
+
+            let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+            let mut has_entry = unsafe { Process32FirstW(snapshot.as_raw(), &mut entry) } != 0;
+            while has_entry {
+                let pid = entry.th32ProcessID;
+                let exe_name = decode_exe_name(&entry.szExeFile);
+
+                if pid == 0
+                    || pid == 4
+                    || pid == self_pid
+                    || foreground_pid == Some(pid)
+                    || is_protected_process_name(&exe_name, &protected_names)
+                {
+                    protected_process_count = protected_process_count.saturating_add(1);
+                } else {
+                    let proc_handle = OwnedHandle::new(unsafe {
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, 0, pid)
+                    });
+                    match proc_handle {
+                        Some(handle) => {
+                            let ok = unsafe {
+                                SetProcessWorkingSetSizeEx(
+                                    handle.as_raw(),
+                                    usize::MAX,
+                                    usize::MAX,
+                                    0,
+                                )
+                            };
+                            if ok != 0 {
+                                trimmed_process_count = trimmed_process_count.saturating_add(1);
+                            } else {
+                                skipped_process_count = skipped_process_count.saturating_add(1);
+                            }
+                        }
+                        None => {
+                            skipped_process_count = skipped_process_count.saturating_add(1);
+                        }
+                    }
+                }
+
+                has_entry = unsafe { Process32NextW(snapshot.as_raw(), &mut entry) } != 0;
+            }
+        }
+
+        let after = wait_for_settled_snapshot(
+            before.available_bytes,
+            SettleConfig::default(),
+            get_memory_snapshot,
+            std::thread::sleep,
+            |snap| {
+                let _ = app.emit(MEMORY_TRIM_PROGRESS_EVENT, snap);
+            },
+        )?;
+        let freed_bytes = compute_freed_bytes(before.available_bytes, after.available_bytes);
+
+        Ok(MemoryTrimResult {
+            before_used_bytes: before.used_bytes,
+            after_used_bytes: after.used_bytes,
+            before_available_bytes: before.available_bytes,
+            after_available_bytes: after.available_bytes,
+            total_bytes: after.total_bytes,
+            freed_bytes,
+            trimmed_process_count,
+            skipped_process_count,
+            protected_process_count,
+            after_snapshot: after,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use super::{MemorySnapshot, MemoryTrimResult};
+
+    pub fn get_memory_snapshot() -> Result<MemorySnapshot, String> {
+        Ok(MemorySnapshot {
+            total_bytes: 0,
+            used_bytes: 0,
+            available_bytes: 0,
+            system_cache_bytes: 0,
+            usage_percent: 0.0,
+            supported: false,
+        })
+    }
+
+    pub fn trim_memory(
+        _protected_processes: Vec<String>,
+        _app: &tauri::AppHandle,
+    ) -> Result<MemoryTrimResult, String> {
+        Err("RS-MEM-UNSUPPORTED: 内存释放功能仅支持 Windows 平台".to_string())
+    }
+}
+
+pub fn get_memory_snapshot() -> Result<MemorySnapshot, String> {
+    platform::get_memory_snapshot()
+}
+
+pub fn trim_memory(
+    protected_processes: Vec<String>,
+    app: &tauri::AppHandle,
+) -> Result<MemoryTrimResult, String> {
+    platform::trim_memory(protected_processes, app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_process_name_handles_case_whitespace_and_exe_suffix() {
+        assert_eq!(normalize_process_name("  JavaW.EXE "), Some("javaw".to_string()));
+        assert_eq!(normalize_process_name("javaw"), Some("javaw".to_string()));
+        assert_eq!(
+            normalize_process_name("  Memory Compression  "),
+            Some("memory compression".to_string())
+        );
+        assert_eq!(normalize_process_name("   "), None);
+        assert_eq!(normalize_process_name(".exe"), None);
+        assert_eq!(normalize_process_name("  .EXE  "), None);
+    }
+
+    #[test]
+    fn protected_name_matching_covers_builtin_and_user_entries() {
+        let user = vec![
+            "  JavaW.EXE ".to_string(),
+            "obs64".to_string(),
+            "   ".to_string(),
+        ];
+        let set = build_protected_name_set(&user);
+
+        assert!(is_protected_process_name("DWM.EXE", &set));
+        assert!(is_protected_process_name("svchost", &set));
+        assert!(is_protected_process_name("Memory Compression", &set));
+        assert!(is_protected_process_name("System", &set));
+        assert!(is_protected_process_name("Registry", &set));
+        assert!(is_protected_process_name("javaw.exe", &set));
+        assert!(is_protected_process_name("JAVAW", &set));
+        assert!(is_protected_process_name("obs64.exe", &set));
+        assert!(!is_protected_process_name("notepad.exe", &set));
+        assert!(!is_protected_process_name("   ", &set));
+    }
+
+    #[test]
+    fn compute_freed_bytes_saturates_to_zero_when_available_decreases() {
+        assert_eq!(compute_freed_bytes(1000, 1500), 500);
+        assert_eq!(compute_freed_bytes(1000, 1000), 0);
+        assert_eq!(compute_freed_bytes(1500, 1000), 0);
+    }
+
+    #[test]
+    fn serde_json_serialization_uses_camel_case_for_all_fields() {
+        let snapshot = MemorySnapshot {
+            total_bytes: 16_000,
+            used_bytes: 8_000,
+            available_bytes: 8_000,
+            system_cache_bytes: 2_000,
+            usage_percent: 50.0,
+            supported: true,
+        };
+        let snapshot_json = serde_json::to_value(&snapshot).expect("snapshot should serialize");
+        let snapshot_obj = snapshot_json
+            .as_object()
+            .expect("snapshot JSON should be an object");
+        assert_eq!(snapshot_obj.len(), 6);
+        assert_eq!(snapshot_obj.get("totalBytes"), Some(&serde_json::json!(16_000)));
+        assert_eq!(snapshot_obj.get("usedBytes"), Some(&serde_json::json!(8_000)));
+        assert_eq!(
+            snapshot_obj.get("availableBytes"),
+            Some(&serde_json::json!(8_000))
+        );
+        assert_eq!(
+            snapshot_obj.get("systemCacheBytes"),
+            Some(&serde_json::json!(2_000))
+        );
+        assert_eq!(snapshot_obj.get("usagePercent"), Some(&serde_json::json!(50.0)));
+        assert_eq!(snapshot_obj.get("supported"), Some(&serde_json::json!(true)));
+
+        let after_snapshot = MemorySnapshot {
+            total_bytes: 16_000,
+            used_bytes: 7_000,
+            available_bytes: 9_000,
+            system_cache_bytes: 2_500,
+            usage_percent: 43.8,
+            supported: true,
+        };
+        let result = MemoryTrimResult {
+            before_used_bytes: 10_000,
+            after_used_bytes: 7_000,
+            before_available_bytes: 6_000,
+            after_available_bytes: 9_000,
+            total_bytes: 16_000,
+            freed_bytes: 3_000,
+            trimmed_process_count: 12,
+            skipped_process_count: 5,
+            protected_process_count: 20,
+            after_snapshot,
+        };
+        let result_json = serde_json::to_value(&result).expect("trim result should serialize");
+        let result_obj = result_json
+            .as_object()
+            .expect("trim result JSON should be an object");
+        assert_eq!(result_obj.len(), 10);
+        assert_eq!(
+            result_obj.get("beforeUsedBytes"),
+            Some(&serde_json::json!(10_000))
+        );
+        assert_eq!(
+            result_obj.get("afterUsedBytes"),
+            Some(&serde_json::json!(7_000))
+        );
+        assert_eq!(
+            result_obj.get("beforeAvailableBytes"),
+            Some(&serde_json::json!(6_000))
+        );
+        assert_eq!(
+            result_obj.get("afterAvailableBytes"),
+            Some(&serde_json::json!(9_000))
+        );
+        assert_eq!(result_obj.get("totalBytes"), Some(&serde_json::json!(16_000)));
+        assert_eq!(result_obj.get("freedBytes"), Some(&serde_json::json!(3_000)));
+        assert_eq!(
+            result_obj.get("trimmedProcessCount"),
+            Some(&serde_json::json!(12))
+        );
+        assert_eq!(
+            result_obj.get("skippedProcessCount"),
+            Some(&serde_json::json!(5))
+        );
+        assert_eq!(
+            result_obj.get("protectedProcessCount"),
+            Some(&serde_json::json!(20))
+        );
+        let after_obj = result_obj
+            .get("afterSnapshot")
+            .and_then(|v| v.as_object())
+            .expect("afterSnapshot should be a nested object");
+        assert_eq!(after_obj.len(), 6);
+        assert_eq!(after_obj.get("totalBytes"), Some(&serde_json::json!(16_000)));
+        assert_eq!(after_obj.get("usedBytes"), Some(&serde_json::json!(7_000)));
+        assert_eq!(
+            after_obj.get("availableBytes"),
+            Some(&serde_json::json!(9_000))
+        );
+        assert_eq!(
+            after_obj.get("systemCacheBytes"),
+            Some(&serde_json::json!(2_500))
+        );
+        assert_eq!(after_obj.get("usagePercent"), Some(&serde_json::json!(43.8)));
+        assert_eq!(after_obj.get("supported"), Some(&serde_json::json!(true)));
+    }
+
+    fn mock_snapshot(available_mib: u64) -> MemorySnapshot {
+        let mib = 1024 * 1024;
+        let total_bytes = 16_384 * mib;
+        let available_bytes = available_mib * mib;
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+        MemorySnapshot {
+            total_bytes,
+            used_bytes,
+            available_bytes,
+            system_cache_bytes: 0,
+            usage_percent: (used_bytes as f64 / total_bytes as f64) * 100.0,
+            supported: true,
+        }
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_idle_exits_at_tick_3() {
+        let mib = 1024 * 1024;
+        let seq = [8000_u64, 8002, 8001, 8000];
+        let mut idx = 0;
+        let mut sleeps = Vec::new();
+        let mut emitted = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                let s = mock_snapshot(seq[idx]);
+                idx += 1;
+                Ok(s)
+            },
+            |d| sleeps.push(d),
+            |s| emitted.push(s.available_bytes),
+        )
+        .expect("idle curve should settle");
+
+        assert_eq!(idx, 3);
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(settled.available_bytes, 8001 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(750));
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_multi_wave_waits_for_second_drop_then_settles() {
+        let mib = 1024 * 1024;
+        // Tick 2 pauses flat (+2 MiB), tick 3 drops another 500 MiB, ticks 4-6 settle.
+        let seq = [8200_u64, 8202, 8702, 8705, 8703, 8704, 8704];
+        let mut idx = 0;
+        let mut sleeps = Vec::new();
+        let mut emitted = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                let s = mock_snapshot(seq[idx]);
+                idx += 1;
+                Ok(s)
+            },
+            |d| sleeps.push(d),
+            |s| emitted.push(s.available_bytes),
+        )
+        .expect("multi-wave curve should settle after final wave");
+
+        assert_eq!(idx, 6);
+        assert_eq!(emitted.len(), 6);
+        assert_eq!(settled.available_bytes, 8704 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_deep_v_rebound_exits_on_rebound_streak_2() {
+        let mib = 1024 * 1024;
+        // Ticks 1-2 release +800 MiB; ticks 3-4 rebound down consecutively (rebound_streak == 2).
+        let seq = [8400_u64, 8800, 8780, 8750, 8720];
+        let mut idx = 0;
+        let mut sleeps = Vec::new();
+        let mut emitted = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                let s = mock_snapshot(seq[idx]);
+                idx += 1;
+                Ok(s)
+            },
+            |d| sleeps.push(d),
+            |s| emitted.push(s.available_bytes),
+        )
+        .expect("deep-V rebound should exit early");
+
+        assert_eq!(idx, 4);
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(settled.available_bytes, 8750 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_continuous_fluctuation_hits_hard_cap_16() {
+        let mib = 1024 * 1024;
+        let mut step = 0_u64;
+        let mut sleeps = Vec::new();
+        let mut emitted = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                step += 1;
+                Ok(mock_snapshot(8000 + step * 20))
+            },
+            |d| sleeps.push(d),
+            |s| emitted.push(s.available_bytes),
+        )
+        .expect("continuous fluctuation should hit hard cap");
+
+        assert_eq!(step, 16);
+        assert_eq!(emitted.len(), 16);
+        assert_eq!(settled.available_bytes, (8000 + 16 * 20) * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(4000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_memory_snapshot_reads_positive_physical_memory() {
+        let snapshot = get_memory_snapshot().expect("snapshot should succeed on Windows");
+        assert!(snapshot.supported);
+        assert!(snapshot.total_bytes > 0);
+        assert_eq!(
+            snapshot.used_bytes + snapshot.available_bytes,
+            snapshot.total_bytes
+        );
+        assert!((0.0..=100.0).contains(&snapshot.usage_percent));
+    }
+}
