@@ -151,17 +151,21 @@ export function MemoryReleaseView({ active, onNotify }: Props) {
     let finished = false;
     let unlisten: UnlistenFn | null = null;
     try {
-      const fn = await onMemoryTrimProgress((progressSnapshot) => {
-        if (!aliveRef.current || finished || trimEpoch !== snapshotEpochRef.current) return;
-        setSnapshot(progressSnapshot);
-        setSnapshotError(null);
-        setLoading(false);
-      });
-      if (!aliveRef.current || finished) {
-        fn();
-      } else {
-        unlisten = fn;
-        trimUnlistenRef.current = fn;
+      try {
+        const fn = await onMemoryTrimProgress((progressSnapshot) => {
+          if (!aliveRef.current || finished || trimEpoch !== snapshotEpochRef.current) return;
+          setSnapshot(progressSnapshot);
+          setSnapshotError(null);
+          setLoading(false);
+        });
+        if (!aliveRef.current || finished) {
+          fn();
+        } else {
+          unlisten = fn;
+          trimUnlistenRef.current = fn;
+        }
+      } catch {
+        /* non-fatal: keep trim flow running even if live progress listener cannot attach */
       }
 
       const result = await trimMemory(protectedProcesses);
@@ -328,7 +332,7 @@ export function MemoryReleaseView({ active, onNotify }: Props) {
             aria-valuenow={Math.round(usagePercent)}
           >
             <div
-              className={`h-full rounded-full transition-[width] duration-150 ${
+              className={`h-full rounded-full transition-[width] duration-100 ${
                 highUsage ? 'bg-coral' : 'bg-accent'
               }`}
               style={{ width: `${usagePercent}%` }}

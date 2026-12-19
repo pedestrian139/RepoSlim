@@ -138,4 +138,20 @@ describe('memory release feedback formatting', () => {
     expect(typeof unlisten).toBe('function');
     expect(() => unlisten()).not.toThrow();
   });
+
+  it('keeps feedback numbers consistent with afterSnapshot fields', () => {
+    const res = makeTrimResult({
+      beforeUsedBytes: 12 * 1024 * 1024 * 1024,
+      afterUsedBytes: 10.5 * 1024 * 1024 * 1024,
+      beforeAvailableBytes: 4 * 1024 * 1024 * 1024,
+      afterAvailableBytes: 5.5 * 1024 * 1024 * 1024,
+      freedBytes: 1.5 * 1024 * 1024 * 1024,
+      trimmedProcessCount: 24,
+    });
+    expect(res.afterSnapshot.usedBytes).toBe(res.afterUsedBytes);
+    expect(res.afterSnapshot.availableBytes).toBe(res.afterAvailableBytes);
+    const fb = formatMemoryTrimFeedback(res);
+    expect(fb.meaningful).toBe(true);
+    expect(fb.message).toBe('已用 12.0 GB → 10.5 GB，本次腾出约 1.50 GB（已整理 24 个后台进程）');
+  });
 });

@@ -38,15 +38,21 @@ pub struct MemorySnapshot {
 pub const MEMORY_TRIM_PROGRESS_EVENT: &str = "memory-trim-progress";
 
 /// Adaptive dual-track settling parameters after trimming background working sets.
+/// - `idle_quiet_ticks`: 4 * 250ms = 1.0s fast exit when no meaningful release occurs.
+/// - `active_quiet_ticks`: 6 * 250ms = 1.5s quiet confirmation after release to ride out
+///   Windows' 1s `KeBalanceSetManager` / Modified Page Writer flush cycles.
+/// - `rebound_step_bytes` + `rebound_drop_bytes`: require sustained per-tick pullback so
+///   brief ±8-15 MiB desktop jitter cannot prematurely trigger rebound exit mid-flush.
 pub const SETTLE_POLL_INTERVAL_MS: u64 = 250;
-pub const SETTLE_MAX_SAMPLES: usize = 16;
-pub const SETTLE_NEW_LOW_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const SETTLE_MAX_SAMPLES: usize = 32;
+pub const SETTLE_NEW_LOW_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 pub const SETTLE_EFFECTIVE_RELEASE_BYTES: u64 = 16 * 1024 * 1024;
-pub const SETTLE_REBOUND_DROP_BYTES: u64 = 8 * 1024 * 1024;
-pub const SETTLE_MIN_TICKS_REBOUND: usize = 2;
-pub const SETTLE_REBOUND_STREAK_TARGET: usize = 2;
-pub const SETTLE_MIN_TICKS_QUIET: usize = 3;
-pub const SETTLE_QUIET_STREAK_TARGET: usize = 3;
+pub const SETTLE_REBOUND_STEP_BYTES: u64 = 4 * 1024 * 1024;
+pub const SETTLE_REBOUND_DROP_BYTES: u64 = 16 * 1024 * 1024;
+pub const SETTLE_MIN_TICKS_REBOUND: usize = 4;
+pub const SETTLE_REBOUND_STREAK_TARGET: usize = 3;
+pub const SETTLE_IDLE_QUIET_TICKS: usize = 4;
+pub const SETTLE_ACTIVE_QUIET_TICKS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettleConfig {
@@ -54,11 +60,12 @@ pub struct SettleConfig {
     pub max_samples: usize,
     pub new_low_threshold_bytes: u64,
     pub effective_release_bytes: u64,
+    pub rebound_step_bytes: u64,
     pub rebound_drop_bytes: u64,
     pub min_ticks_rebound: usize,
     pub rebound_streak_target: usize,
-    pub min_ticks_quiet: usize,
-    pub quiet_streak_target: usize,
+    pub idle_quiet_ticks: usize,
+    pub active_quiet_ticks: usize,
 }
 
 impl Default for SettleConfig {
@@ -68,11 +75,12 @@ impl Default for SettleConfig {
             max_samples: SETTLE_MAX_SAMPLES,
             new_low_threshold_bytes: SETTLE_NEW_LOW_THRESHOLD_BYTES,
             effective_release_bytes: SETTLE_EFFECTIVE_RELEASE_BYTES,
+            rebound_step_bytes: SETTLE_REBOUND_STEP_BYTES,
             rebound_drop_bytes: SETTLE_REBOUND_DROP_BYTES,
             min_ticks_rebound: SETTLE_MIN_TICKS_REBOUND,
             rebound_streak_target: SETTLE_REBOUND_STREAK_TARGET,
-            min_ticks_quiet: SETTLE_MIN_TICKS_QUIET,
-            quiet_streak_target: SETTLE_QUIET_STREAK_TARGET,
+            idle_quiet_ticks: SETTLE_IDLE_QUIET_TICKS,
+            active_quiet_ticks: SETTLE_ACTIVE_QUIET_TICKS,
         }
     }
 }
@@ -165,9 +173,9 @@ where
             rebound_streak = 0;
         } else {
             quiet_streak += 1;
-            if curr.available_bytes < prev_available
-                && best_available.saturating_sub(curr.available_bytes) >= config.rebound_drop_bytes
-            {
+            let step_drop = prev_available.saturating_sub(curr.available_bytes);
+            let pullback = best_available.saturating_sub(curr.available_bytes);
+            if step_drop >= config.rebound_step_bytes && pullback >= config.rebound_drop_bytes {
                 rebound_streak += 1;
             } else {
                 rebound_streak = 0;
@@ -175,10 +183,18 @@ where
         }
         prev_available = curr.available_bytes;
 
+        let has_effective_release =
+            best_available >= before_available_bytes.saturating_add(config.effective_release_bytes);
+        let required_quiet = if has_effective_release {
+            config.active_quiet_ticks
+        } else {
+            config.idle_quiet_ticks
+        };
+
         let rebound_exit = tick >= config.min_ticks_rebound
-            && best_available >= before_available_bytes.saturating_add(config.effective_release_bytes)
+            && has_effective_release
             && rebound_streak >= config.rebound_streak_target;
-        let quiet_exit = tick >= config.min_ticks_quiet && quiet_streak >= config.quiet_streak_target;
+        let quiet_exit = tick >= required_quiet && quiet_streak >= required_quiet;
         let cap_exit = tick >= max_samples;
 
         if rebound_exit || quiet_exit || cap_exit {
@@ -583,9 +599,9 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_settled_snapshot_idle_exits_at_tick_3() {
+    fn wait_for_settled_snapshot_idle_exits_at_tick_4() {
         let mib = 1024 * 1024;
-        let seq = [8000_u64, 8002, 8001, 8000];
+        let seq = [8000_u64, 8002, 8001, 8000, 8000];
         let mut idx = 0;
         let mut sleeps = Vec::new();
         let mut emitted = Vec::new();
@@ -603,17 +619,20 @@ mod tests {
         )
         .expect("idle curve should settle");
 
-        assert_eq!(idx, 3);
-        assert_eq!(emitted.len(), 3);
-        assert_eq!(settled.available_bytes, 8001 * mib);
-        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(750));
+        assert_eq!(idx, 4);
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(settled.available_bytes, 8000 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1000));
     }
 
     #[test]
-    fn wait_for_settled_snapshot_multi_wave_waits_for_second_drop_then_settles() {
+    fn wait_for_settled_snapshot_multi_wave_survives_1s_gap_then_settles() {
         let mib = 1024 * 1024;
-        // Tick 2 pauses flat (+2 MiB), tick 3 drops another 500 MiB, ticks 4-6 settle.
-        let seq = [8200_u64, 8202, 8702, 8705, 8703, 8704, 8704];
+        // Tick 1 frees clean pages (+300 MiB); ticks 2-5 pause for 1.0s while Windows Modified
+        // Page Writer wakes; tick 6 lands +500 MiB wave 2; ticks 7-12 settle for 1.5s.
+        let seq = [
+            8300_u64, 8301, 8300, 8302, 8301, 8800, 8801, 8802, 8800, 8801, 8802, 8801, 8801,
+        ];
         let mut idx = 0;
         let mut sleeps = Vec::new();
         let mut emitted = Vec::new();
@@ -629,19 +648,78 @@ mod tests {
             |d| sleeps.push(d),
             |s| emitted.push(s.available_bytes),
         )
-        .expect("multi-wave curve should settle after final wave");
+        .expect("multi-wave curve should survive 1s inter-wave gap");
 
-        assert_eq!(idx, 6);
-        assert_eq!(emitted.len(), 6);
-        assert_eq!(settled.available_bytes, 8704 * mib);
-        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1500));
+        assert_eq!(idx, 12);
+        assert_eq!(emitted.len(), 12);
+        assert_eq!(settled.available_bytes, 8801 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(3000));
     }
 
     #[test]
-    fn wait_for_settled_snapshot_deep_v_rebound_exits_on_rebound_streak_2() {
+    fn wait_for_settled_snapshot_slow_trickle_does_not_exit_early() {
         let mib = 1024 * 1024;
-        // Ticks 1-2 release +800 MiB; ticks 3-4 rebound down consecutively (rebound_streak == 2).
-        let seq = [8400_u64, 8800, 8780, 8750, 8720];
+        // Tick 1 drops +200 MiB, ticks 2-11 trickle +2 MiB/tick (8 MiB/s), ticks 12-17 flatten.
+        let seq = [
+            8200_u64, 8202, 8204, 8206, 8208, 8210, 8212, 8214, 8216, 8218, 8220, 8220, 8220,
+            8220, 8220, 8220, 8220, 8220,
+        ];
+        let mut idx = 0;
+        let mut sleeps = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                let s = mock_snapshot(seq[idx]);
+                idx += 1;
+                Ok(s)
+            },
+            |d| sleeps.push(d),
+            |_| {},
+        )
+        .expect("slow trickle should finish before exiting");
+
+        assert_eq!(idx, 17);
+        assert_eq!(settled.available_bytes, 8220 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(4250));
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_ignores_brief_jitter_during_release() {
+        let mib = 1024 * 1024;
+        // Tick 1 frees +500 MiB; ticks 2-3 have -9 MiB and -1 MiB background jitter (must NOT
+        // falsely trigger rebound exit); tick 4 lands +400 MiB wave 2; ticks 5-10 settle.
+        let seq = [
+            8500_u64, 8491, 8490, 8900, 8900, 8900, 8900, 8900, 8900, 8900, 8900,
+        ];
+        let mut idx = 0;
+        let mut sleeps = Vec::new();
+
+        let settled = wait_for_settled_snapshot(
+            8000 * mib,
+            SettleConfig::default(),
+            || {
+                let s = mock_snapshot(seq[idx]);
+                idx += 1;
+                Ok(s)
+            },
+            |d| sleeps.push(d),
+            |_| {},
+        )
+        .expect("jitter should not abort wave 2");
+
+        assert_eq!(idx, 10);
+        assert_eq!(settled.available_bytes, 8900 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn wait_for_settled_snapshot_deep_v_rebound_exits_before_quiet_window() {
+        let mib = 1024 * 1024;
+        // Ticks 1-2 release +800 MiB; ticks 3-5 rebound down >=4 MiB/tick with >=16 MiB pullback
+        // (rebound_streak == 3 exits at tick 5 instead of waiting for 6 quiet ticks at tick 8).
+        let seq = [8400_u64, 8800, 8780, 8750, 8720, 8690];
         let mut idx = 0;
         let mut sleeps = Vec::new();
         let mut emitted = Vec::new();
@@ -659,14 +737,14 @@ mod tests {
         )
         .expect("deep-V rebound should exit early");
 
-        assert_eq!(idx, 4);
-        assert_eq!(emitted.len(), 4);
-        assert_eq!(settled.available_bytes, 8750 * mib);
-        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1000));
+        assert_eq!(idx, 5);
+        assert_eq!(emitted.len(), 5);
+        assert_eq!(settled.available_bytes, 8720 * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(1250));
     }
 
     #[test]
-    fn wait_for_settled_snapshot_continuous_fluctuation_hits_hard_cap_16() {
+    fn wait_for_settled_snapshot_continuous_drain_hits_hard_cap_32() {
         let mib = 1024 * 1024;
         let mut step = 0_u64;
         let mut sleeps = Vec::new();
@@ -682,12 +760,12 @@ mod tests {
             |d| sleeps.push(d),
             |s| emitted.push(s.available_bytes),
         )
-        .expect("continuous fluctuation should hit hard cap");
+        .expect("continuous drain should hit hard cap");
 
-        assert_eq!(step, 16);
-        assert_eq!(emitted.len(), 16);
-        assert_eq!(settled.available_bytes, (8000 + 16 * 20) * mib);
-        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(4000));
+        assert_eq!(step, 32);
+        assert_eq!(emitted.len(), 32);
+        assert_eq!(settled.available_bytes, (8000 + 32 * 20) * mib);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(8000));
     }
 
     #[cfg(windows)]

@@ -1,6 +1,11 @@
+import { useEffect, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { Cpu, FolderSync, HardDrive, ScrollText, Settings, Sparkles } from 'lucide-react';
+import pkg from '../../package.json';
 
 export type ViewKey = 'scan' | 'basic' | 'memory' | 'migrator' | 'logs' | 'settings';
+
+const FALLBACK_VERSION = `v${pkg.version}`;
 
 type Props = {
   view: ViewKey;
@@ -11,13 +16,13 @@ type Props = {
   onNavigate: (view: ViewKey) => void;
 };
 
-function Brand() {
+function Brand({ version }: { version: string }) {
   // pointer-events-none lets drags pass through to the drag region underneath.
   return (
     <div className="pointer-events-none flex items-center gap-2">
       <span className="grid size-6 place-items-center rounded-md bg-coral text-xs font-bold text-white">R</span>
       <span className="text-[14px] font-semibold tracking-tight text-coral">RepoSlim</span>
-      <span className="rs-pill bg-hover text-muted">v0.5 Beta</span>
+      <span className="rs-pill bg-hover text-muted">{version}</span>
     </div>
   );
 }
@@ -30,6 +35,25 @@ export function Sidebar({
   showMigrator,
   onNavigate,
 }: Props) {
+  const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const ver = (await getVersion()).trim();
+        if (alive && ver) {
+          setAppVersion(ver.startsWith('v') ? ver : `v${ver}`);
+        }
+      } catch {
+        /* non-Tauri preview or test env: keep package.json fallback silently */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const navItems = [
     { key: 'scan' as const, label: '扫描清理', Icon: HardDrive },
     ...(showBasicCleanup ? [{ key: 'basic' as const, label: '一键清理', Icon: Sparkles }] : []),
@@ -42,11 +66,11 @@ export function Sidebar({
     <aside className={`rs-sidebar flex shrink-0 flex-col pb-3 ${isMac ? 'w-[220px]' : 'w-56'}`}>
       {/* macOS: empty strip is the traffic-light safe area; Windows: brand sits in the caption row. */}
       <div data-tauri-drag-region className="rs-titlebar flex items-center px-5">
-        {!isMac && <Brand />}
+        {!isMac && <Brand version={appVersion} />}
       </div>
       {isMac && (
         <div className="px-4 pb-3">
-          <Brand />
+          <Brand version={appVersion} />
         </div>
       )}
 
