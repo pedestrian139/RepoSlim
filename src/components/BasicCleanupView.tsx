@@ -67,7 +67,8 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
   const [confirmRecycleBin, setConfirmRecycleBin] = useState(false);
 
   const scanSeqRef = useRef(0);
-  const initializedRef = useRef(false);
+  const driveSeqRef = useRef(0);
+  const loadedDrivesRef = useRef(false);
 
   const performScan = useCallback(
     async (drive: string, options?: { applyDefaults?: boolean; keepResultBanner?: boolean }) => {
@@ -99,32 +100,42 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
     [],
   );
 
-  useEffect(() => {
-    if (!active || initializedRef.current) return;
-    initializedRef.current = true;
-    let alive = true;
+  const loadDrivesAndScan = useCallback(async () => {
+    const seq = ++driveSeqRef.current;
     setLoadingDrives(true);
-    listFixedDrives()
-      .then((info) => {
-        if (!alive) return;
-        setDrives(info.drives);
-        const initialDrive = info.default_drive ?? info.drives[0] ?? '';
-        setSelectedDrive(initialDrive);
-        if (initialDrive) {
-          void performScan(initialDrive, { applyDefaults: true });
-        }
-      })
-      .catch((e) => {
-        if (!alive) return;
-        setError(toErrorMessage(e));
-      })
-      .finally(() => {
-        if (alive) setLoadingDrives(false);
-      });
+    setError(null);
+    let initialDrive = '';
+    try {
+      const info = await listFixedDrives();
+      if (seq !== driveSeqRef.current) return;
+      const nextDrives = Array.isArray(info?.drives) ? info.drives : [];
+      loadedDrivesRef.current = true;
+      setDrives(nextDrives);
+      initialDrive = info?.defaultDrive ?? nextDrives[0] ?? '';
+      setSelectedDrive(initialDrive);
+    } catch (e) {
+      if (seq !== driveSeqRef.current) return;
+      setDrives([]);
+      setSelectedDrive('');
+      setError(toErrorMessage(e));
+    } finally {
+      if (seq === driveSeqRef.current) {
+        setLoadingDrives(false);
+      }
+    }
+    if (initialDrive && seq === driveSeqRef.current) {
+      await performScan(initialDrive, { applyDefaults: true });
+    }
+  }, [performScan]);
+
+  useEffect(() => {
+    if (!active || loadedDrivesRef.current) return;
+    void loadDrivesAndScan();
     return () => {
-      alive = false;
+      // Invalidate any in-flight request so React StrictMode double-mount cleanly retries.
+      driveSeqRef.current += 1;
     };
-  }, [active, performScan]);
+  }, [active, loadDrivesAndScan]);
 
   useEffect(() => {
     if (!confirmRecycleBin) return;
@@ -145,7 +156,7 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
   );
 
   const selectedAvailableIds = useMemo(
-    () => items.filter((i) => i.available_on_drive && checkedSet.has(i.id)).map((i) => i.id),
+    () => items.filter((i) => i.availableOnDrive && checkedSet.has(i.id)).map((i) => i.id),
     [items, checkedSet],
   );
 
@@ -159,7 +170,7 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
   );
 
   const handleToggleItem = useCallback((item: BasicCleanupItem) => {
-    if (!item.available_on_drive) return;
+    if (!item.availableOnDrive) return;
     setCheckedIds((prev) =>
       prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id],
     );
@@ -266,7 +277,20 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
 
         {error && (
           <Notice tone="danger" title="操作未完成">
-            {error}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{error}</span>
+              {drives.length === 0 && (
+                <button
+                  type="button"
+                  className="rs-btn rs-btn-sm"
+                  disabled={busy}
+                  onClick={() => void loadDrivesAndScan()}
+                >
+                  <RefreshCw size={12} />
+                  重试
+                </button>
+              )}
+            </div>
           </Notice>
         )}
 
@@ -290,20 +314,35 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
         {/* 2. 5 张简洁分类卡片 */}
         <section className="flex flex-col gap-2.5" aria-label="基础清理分类">
           {items.length === 0 && !loadingDrives && !scanning ? (
-            <div className="rs-card px-5 py-8 text-center text-sm text-muted">
-              请选择本地磁盘并点击「扫描」查看可清理空间。
+            <div className="rs-card flex flex-col items-center gap-3 px-5 py-8 text-center text-sm text-muted">
+              <span>
+                {drives.length === 0
+                  ? '未检测到可用的本地固定磁盘，请确认运行环境后重试。'
+                  : '请选择本地磁盘并点击「扫描」查看可清理空间。'}
+              </span>
+              {drives.length === 0 && (
+                <button
+                  type="button"
+                  className="rs-btn rs-btn-sm"
+                  disabled={busy}
+                  onClick={() => void loadDrivesAndScan()}
+                >
+                  <RefreshCw size={13} />
+                  重试读取盘符
+                </button>
+              )}
             </div>
           ) : (
             items.map((item) => {
               const Icon = getItemIcon(item.id);
-              const disabled = !item.available_on_drive || cleaning;
-              const checked = item.available_on_drive && checkedSet.has(item.id);
+              const disabled = !item.availableOnDrive || cleaning;
+              const checked = item.availableOnDrive && checkedSet.has(item.id);
 
               return (
                 <label
                   key={item.id}
                   className={`rs-card flex items-start gap-3.5 px-4 py-3.5 transition-opacity ${
-                    item.available_on_drive
+                    item.availableOnDrive
                       ? 'cursor-pointer hover:bg-hover/30'
                       : 'cursor-not-allowed opacity-55'
                   }`}
@@ -323,7 +362,7 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-medium text-fg">{item.label}</span>
-                      {!item.default_checked && item.available_on_drive && (
+                      {!item.defaultChecked && item.availableOnDrive && (
                         <span className="rounded bg-hover px-1.5 py-0.5 text-[11px] text-muted">
                           按需勾选
                         </span>
@@ -331,32 +370,32 @@ export function BasicCleanupView({ active, onOpenMigrator, onNotify }: Props) {
                     </div>
                     <p className="mt-0.5 text-xs text-muted">{item.description}</p>
 
-                    {!item.available_on_drive && item.note && (
+                    {!item.availableOnDrive && item.note && (
                       <p className="mt-1.5 text-[11px] text-muted">{item.note}</p>
                     )}
 
-                    {item.available_on_drive && item.running_processes.length > 0 && (
+                    {item.availableOnDrive && item.runningProcesses.length > 0 && (
                       <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted">
                         <AlertTriangle size={12} className="shrink-0 text-accent" />
                         <span>
-                          检测到 {item.running_processes.join('、')} 正在运行，建议先关闭浏览器以清理更彻底（正在占用的文件会自动跳过）
+                          检测到 {item.runningProcesses.join('、')} 正在运行，建议先关闭浏览器以清理更彻底（正在占用的文件会自动跳过）
                         </span>
                       </p>
                     )}
 
-                    {item.available_on_drive && item.risk_note && (
-                      <p className="mt-1.5 text-[11px] text-muted">提示：{item.risk_note}</p>
+                    {item.availableOnDrive && item.riskNote && (
+                      <p className="mt-1.5 text-[11px] text-muted">提示：{item.riskNote}</p>
                     )}
                   </div>
 
                   <div className="shrink-0 text-right">
                     <div className="text-sm font-semibold tabular-nums text-fg">
-                      {item.available_on_drive ? formatBasicCleanupBytes(item.bytes) : '—'}
+                      {item.availableOnDrive ? formatBasicCleanupBytes(item.bytes) : '—'}
                     </div>
                     <div className="mt-0.5 text-[11px] text-muted">
-                      {item.available_on_drive
-                        ? item.file_count > 0
-                          ? `${item.file_count} 项`
+                      {item.availableOnDrive
+                        ? item.fileCount > 0
+                          ? `${item.fileCount} 项`
                           : '暂无可清理'
                         : '不在当前盘'}
                     </div>

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Available local fixed drives on Windows and the recommended default drive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct FixedDrivesInfo {
     pub drives: Vec<String>,
     pub default_drive: Option<String>,
@@ -26,6 +27,7 @@ pub struct FixedDrivesInfo {
 
 /// Scan metadata and size summary for a single basic cleanup category.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BasicCleanupItem {
     pub id: String,
     pub label: String,
@@ -42,6 +44,7 @@ pub struct BasicCleanupItem {
 
 /// Full scan report for a selected drive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BasicCleanupScanResult {
     pub drive: String,
     pub items: Vec<BasicCleanupItem>,
@@ -49,6 +52,7 @@ pub struct BasicCleanupScanResult {
 
 /// Per-category execution summary returned by `run_basic_cleanup`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BasicCleanupItemRunResult {
     pub id: String,
     pub label: String,
@@ -60,6 +64,7 @@ pub struct BasicCleanupItemRunResult {
 
 /// Aggregate execution summary returned by `run_basic_cleanup`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BasicCleanupRunResult {
     pub drive: String,
     pub freed_bytes: u64,
@@ -1373,6 +1378,70 @@ mod tests {
             Some(r"D:\".to_string())
         );
         assert_eq!(extract_drive_root(Path::new("中文无盘符")), None);
+    }
+
+    #[test]
+    fn serde_outputs_use_camel_case_contract() {
+        let drives_json = serde_json::to_value(super::FixedDrivesInfo {
+            drives: vec![r"C:\".to_string(), r"D:\".to_string()],
+            default_drive: Some(r"C:\".to_string()),
+        })
+        .unwrap();
+        assert_eq!(drives_json["defaultDrive"], r"C:\");
+        assert!(drives_json.get("default_drive").is_none());
+
+        let scan_json = serde_json::to_value(super::BasicCleanupScanResult {
+            drive: r"C:\".to_string(),
+            items: vec![super::BasicCleanupItem {
+                id: ITEM_TEMP.to_string(),
+                label: "用户临时文件".to_string(),
+                description: "desc".to_string(),
+                default_checked: true,
+                risk_note: Some("note".to_string()),
+                available_on_drive: true,
+                resolved_drive: Some(r"C:\".to_string()),
+                bytes: 128,
+                file_count: 2,
+                running_processes: vec!["msedge.exe".to_string()],
+                note: None,
+            }],
+        })
+        .unwrap();
+        let item_json = &scan_json["items"][0];
+        assert_eq!(item_json["defaultChecked"], true);
+        assert_eq!(item_json["riskNote"], "note");
+        assert_eq!(item_json["availableOnDrive"], true);
+        assert_eq!(item_json["resolvedDrive"], r"C:\");
+        assert_eq!(item_json["fileCount"], 2);
+        assert_eq!(item_json["runningProcesses"][0], "msedge.exe");
+        assert!(item_json.get("default_checked").is_none());
+        assert!(item_json.get("available_on_drive").is_none());
+
+        let run_json = serde_json::to_value(super::BasicCleanupRunResult {
+            drive: r"C:\".to_string(),
+            freed_bytes: 1024,
+            deleted_files: 3,
+            skipped_files: 1,
+            items: vec![super::BasicCleanupItemRunResult {
+                id: ITEM_TEMP.to_string(),
+                label: "用户临时文件".to_string(),
+                freed_bytes: 1024,
+                deleted_files: 3,
+                skipped_files: 1,
+                skipped_reason: Some("in use".to_string()),
+            }],
+        })
+        .unwrap();
+        assert_eq!(run_json["freedBytes"], 1024);
+        assert_eq!(run_json["deletedFiles"], 3);
+        assert_eq!(run_json["skippedFiles"], 1);
+        assert!(run_json.get("freed_bytes").is_none());
+        let run_item_json = &run_json["items"][0];
+        assert_eq!(run_item_json["freedBytes"], 1024);
+        assert_eq!(run_item_json["deletedFiles"], 3);
+        assert_eq!(run_item_json["skippedFiles"], 1);
+        assert_eq!(run_item_json["skippedReason"], "in use");
+        assert!(run_item_json.get("skipped_reason").is_none());
     }
 
     #[cfg(windows)]

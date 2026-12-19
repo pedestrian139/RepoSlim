@@ -272,20 +272,20 @@ export async function pickDirectory(options?: {
 
 export interface FixedDrivesInfo {
   drives: string[];
-  default_drive: string | null;
+  defaultDrive: string | null;
 }
 
 export interface BasicCleanupItem {
   id: string;
   label: string;
   description: string;
-  default_checked: boolean;
-  risk_note: string | null;
-  available_on_drive: boolean;
-  resolved_drive: string | null;
+  defaultChecked: boolean;
+  riskNote: string | null;
+  availableOnDrive: boolean;
+  resolvedDrive: string | null;
   bytes: number;
-  file_count: number;
-  running_processes: string[];
+  fileCount: number;
+  runningProcesses: string[];
   note: string | null;
 }
 
@@ -297,23 +297,23 @@ export interface BasicCleanupScanResult {
 export interface BasicCleanupItemRunResult {
   id: string;
   label: string;
-  freed_bytes: number;
-  deleted_files: number;
-  skipped_files: number;
-  skipped_reason: string | null;
+  freedBytes: number;
+  deletedFiles: number;
+  skippedFiles: number;
+  skippedReason: string | null;
 }
 
 export interface BasicCleanupRunResult {
   drive: string;
-  freed_bytes: number;
-  deleted_files: number;
-  skipped_files: number;
+  freedBytes: number;
+  deletedFiles: number;
+  skippedFiles: number;
   items: BasicCleanupItemRunResult[];
 }
 
 export function listFixedDrives(): Promise<FixedDrivesInfo> {
   if (!isTauriRuntime()) {
-    return Promise.resolve({ drives: [], default_drive: null });
+    return Promise.resolve({ drives: [], defaultDrive: null });
   }
   return invoke<FixedDrivesInfo>('list_fixed_drives');
 }
@@ -340,7 +340,7 @@ export function getDefaultBasicCleanupCheckedIds(
   items: ReadonlyArray<BasicCleanupItem>,
 ): string[] {
   return items
-    .filter((item) => item.available_on_drive && item.default_checked)
+    .filter((item) => item.availableOnDrive && item.defaultChecked)
     .map((item) => item.id);
 }
 
@@ -355,7 +355,7 @@ export function reconcileBasicCleanupCheckedIds(
   }
   const prevSet = new Set(prevChecked);
   return items
-    .filter((item) => item.available_on_drive && prevSet.has(item.id))
+    .filter((item) => item.availableOnDrive && prevSet.has(item.id))
     .map((item) => item.id);
 }
 
@@ -366,7 +366,7 @@ export function calcBasicCleanupSelectedBytes(
 ): number {
   const checkedSet = new Set(checkedIds);
   return items.reduce((sum, item) => {
-    if (!item.available_on_drive || !checkedSet.has(item.id)) return sum;
+    if (!item.availableOnDrive || !checkedSet.has(item.id)) return sum;
     return sum + Math.max(0, item.bytes);
   }, 0);
 }
@@ -387,11 +387,11 @@ export function formatBasicCleanupBytes(bytes: number): string {
 
 /** Formats the cleanup completion summary including skipped in-use file count. */
 export function formatBasicCleanupResultSummary(result: BasicCleanupRunResult): string {
-  const freed = formatBasicCleanupBytes(result.freed_bytes);
-  if (result.skipped_files > 0) {
-    return `已释放 ${freed}，跳过 ${result.skipped_files} 个正在使用的文件`;
+  const freed = formatBasicCleanupBytes(result.freedBytes);
+  if (result.skippedFiles > 0) {
+    return `已释放 ${freed}，跳过 ${result.skippedFiles} 个正在使用的文件`;
   }
-  if (result.deleted_files > 0 || result.freed_bytes > 0) {
+  if (result.deletedFiles > 0 || result.freedBytes > 0) {
     return `已释放 ${freed}，跳过 0 个正在使用的文件`;
   }
   return `已释放 0 B，跳过 0 个正在使用的文件`;
