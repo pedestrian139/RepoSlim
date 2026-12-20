@@ -26,9 +26,9 @@
 
 | 系统 | 推荐文件 | 适用场景 |
 | :--- | :--- | :--- |
-| **Windows（安装版）** | `RepoSlim_0.6.0_x64-setup.exe` | 标准安装向导，自动创建快捷方式与卸载入口 |
-| **Windows（绿色版）** | `RepoSlim_v0.6.0_x64_portable.exe` | 单文件免安装，双击直接运行 |
-| **macOS（通用版）** | `RepoSlim_0.6.0_universal.dmg` | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
+| **Windows（安装版）** | `RepoSlim_1.0.0_x64-setup.exe` | 标准安装向导，自动创建快捷方式与卸载入口 |
+| **Windows（绿色版）** | `RepoSlim_v1.0.0_x64_portable.exe` | 单文件免安装，双击直接运行 |
+| **macOS（通用版）** | `RepoSlim_1.0.0_universal.dmg` | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
 
 <details>
 <summary>💡 首次启动弹出「未知发布者 / 无法验证开发者」提示？（点此展开解决方法）</summary>
@@ -103,6 +103,11 @@
 - 启动时调用 `get_runtime_os` 在 `<html>` 挂载 `data-os="windows" | "macos"`，90% 组件共用 + 10% CSS 令牌差异：
   - **Windows (Fluent 2)**：采用纯色多层层级（主动规避在 Win10 下易引发拖窗掉帧的 Acrylic 模糊），启动钩子切换无边框沉浸顶栏并绘制原生比例控制键。
   - **macOS (Apple HIG)**：采用 `titleBarStyle: "Overlay"` 保留原生圆角与红黄绿交通灯，融合半透明质感侧边栏与胶囊选中态。
+
+### 9. 空间清理工作台、毫秒级一键清理与应用内更新
+- **空间清理工作台（一键清理 / 开发缓存 / 空间分析）**：侧边栏聚焦 4 项核心入口（空间清理 / 软件搬家 / 内存释放 / 清理日志）；「空间清理」内通过子标签整合「一键清理」（Windows 专属，macOS 自动隐藏）、「开发缓存」与多线程「空间分析」（不跟随软链与 NTFS Junction，支持目录占比下钻、大文件 Top 100、受保护路径拦截、二次确认移入回收站及 Windows 端「去搬家」路径联动）。
+- **一键清理按盘符筛选与毫秒级扫描**：Windows 扫描引擎采用原生 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）与 Rayon 全并发实现，一次全盘扫描后纯前端按盘符即时筛选（隐藏无关项、所见即所清），回收站支持全盘汇总与单盘精准清空。
+- **应用内手动检查更新（零静默联网 + Ed25519 签名）**：集成 Tauri v2 官方更新插件与 Ed25519 签名校验，无后台静默联网请求，仅在用户手动触发时检查更新，支持进度条一键更新与 GitHub 手动下载兜底。
 
 ---
 
