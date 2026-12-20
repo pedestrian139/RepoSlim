@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { Cpu, FolderSync, HardDrive, ScrollText, Settings, Sparkles } from 'lucide-react';
+import { Cpu, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
 import pkg from '../../package.json';
+import { UpdateChecker } from './UpdateChecker';
 
-export type ViewKey = 'scan' | 'basic' | 'memory' | 'migrator' | 'logs' | 'settings';
+export type ViewKey = 'cleanup' | 'migrator' | 'memory' | 'logs' | 'settings';
 
 const FALLBACK_VERSION = `v${pkg.version}`;
 
 type Props = {
   view: ViewKey;
   isMac: boolean;
-  showBasicCleanup: boolean;
   showMemoryRelease: boolean;
   showMigrator: boolean;
   onNavigate: (view: ViewKey) => void;
@@ -23,6 +23,7 @@ function Brand({ version }: { version: string }) {
       <span className="grid size-6 place-items-center rounded-md bg-coral text-xs font-bold text-white">R</span>
       <span className="text-[14px] font-semibold tracking-tight text-coral">RepoSlim</span>
       <span className="rs-pill bg-hover text-muted">{version}</span>
+      <UpdateChecker currentVersion={version} />
     </div>
   );
 }
@@ -30,7 +31,6 @@ function Brand({ version }: { version: string }) {
 export function Sidebar({
   view,
   isMac,
-  showBasicCleanup,
   showMemoryRelease,
   showMigrator,
   onNavigate,
@@ -55,10 +55,9 @@ export function Sidebar({
   }, []);
 
   const navItems = [
-    { key: 'scan' as const, label: '扫描清理', Icon: HardDrive },
-    ...(showBasicCleanup ? [{ key: 'basic' as const, label: '一键清理', Icon: Sparkles }] : []),
-    ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
+    { key: 'cleanup' as const, label: '空间清理', Icon: HardDrive },
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
+    ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
   ];
 

@@ -21,14 +21,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::journal::load_migrations;
+#[cfg(any(windows, test))]
+use crate::migrator::normalize_comparable_path;
 use crate::migrator::preflight::{
     is_common_container_path, is_protected_system_path, scan_source_tree_readonly,
 };
-#[cfg(any(windows, test))]
-use crate::migrator::normalize_comparable_path;
 use crate::migrator::{
-    clean_display_path, path_is_same_or_descendant, paths_equal,
-    strip_nt_and_verbatim_prefix, MigrationRecord,
+    clean_display_path, path_is_same_or_descendant, paths_equal, strip_nt_and_verbatim_prefix,
+    MigrationRecord,
 };
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
@@ -334,9 +334,7 @@ pub fn scan_advanced_migration_targets(
                 let is_reparse = is_symlink_or_reparse(&meta);
 
                 let (size_bytes, risk_level, block_reason) = if item.already_migrated {
-                    let bytes = ledger_record
-                        .map(|r| r.total_bytes)
-                        .unwrap_or(0);
+                    let bytes = ledger_record.map(|r| r.total_bytes).unwrap_or(0);
                     (bytes, item.risk_level, item.block_reason)
                 } else if is_reparse {
                     (
@@ -676,7 +674,10 @@ pub(crate) fn evaluate_uninstall_entries(
     // Group by normalized directory path to detect multi-app shared directory collisions.
     let mut grouped_map: HashMap<String, Vec<Intermediate>> = HashMap::new();
     for item in intermediates {
-        grouped_map.entry(item.norm_key.clone()).or_default().push(item);
+        grouped_map
+            .entry(item.norm_key.clone())
+            .or_default()
+            .push(item);
     }
 
     let mut groups: Vec<Vec<Intermediate>> = grouped_map.into_values().collect();
@@ -854,10 +855,7 @@ fn has_ambiguous_trailing_subdirs(dir: &Path) -> bool {
         .to_string_lossy()
         .replace('/', r"\");
     let trimmed = raw.trim_end_matches('\\');
-    let segs: Vec<&str> = trimmed
-        .split('\\')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
     let Some(&last_seg) = segs.last() else {
         return false;
     };
@@ -942,7 +940,10 @@ pub(crate) fn extract_executable_path(raw: &str) -> Option<PathBuf> {
 
     // 1. Strip outer quotes FIRST so `"\??\C:\..."` and `"\SystemRoot\..."` expand cleanly.
     let (was_quoted, extracted) = if let Some(after_quote) = trimmed_raw.strip_prefix('"') {
-        (true, after_quote.split('"').next().unwrap_or_default().trim())
+        (
+            true,
+            after_quote.split('"').next().unwrap_or_default().trim(),
+        )
     } else {
         (false, trimmed_raw)
     };
@@ -1013,9 +1014,10 @@ fn extract_unquoted_binary_prefix(s: &str) -> &str {
     for ext in [".exe", ".ico", ".dll", ".sys", ".bat", ".cmd", ".com"] {
         for (pos, _) in lower.match_indices(ext) {
             let end = pos + ext.len();
-            let boundary_ok = s.as_bytes().get(end).is_none_or(|b| {
-                matches!(*b, b' ' | b'\t' | b',' | b'/' | b'-' | b'"')
-            });
+            let boundary_ok = s
+                .as_bytes()
+                .get(end)
+                .is_none_or(|b| matches!(*b, b' ' | b'\t' | b',' | b'/' | b'-' | b'"'));
             if boundary_ok {
                 match best_match {
                     Some((best_pos, _)) if pos >= best_pos => {}
@@ -1085,7 +1087,10 @@ fn has_distinct_shared_apps(entries: &[&RawUninstallEntry]) -> bool {
             continue;
         }
 
-        let same_publisher = match (&first_pub, other.publisher.as_deref().map(normalize_app_token)) {
+        let same_publisher = match (
+            &first_pub,
+            other.publisher.as_deref().map(normalize_app_token),
+        ) {
             (Some(a), Some(b)) if !b.is_empty() => a == &b,
             _ => false,
         };
@@ -1776,7 +1781,15 @@ mod windows_platform {
 
     pub(super) fn collect_common_seeds() -> Vec<CandidateSeed> {
         let mut seeds = Vec::new();
-        let home = user_profile_dir();
+        let mut push = |name: &str, category, path: PathBuf, default_risk, note: Option<&str>| {
+            seeds.push(CandidateSeed {
+                name: name.into(),
+                category,
+                path,
+                default_risk,
+                warning_note: note.map(Into::into),
+            });
+        };
         let docs = user_documents_dir();
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
@@ -1784,79 +1797,76 @@ mod windows_platform {
         let roaming_app_data = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        const WECHAT_NOTE: Option<&str> = Some("迁移前请先完全退出微信客户端");
+        const QQ_NOTE: Option<&str> = Some("迁移前请先完全退出 QQ 客户端");
+        const FEISHU_NOTE: Option<&str> = Some("迁移前请先完全退出飞书客户端");
+        const DING_NOTE: Option<&str> = Some("迁移前请先完全退出钉钉客户端");
 
-        // 1. WeChat (Registry FileSavePath -> global config fallback -> default Documents folders).
+        // 1. WeChat (Registry FileSavePath -> global config -> defaults), QQ / QQNT, and WXWork.
         if let Some(ref docs_dir) = docs {
             if let Some(key) = open_reg_key(HKEY_CURRENT_USER, r"Software\Tencent\WeChat", KEY_READ)
             {
-                if let Some(raw) = query_reg_string(key.0, "FileSavePath") {
-                    if let Some(resolved) = expand_wechat_save_path(&raw, docs_dir) {
-                        seeds.push(CandidateSeed {
-                            name: "微信数据目录 (WeChat Files)".to_string(),
-                            category: MigrationCategory::Social,
-                            path: resolved,
-                            default_risk: MigrationRiskLevel::Safe,
-                            warning_note: Some("迁移前请先完全退出微信客户端".to_string()),
-                        });
-                    }
+                if let Some(p) = query_reg_string(key.0, "FileSavePath")
+                    .and_then(|r| expand_wechat_save_path(&r, docs_dir))
+                {
+                    push(
+                        "微信数据目录 (WeChat Files)",
+                        MigrationCategory::Social,
+                        p,
+                        MigrationRiskLevel::Safe,
+                        WECHAT_NOTE,
+                    );
                 }
             }
-
             if let Some(ref roaming) = roaming_app_data {
-                let global_cfg = roaming
+                let cfg = roaming
                     .join("Tencent")
                     .join("WeChat")
                     .join("All Users")
                     .join("config")
                     .join("3ebffe94.ini");
-                if let Ok(content) = fs::read_to_string(&global_cfg) {
-                    if let Some(resolved) = expand_wechat_save_path(&content, docs_dir) {
-                        seeds.push(CandidateSeed {
-                            name: "微信数据目录 (WeChat Files)".to_string(),
-                            category: MigrationCategory::Social,
-                            path: resolved,
-                            default_risk: MigrationRiskLevel::Safe,
-                            warning_note: Some("迁移前请先完全退出微信客户端".to_string()),
-                        });
-                    }
+                if let Some(p) = fs::read_to_string(&cfg)
+                    .ok()
+                    .and_then(|c| expand_wechat_save_path(&c, docs_dir))
+                {
+                    push(
+                        "微信数据目录 (WeChat Files)",
+                        MigrationCategory::Social,
+                        p,
+                        MigrationRiskLevel::Safe,
+                        WECHAT_NOTE,
+                    );
                 }
             }
-
-            seeds.push(CandidateSeed {
-                name: "微信数据目录 (WeChat Files)".to_string(),
-                category: MigrationCategory::Social,
-                path: docs_dir.join("WeChat Files"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出微信客户端".to_string()),
-            });
-            seeds.push(CandidateSeed {
-                name: "微信 4.x 数据目录 (xwechat_files)".to_string(),
-                category: MigrationCategory::Social,
-                path: docs_dir.join("xwechat_files"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出微信客户端".to_string()),
-            });
-
-            // 2. QQ / QQNT
-            seeds.push(CandidateSeed {
-                name: "QQ / QQNT 数据目录 (Tencent Files)".to_string(),
-                category: MigrationCategory::Social,
-                path: docs_dir.join("Tencent Files"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出 QQ 客户端".to_string()),
-            });
-
-            // 3. Enterprise WeChat (WXWork)
-            seeds.push(CandidateSeed {
-                name: "企业微信数据目录 (WXWork)".to_string(),
-                category: MigrationCategory::Social,
-                path: docs_dir.join("WXWork"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出企业微信客户端".to_string()),
-            });
+            for (name, rel, note) in [
+                ("微信数据目录 (WeChat Files)", "WeChat Files", WECHAT_NOTE),
+                (
+                    "微信 4.x 数据目录 (xwechat_files)",
+                    "xwechat_files",
+                    WECHAT_NOTE,
+                ),
+                (
+                    "QQ / QQNT 数据目录 (Tencent Files)",
+                    "Tencent Files",
+                    QQ_NOTE,
+                ),
+                (
+                    "企业微信数据目录 (WXWork)",
+                    "WXWork",
+                    Some("迁移前请先完全退出企业微信客户端"),
+                ),
+            ] {
+                push(
+                    name,
+                    MigrationCategory::Social,
+                    docs_dir.join(rel),
+                    MigrationRiskLevel::Safe,
+                    note,
+                );
+            }
         }
 
-        // QQ UserDataInfo.ini custom path probe.
+        // 2. QQ UserDataInfo.ini custom save path probe.
         if let Some(public_dir) = std::env::var_os("PUBLIC").filter(|v| !v.is_empty()) {
             let qq_ini = PathBuf::from(public_dir)
                 .join("Documents")
@@ -1866,89 +1876,77 @@ mod windows_platform {
             if let Ok(content) = fs::read_to_string(&qq_ini) {
                 for line in content.lines() {
                     if let Some((k, v)) = line.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("UserDataSavePath") {
-                            let val = v.trim();
-                            if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
-                                seeds.push(CandidateSeed {
-                                    name: "QQ 自定义数据目录".to_string(),
-                                    category: MigrationCategory::Social,
-                                    path: PathBuf::from(val),
-                                    default_risk: MigrationRiskLevel::Safe,
-                                    warning_note: Some("迁移前请先完全退出 QQ 客户端".to_string()),
-                                });
-                            }
+                        let val = v.trim();
+                        if k.trim().eq_ignore_ascii_case("UserDataSavePath")
+                            && !val.is_empty()
+                            && !val.eq_ignore_ascii_case("default")
+                        {
+                            push(
+                                "QQ 自定义数据目录",
+                                MigrationCategory::Social,
+                                PathBuf::from(val),
+                                MigrationRiskLevel::Safe,
+                                QQ_NOTE,
+                            );
                         }
                     }
                 }
             }
         }
 
-        // DingTalk & Feishu / Lark
+        // 3. DingTalk, Feishu / Lark, and user-level apps under %LOCALAPPDATA%\Programs.
         if let Some(ref local) = local_app_data {
-            seeds.push(CandidateSeed {
-                name: "钉钉数据目录 (DingTalk)".to_string(),
-                category: MigrationCategory::Social,
-                path: local.join("DingTalk"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出钉钉客户端".to_string()),
-            });
-            seeds.push(CandidateSeed {
-                name: "飞书数据目录 (Feishu)".to_string(),
-                category: MigrationCategory::Social,
-                path: local.join("Feishu"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出飞书客户端".to_string()),
-            });
-            seeds.push(CandidateSeed {
-                name: "飞书国际版数据目录 (Lark)".to_string(),
-                category: MigrationCategory::Social,
-                path: local.join("Lark"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出飞书客户端".to_string()),
-            });
-
-            // 4. User-level apps under %LOCALAPPDATA%\Programs
-            let programs_dir = local.join("Programs");
-            if let Ok(entries) = fs::read_dir(&programs_dir) {
+            for (name, rel, note) in [
+                ("钉钉数据目录 (DingTalk)", "DingTalk", DING_NOTE),
+                ("飞书数据目录 (Feishu)", "Feishu", FEISHU_NOTE),
+                ("飞书国际版数据目录 (Lark)", "Lark", FEISHU_NOTE),
+            ] {
+                push(
+                    name,
+                    MigrationCategory::Social,
+                    local.join(rel),
+                    MigrationRiskLevel::Safe,
+                    note,
+                );
+            }
+            if let Ok(entries) = fs::read_dir(local.join("Programs")) {
                 for entry in entries.flatten() {
-                    let path = entry.path();
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.trim().is_empty()
-                        || name.eq_ignore_ascii_case("common")
-                        || name.eq_ignore_ascii_case("reposlim")
+                    if !name.trim().is_empty()
+                        && !name.eq_ignore_ascii_case("common")
+                        && !name.eq_ignore_ascii_case("reposlim")
                     {
-                        continue;
+                        push(
+                            &name,
+                            MigrationCategory::UserApp,
+                            entry.path(),
+                            MigrationRiskLevel::Safe,
+                            None,
+                        );
                     }
-                    seeds.push(CandidateSeed {
-                        name,
-                        category: MigrationCategory::UserApp,
-                        path,
-                        default_risk: MigrationRiskLevel::Safe,
-                        warning_note: None,
-                    });
                 }
             }
         }
 
         if let Some(ref roaming) = roaming_app_data {
-            seeds.push(CandidateSeed {
-                name: "飞书缓存与数据 (LarkShell)".to_string(),
-                category: MigrationCategory::Social,
-                path: roaming.join("LarkShell"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出飞书客户端".to_string()),
-            });
-            seeds.push(CandidateSeed {
-                name: "钉钉配置与数据 (DingTalk)".to_string(),
-                category: MigrationCategory::Social,
-                path: roaming.join("DingTalk"),
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: Some("迁移前请先完全退出钉钉客户端".to_string()),
-            });
+            push(
+                "飞书缓存与数据 (LarkShell)",
+                MigrationCategory::Social,
+                roaming.join("LarkShell"),
+                MigrationRiskLevel::Safe,
+                FEISHU_NOTE,
+            );
+            push(
+                "钉钉配置与数据 (DingTalk)",
+                MigrationCategory::Social,
+                roaming.join("DingTalk"),
+                MigrationRiskLevel::Safe,
+                DING_NOTE,
+            );
         }
 
-        // 5. Steam & Epic default game libraries (Caution).
-        let mut steam_paths: Vec<PathBuf> = vec![
+        // 4. Steam & Epic default game libraries (Caution).
+        let mut steam_paths = vec![
             PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps"),
             PathBuf::from(r"C:\Program Files\Steam\steamapps"),
         ];
@@ -1958,118 +1956,120 @@ mod windows_platform {
             }
         }
         for path in steam_paths {
-            seeds.push(CandidateSeed {
-                name: "Steam 游戏库 (steamapps)".to_string(),
-                category: MigrationCategory::UserApp,
+            push(
+                "Steam 游戏库 (steamapps)",
+                MigrationCategory::UserApp,
                 path,
-                default_risk: MigrationRiskLevel::Caution,
-                warning_note: Some(
-                    "游戏本体亦可优先使用 Steam 原生「移动安装文件夹」功能".to_string(),
-                ),
-            });
+                MigrationRiskLevel::Caution,
+                Some("游戏本体亦可优先使用 Steam 原生「移动安装文件夹」功能"),
+            );
         }
-
         for epic_path in [
             r"C:\Program Files\Epic Games",
             r"C:\Program Files (x86)\Epic Games",
         ] {
-            seeds.push(CandidateSeed {
-                name: "Epic Games 游戏库".to_string(),
-                category: MigrationCategory::UserApp,
-                path: PathBuf::from(epic_path),
-                default_risk: MigrationRiskLevel::Caution,
-                warning_note: Some(
-                    "游戏本体亦可优先使用 Epic Games 启动器原生迁移方式".to_string(),
-                ),
-            });
+            push(
+                "Epic Games 游戏库",
+                MigrationCategory::UserApp,
+                PathBuf::from(epic_path),
+                MigrationRiskLevel::Caution,
+                Some("游戏本体亦可优先使用 Epic Games 启动器原生迁移方式"),
+            );
         }
-
-        let _ = home;
         seeds
     }
 
     pub(super) fn collect_dev_cache_seeds() -> Vec<CandidateSeed> {
         let mut seeds = Vec::new();
-        let home = user_profile_dir();
-        let local = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let roaming = std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-
-        let mut push_dev = |name: &str, path: PathBuf, note: Option<&str>| {
-            seeds.push(CandidateSeed {
-                name: name.to_string(),
-                category: MigrationCategory::DevCache,
-                path,
-                default_risk: MigrationRiskLevel::Safe,
-                warning_note: note.map(str::to_string),
-            });
+        let mut push_all = |base: Option<PathBuf>, table: &[(&str, &[&str], Option<&str>)]| {
+            let Some(ref root) = base else { return };
+            for (name, parts, note) in table {
+                let mut path = root.clone();
+                for part in *parts {
+                    path.push(part);
+                }
+                seeds.push(CandidateSeed {
+                    name: (*name).into(),
+                    category: MigrationCategory::DevCache,
+                    path,
+                    default_risk: MigrationRiskLevel::Safe,
+                    warning_note: note.map(Into::into),
+                });
+            }
         };
 
-        if let Some(ref h) = home {
-            push_dev("Rust Cargo 缓存 (.cargo)", h.join(".cargo"), None);
-            push_dev("Rustup 工具链 (.rustup)", h.join(".rustup"), None);
-            push_dev("Gradle 缓存 (.gradle)", h.join(".gradle"), None);
-            push_dev("Maven 本地仓库 (.m2)", h.join(".m2"), None);
-            push_dev("Bun 全局缓存 (.bun)", h.join(".bun"), None);
-            push_dev("Conda 环境与缓存 (.conda)", h.join(".conda"), None);
-            push_dev("Anaconda3 环境", h.join("anaconda3"), None);
-            push_dev("Miniconda3 环境", h.join("miniconda3"), None);
-            push_dev("Ollama 模型目录 (.ollama)", h.join(".ollama"), Some("迁移前请先停止 Ollama 服务"));
-            push_dev(
-                "HuggingFace 模型缓存",
-                h.join(".cache").join("huggingface"),
-                None,
-            );
-            push_dev(
-                "Android 模拟器镜像 (.android/avd)",
-                h.join(".android").join("avd"),
-                Some("迁移前请先关闭 Android 模拟器"),
-            );
-            push_dev(
-                "VS Code 插件目录 (.vscode/extensions)",
-                h.join(".vscode").join("extensions"),
-                Some("迁移前请先关闭 VS Code"),
-            );
-        }
-
-        if let Some(ref l) = local {
-            push_dev("npm 全局缓存 (npm-cache)", l.join("npm-cache"), None);
-            push_dev("pnpm 全局存储 (pnpm/store)", l.join("pnpm").join("store"), None);
-            push_dev("pnpm 全局存储 (pnpm-store)", l.join("pnpm-store"), None);
-            push_dev("Yarn 全局缓存", l.join("Yarn").join("Cache"), None);
-            push_dev("pip 下载缓存", l.join("pip").join("Cache"), None);
-            push_dev("uv 包缓存", l.join("uv").join("cache"), None);
-            push_dev("Anaconda3 环境", l.join("anaconda3"), None);
-            push_dev("Miniconda3 环境", l.join("miniconda3"), None);
-            push_dev(
-                "Android SDK",
-                l.join("Android").join("Sdk"),
-                Some("迁移前请先关闭 Android Studio 及 adb 进程"),
-            );
-            push_dev(
-                "JetBrains IDE 缓存",
-                l.join("JetBrains"),
-                Some("迁移前请先关闭所有 JetBrains IDE"),
-            );
-        }
-
-        if let Some(ref r) = roaming {
-            push_dev("npm 全局缓存 (Roaming/npm-cache)", r.join("npm-cache"), None);
-            push_dev(
-                "VS Code 缓存 (Code/Cache)",
-                r.join("Code").join("Cache"),
-                Some("迁移前请先关闭 VS Code"),
-            );
-            push_dev(
-                "VS Code 编译缓存 (Code/CachedData)",
-                r.join("Code").join("CachedData"),
-                Some("迁移前请先关闭 VS Code"),
-            );
-        }
-
+        push_all(
+            user_profile_dir(),
+            &[
+                ("Rust Cargo 缓存 (.cargo)", &[".cargo"], None),
+                ("Rustup 工具链 (.rustup)", &[".rustup"], None),
+                ("Gradle 缓存 (.gradle)", &[".gradle"], None),
+                ("Maven 本地仓库 (.m2)", &[".m2"], None),
+                ("Bun 全局缓存 (.bun)", &[".bun"], None),
+                ("Conda 环境与缓存 (.conda)", &[".conda"], None),
+                ("Anaconda3 环境", &["anaconda3"], None),
+                ("Miniconda3 环境", &["miniconda3"], None),
+                (
+                    "Ollama 模型目录 (.ollama)",
+                    &[".ollama"],
+                    Some("迁移前请先停止 Ollama 服务"),
+                ),
+                ("HuggingFace 模型缓存", &[".cache", "huggingface"], None),
+                (
+                    "Android 模拟器镜像 (.android/avd)",
+                    &[".android", "avd"],
+                    Some("迁移前请先关闭 Android 模拟器"),
+                ),
+                (
+                    "VS Code 插件目录 (.vscode/extensions)",
+                    &[".vscode", "extensions"],
+                    Some("迁移前请先关闭 VS Code"),
+                ),
+            ],
+        );
+        push_all(
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            &[
+                ("npm 全局缓存 (npm-cache)", &["npm-cache"], None),
+                ("pnpm 全局存储 (pnpm/store)", &["pnpm", "store"], None),
+                ("pnpm 全局存储 (pnpm-store)", &["pnpm-store"], None),
+                ("Yarn 全局缓存", &["Yarn", "Cache"], None),
+                ("pip 下载缓存", &["pip", "Cache"], None),
+                ("uv 包缓存", &["uv", "cache"], None),
+                ("Anaconda3 环境", &["anaconda3"], None),
+                ("Miniconda3 环境", &["miniconda3"], None),
+                (
+                    "Android SDK",
+                    &["Android", "Sdk"],
+                    Some("迁移前请先关闭 Android Studio 及 adb 进程"),
+                ),
+                (
+                    "JetBrains IDE 缓存",
+                    &["JetBrains"],
+                    Some("迁移前请先关闭所有 JetBrains IDE"),
+                ),
+            ],
+        );
+        push_all(
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            &[
+                ("npm 全局缓存 (Roaming/npm-cache)", &["npm-cache"], None),
+                (
+                    "VS Code 缓存 (Code/Cache)",
+                    &["Code", "Cache"],
+                    Some("迁移前请先关闭 VS Code"),
+                ),
+                (
+                    "VS Code 编译缓存 (Code/CachedData)",
+                    &["Code", "CachedData"],
+                    Some("迁移前请先关闭 VS Code"),
+                ),
+            ],
+        );
         seeds
     }
 
@@ -2263,7 +2263,9 @@ mod tests {
             uninstall_string: None,
             system_component: false,
         }];
-        let service_paths = vec![PathBuf::from(r"C:\Program Files\MyDbServer\bin\dbservice.exe")];
+        let service_paths = vec![PathBuf::from(
+            r"C:\Program Files\MyDbServer\bin\dbservice.exe",
+        )];
 
         let evaluated = evaluate_uninstall_entries(entries, &service_paths, &[]);
         assert_eq!(evaluated.len(), 1);
@@ -2369,8 +2371,10 @@ mod tests {
         assert!(target_block.is_some());
 
         // Unrelated directory -> allowed.
-        let (other_migrated, other_block) =
-            check_ledger_conflict(Path::new(r"C:\Users\Alice\Documents\Tencent Files"), &ledger);
+        let (other_migrated, other_block) = check_ledger_conflict(
+            Path::new(r"C:\Users\Alice\Documents\Tencent Files"),
+            &ledger,
+        );
         assert!(!other_migrated);
         assert!(other_block.is_none());
     }
@@ -2640,7 +2644,11 @@ mod tests {
             ResolvedInstallDir::AmbiguousSubdir(_)
         ));
         assert!(matches!(
-            resolve_uninstall_install_dir(Some(r"C:\Users\Alice\AppData\Local\Discord\app-1.0.9"), None, None),
+            resolve_uninstall_install_dir(
+                Some(r"C:\Users\Alice\AppData\Local\Discord\app-1.0.9"),
+                None,
+                None
+            ),
             ResolvedInstallDir::AmbiguousSubdir(_)
         ));
         assert!(matches!(

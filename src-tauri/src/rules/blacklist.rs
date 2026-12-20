@@ -77,7 +77,37 @@ pub fn is_blacklisted_with_home(path: &Path, home_dir: Option<&Path>) -> bool {
         });
     };
 
-    let norm = normalize_lexical_slash(raw);
+    let trimmed = raw.trim();
+    if is_blocked_windows_namespace(trimmed) {
+        return true;
+    }
+
+    // Zero-allocation fast path for clean drive-rooted Windows paths (`C:\...` or `\\?\C:\...`)
+    // containing no `/`, duplicate `\`, or `.` / `..` segments.
+    if let Some((drive_byte, rest)) = try_clean_windows_drive_path(trimmed) {
+        if rest.split('\\').any(is_sensitive_component) {
+            return true;
+        }
+        let rest_trimmed = rest.trim_end_matches('\\');
+        if WINDOWS_SYSTEM_DIRS
+            .iter()
+            .any(|dir| matches_dir_or_descendant_ci(rest_trimmed, dir))
+        {
+            return true;
+        }
+        if let Some(home) = home_dir.and_then(|h| h.to_str()) {
+            let home_trimmed = home.trim();
+            if let Some((home_drive, home_rest)) = try_clean_windows_drive_path(home_trimmed) {
+                return drive_byte.eq_ignore_ascii_case(&home_drive)
+                    && rest_trimmed.eq_ignore_ascii_case(home_rest.trim_end_matches('\\'));
+            }
+            // Fall through to full lexical path only if `home_dir` is non-canonical.
+        } else {
+            return false;
+        }
+    }
+
+    let norm = normalize_lexical_slash(trimmed);
     if norm.is_empty() {
         return false;
     }
@@ -141,6 +171,62 @@ pub fn is_blacklisted_with_home(path: &Path, home_dir: Option<&Path>) -> bool {
         }
     }
 
+    false
+}
+
+fn try_clean_windows_drive_path(trimmed: &str) -> Option<(u8, &str)> {
+    let s = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let b = s.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let rest = &s[3..];
+    if rest.is_empty() {
+        return Some((b[0], rest));
+    }
+    if rest.contains('/') {
+        return None;
+    }
+    for seg in rest.trim_end_matches('\\').split('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    Some((b[0], rest))
+}
+
+fn matches_dir_or_descendant_ci(rel: &str, prefix: &str) -> bool {
+    let rb = rel.as_bytes();
+    let pb = prefix.as_bytes();
+    rb.len() >= pb.len()
+        && rb[..pb.len()].eq_ignore_ascii_case(pb)
+        && rb.get(pb.len()).is_none_or(|&c| c == b'\\')
+}
+
+pub(crate) fn is_blocked_windows_namespace(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() < 4 || !matches!(b[0], b'\\' | b'/') || !matches!(b[1], b'\\' | b'/') {
+        return false;
+    }
+    // Win32 device namespace (`\\.\...` or `//./...`).
+    if b[2] == b'.' && matches!(b[3], b'\\' | b'/') {
+        return true;
+    }
+    // Verbatim NT namespace bypasses (`\\?\GLOBALROOT...` and `\\?\Volume{...}`).
+    if b[2] == b'?' && matches!(b[3], b'\\' | b'/') {
+        let rest = &b[4..];
+        if rest.len() >= 10
+            && rest[..10].eq_ignore_ascii_case(b"GLOBALROOT")
+            && rest
+                .get(10)
+                .is_none_or(|c| matches!(*c, b'\\' | b'/'))
+        {
+            return true;
+        }
+        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"Volume{") {
+            return true;
+        }
+    }
     false
 }
 
@@ -327,6 +413,34 @@ mod tests {
         assert!(!is_blacklisted_with_home(
             Path::new("/Users/alice/projects/demo/target"),
             Some(mac_home)
+        ));
+    }
+
+    #[test]
+    fn blocks_win32_device_namespace_and_globalroot_bypasses() {
+        assert!(is_blacklisted_with_home(Path::new(r"\\.\C:\Windows\System32"), None));
+        assert!(is_blacklisted_with_home(
+            Path::new(r"\\.\C:\Users\alice"),
+            Some(Path::new(r"C:\Users\alice"))
+        ));
+        assert!(is_blacklisted_with_home(Path::new(r"\\.\.git\objects"), None));
+        assert!(is_blacklisted_with_home(Path::new(r"\\.\PhysicalDrive0"), None));
+        assert!(is_blacklisted_with_home(Path::new("//./C:/Program Files"), None));
+        assert!(is_blacklisted_with_home(
+            Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows"),
+            None
+        ));
+        assert!(is_blacklisted_with_home(
+            Path::new(r"\\?\Volume{12345678-0000-0000-0000-000000000000}\Windows"),
+            None
+        ));
+        assert!(!is_blacklisted_with_home(
+            Path::new(r"\\?\D:\repos\app\node_modules"),
+            None
+        ));
+        assert!(!is_blacklisted_with_home(
+            Path::new(r"\\server\share\repo\node_modules"),
+            None
         ));
     }
 }

@@ -1,7 +1,26 @@
 //! Thin Tauri IPC command handlers (`#[tauri::command]`) and DTO serialization.
 //! Contains no core scanning or deletion business logic.
 
+use std::path::PathBuf;
+use tauri::Manager;
+
 use crate::rules::{self, CleanRule};
+
+async fn spawn_cmd<T, F>(label: &'static str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("{label} failed: {err}"))?
+}
+
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve AppData directory: {err}"))
+}
 
 /// Returns metadata for all built-in T1 cleaning rules.
 #[tauri::command]
@@ -16,6 +35,7 @@ pub mod v05 {
 
     use tauri::Manager;
 
+    use super::{app_data_dir, spawn_cmd};
     use crate::audit::{self, AUDIT_LOG_FILENAME};
     use crate::cleaner::v05 as v05_cleaner;
     use crate::fs_browser;
@@ -37,42 +57,35 @@ pub mod v05 {
         if trimmed.is_empty() {
             return Err("Scan workspace path cannot be empty.".to_string());
         }
-
-        let target_path = if trimmed == "~"
-            || trimmed.starts_with("~/")
-            || trimmed.starts_with(r"~\")
-        {
-            fs_browser::resolve_user_path(&trimmed)?
-        } else {
-            PathBuf::from(&trimmed)
-        };
-
+        let target_path =
+            if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\") {
+                fs_browser::resolve_user_path(&trimmed)?
+            } else {
+                PathBuf::from(&trimmed)
+            };
         let ignored_path = app
             .path()
             .app_data_dir()
             .ok()
-            .map(|dir| dir.join(IGNORED_PROJECTS_FILENAME));
+            .map(|d| d.join(IGNORED_PROJECTS_FILENAME));
 
-        let (result, cached_targets) = tauri::async_runtime::spawn_blocking(move || {
-            let ignored_keys = match ignored_path.as_deref() {
-                Some(path) => match ignored::load_ignored_keys_from_file(path) {
-                    Ok(keys) => keys,
-                    Err(err) => {
-                        eprintln!(
-                            "[RepoSlim] warning: failed to load ignored projects, proceeding without ignore filter: {err}"
-                        );
-                        HashSet::new()
-                    }
-                },
-                None => HashSet::new(),
-            };
+        let (result, cached) = spawn_cmd("Workspace scan task", move || {
+            let ignored_keys = ignored_path
+                .as_deref()
+                .and_then(|p| {
+                    ignored::load_ignored_keys_from_file(p)
+                        .map_err(|err| {
+                            eprintln!("[RepoSlim] warning: failed to load ignored projects: {err}");
+                        })
+                        .ok()
+                })
+                .unwrap_or_else(HashSet::new);
             v05_scanner::scan_workspace_with_cache_and_ignored(&target_path, &ignored_keys)
                 .map_err(|err| err.to_string())
         })
-        .await
-        .map_err(|err| format!("Workspace scan task failed: {err}"))??;
+        .await?;
 
-        state.replace_all(cached_targets);
+        state.replace_all(cached);
         Ok(result)
     }
 
@@ -88,13 +101,15 @@ pub mod v05 {
             .path()
             .app_data_dir()
             .ok()
-            .map(|dir| dir.join(AUDIT_LOG_FILENAME));
-
-        tauri::async_runtime::spawn_blocking(move || {
-            v05_cleaner::clean_items_v05(&request, &session, audit_path.as_deref())
+            .map(|d| d.join(AUDIT_LOG_FILENAME));
+        spawn_cmd("Workspace clean task", move || {
+            Ok(v05_cleaner::clean_items_v05(
+                &request,
+                &session,
+                audit_path.as_deref(),
+            ))
         })
         .await
-        .map_err(|err| format!("Workspace clean task failed: {err}"))
     }
 
     /// Reads persisted cleanup audit logs from `<AppData>/audit_logs.json`.
@@ -103,15 +118,21 @@ pub mod v05 {
         limit: Option<usize>,
         app: tauri::AppHandle,
     ) -> Result<Vec<AuditLogEntry>, String> {
-        let audit_path = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
-            .join(AUDIT_LOG_FILENAME);
+        let p = app_data_dir(&app)?.join(AUDIT_LOG_FILENAME);
+        spawn_cmd("Audit log read task", move || {
+            audit::read_audit_logs(&p, limit)
+        })
+        .await
+    }
 
-        tauri::async_runtime::spawn_blocking(move || audit::read_audit_logs(&audit_path, limit))
-            .await
-            .map_err(|err| format!("Audit log read task failed: {err}"))?
+    /// Clears persisted cleanup audit logs in `<AppData>/audit_logs.json`.
+    #[tauri::command]
+    pub async fn clear_audit_logs(app: tauri::AppHandle) -> Result<(), String> {
+        let p = app_data_dir(&app)?.join(AUDIT_LOG_FILENAME);
+        spawn_cmd("Audit log clear task", move || {
+            audit::clear_audit_logs_in_file(&p)
+        })
+        .await
     }
 
     /// Returns the runtime OS identifier (`"windows" | "macos" | "linux"`).
@@ -127,15 +148,13 @@ pub mod v05 {
     /// Lists direct subdirectories of `path` (or OS root locations when `path` is empty).
     #[tauri::command]
     pub async fn list_subdirectories(path: Option<String>) -> Result<DirBrowseResult, String> {
-        tauri::async_runtime::spawn_blocking(move || {
+        spawn_cmd("Directory browse task", move || {
             fs_browser::list_subdirectories(path.as_deref())
         })
         .await
-        .map_err(|err| format!("Directory browse task failed: {err}"))?
     }
 
-    /// Resolves `path` (with `~` expansion) to itself if it is an existing directory,
-    /// otherwise walks up to the nearest existing ancestor directory.
+    /// Resolves `path` (with `~` expansion) to itself or the nearest existing ancestor directory.
     #[tauri::command]
     pub async fn resolve_existing_dir(path: Option<String>) -> Option<String> {
         tauri::async_runtime::spawn_blocking(move || {
@@ -146,14 +165,13 @@ pub mod v05 {
         .flatten()
     }
 
-    /// Opens `path` (or nearest ancestor / OS root) in the OS native file manager (Explorer / Finder / xdg-open).
+    /// Opens `path` (or nearest ancestor / OS root) in the native file manager.
     #[tauri::command]
     pub async fn open_in_file_manager(path: Option<String>) -> Result<(), String> {
-        tauri::async_runtime::spawn_blocking(move || {
+        spawn_cmd("Open file manager task", move || {
             fs_browser::open_in_file_manager(path.as_deref())
         })
         .await
-        .map_err(|err| format!("Open file manager task failed: {err}"))?
     }
 
     /// Reads all permanently ignored projects from `<AppData>/ignored_projects.json`.
@@ -161,15 +179,11 @@ pub mod v05 {
     pub async fn get_ignored_projects(
         app: tauri::AppHandle,
     ) -> Result<Vec<IgnoredProjectEntry>, String> {
-        let ignored_path = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
-            .join(IGNORED_PROJECTS_FILENAME);
-
-        tauri::async_runtime::spawn_blocking(move || ignored::load_ignored_from_file(&ignored_path))
-            .await
-            .map_err(|err| format!("Ignored projects read task failed: {err}"))?
+        let p = app_data_dir(&app)?.join(IGNORED_PROJECTS_FILENAME);
+        spawn_cmd("Ignored projects read task", move || {
+            ignored::load_ignored_from_file(&p)
+        })
+        .await
     }
 
     /// Adds or updates permanently ignored projects in `<AppData>/ignored_projects.json`.
@@ -178,17 +192,11 @@ pub mod v05 {
         projects: Vec<IgnoreProjectInput>,
         app: tauri::AppHandle,
     ) -> Result<Vec<IgnoredProjectEntry>, String> {
-        let ignored_path = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
-            .join(IGNORED_PROJECTS_FILENAME);
-
-        tauri::async_runtime::spawn_blocking(move || {
-            ignored::add_ignored_to_file(&ignored_path, projects)
+        let p = app_data_dir(&app)?.join(IGNORED_PROJECTS_FILENAME);
+        spawn_cmd("Ignore projects task", move || {
+            ignored::add_ignored_to_file(&p, projects)
         })
         .await
-        .map_err(|err| format!("Ignore projects task failed: {err}"))?
     }
 
     /// Removes ignored projects matching `paths` from `<AppData>/ignored_projects.json`.
@@ -197,46 +205,21 @@ pub mod v05 {
         paths: Vec<String>,
         app: tauri::AppHandle,
     ) -> Result<Vec<IgnoredProjectEntry>, String> {
-        let ignored_path = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
-            .join(IGNORED_PROJECTS_FILENAME);
-
-        tauri::async_runtime::spawn_blocking(move || {
-            ignored::remove_ignored_from_file(&ignored_path, paths)
+        let p = app_data_dir(&app)?.join(IGNORED_PROJECTS_FILENAME);
+        spawn_cmd("Restore ignored projects task", move || {
+            ignored::remove_ignored_from_file(&p, paths)
         })
         .await
-        .map_err(|err| format!("Restore ignored projects task failed: {err}"))?
     }
 
-    /// Ensures the application data directory exists and opens it in the OS native file manager.
+    /// Ensures the application data directory exists and opens it in the native file manager.
     #[tauri::command]
     pub async fn open_app_data_dir(app: tauri::AppHandle) -> Result<(), String> {
-        let app_data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?;
-
-        tauri::async_runtime::spawn_blocking(move || {
-            fs_browser::open_dir_ensuring_exists(&app_data_dir)
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("Open AppData directory task", move || {
+            fs_browser::open_dir_ensuring_exists(&dir)
         })
         .await
-        .map_err(|err| format!("Open AppData directory task failed: {err}"))?
-    }
-
-    /// Clears persisted cleanup audit logs in `<AppData>/audit_logs.json` to an empty array.
-    #[tauri::command]
-    pub async fn clear_audit_logs(app: tauri::AppHandle) -> Result<(), String> {
-        let audit_path = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))?
-            .join(AUDIT_LOG_FILENAME);
-
-        tauri::async_runtime::spawn_blocking(move || audit::clear_audit_logs_in_file(&audit_path))
-            .await
-            .map_err(|err| format!("Audit log clear task failed: {err}"))?
     }
 }
 
@@ -247,8 +230,9 @@ pub mod migrator_ipc {
     use std::sync::atomic::Ordering;
 
     use serde::Deserialize;
-    use tauri::{Emitter, Manager};
+    use tauri::Emitter;
 
+    use super::{app_data_dir, spawn_cmd};
     use crate::migrator::elevated::{self, ElevatedAction, ElevatedJobResult};
     use crate::migrator::{
         self, CloseProcessReport, DriveInfo, JournalRecoveryReport, LockingProcess,
@@ -257,7 +241,7 @@ pub mod migrator_ipc {
     };
     use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
-    /// Real-time Tauri event channel emitted during forward migration and restore operations.
+    /// Real-time Tauri event channel emitted during migration and restore operations.
     pub const MIGRATION_PROGRESS_EVENT: &str = "migration://progress";
 
     /// IPC request DTO sent by the frontend for `run_directory_migration`.
@@ -273,44 +257,38 @@ pub mod migrator_ipc {
         pub category: Option<MigrationCategory>,
     }
 
-    fn resolve_app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-        app.path()
-            .app_data_dir()
-            .map_err(|err| format!("Failed to resolve AppData directory: {err}"))
-    }
-
     /// Lists all local fixed NTFS drives available as migration targets.
     #[tauri::command]
     pub async fn list_migration_drives() -> Result<Vec<DriveInfo>, String> {
-        tauri::async_runtime::spawn_blocking(migrator::list_available_target_drives)
-            .await
-            .map_err(|err| format!("List migration drives task failed: {err}"))?
+        spawn_cmd(
+            "List migration drives task",
+            migrator::list_available_target_drives,
+        )
+        .await
     }
 
-    /// Scans common user-facing migration targets (Social apps, `%LOCALAPPDATA%\Programs`, Steam/Epic).
+    /// Scans common user-facing migration targets (social apps, `%LOCALAPPDATA%\Programs`, Steam/Epic).
     #[tauri::command]
     pub async fn scan_common_migration_targets(
         app: tauri::AppHandle,
     ) -> Result<Vec<MigrationCandidate>, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            migrator::scan_common_migration_targets(&app_data_dir)
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("Common migration scan task", move || {
+            migrator::scan_common_migration_targets(&dir)
         })
         .await
-        .map_err(|err| format!("Common migration scan task failed: {err}"))?
     }
 
-    /// Scans advanced migration targets (developer C-drive caches + Win32 Uninstall registry).
+    /// Scans advanced migration targets (developer caches + Win32 Uninstall registry).
     #[tauri::command]
     pub async fn scan_advanced_migration_targets(
         app: tauri::AppHandle,
     ) -> Result<Vec<MigrationCandidate>, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            migrator::scan_advanced_migration_targets(&app_data_dir)
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("Advanced migration scan task", move || {
+            migrator::scan_advanced_migration_targets(&dir)
         })
         .await
-        .map_err(|err| format!("Advanced migration scan task failed: {err}"))?
     }
 
     /// Audits an arbitrary user-selected local directory for migration eligibility and size.
@@ -323,58 +301,55 @@ pub mod migrator_ipc {
         if trimmed.is_empty() {
             return Err("请选择有效的本地目录".to_string());
         }
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            migrator::inspect_custom_migration_target(&PathBuf::from(trimmed), &app_data_dir)
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("Custom migration inspect task", move || {
+            migrator::inspect_custom_migration_target(&PathBuf::from(trimmed), &dir)
         })
         .await
-        .map_err(|err| format!("Custom migration inspect task failed: {err}"))?
     }
 
     /// Probes processes holding open handles inside `source_path` via Windows Restart Manager.
     #[tauri::command]
-    pub async fn check_migration_locks(
-        source_path: String,
-    ) -> Result<Vec<LockingProcess>, String> {
+    pub async fn check_migration_locks(source_path: String) -> Result<Vec<LockingProcess>, String> {
         let trimmed = source_path.trim().to_string();
         if trimmed.is_empty() {
             return Err("源目录路径不能为空".to_string());
         }
-        tauri::async_runtime::spawn_blocking(move || {
+        spawn_cmd("Process lock detection task", move || {
             migrator::detect_locking_processes(&PathBuf::from(trimmed))
         })
         .await
-        .map_err(|err| format!("Process lock detection task failed: {err}"))?
     }
 
-    /// Closes allowed locking processes in two stages (`force == false` graceful `WM_CLOSE`,
-    /// `force == true` explicitly confirmed `TerminateProcess`).
+    /// Closes allowed locking processes (`force == false` graceful `WM_CLOSE`, `true` terminate).
     #[tauri::command]
     pub async fn close_migration_locks(
         pids: Vec<u32>,
         force: bool,
     ) -> Result<CloseProcessReport, String> {
-        tauri::async_runtime::spawn_blocking(move || migrator::close_locking_processes(pids, force))
-            .await
-            .map_err(|err| format!("Process close task failed: {err}"))?
+        spawn_cmd("Process close task", move || {
+            migrator::close_locking_processes(pids, force)
+        })
+        .await
     }
 
-    /// Executes a transactional cross-volume directory migration, emitting `migration://progress`.
-    /// Automatically routes `Program Files` / admin-required targets to an on-demand elevated worker.
+    /// Executes a transactional cross-volume directory migration, auto-elevating when required.
     #[tauri::command]
     pub async fn run_directory_migration(
         req: MigrationCommandRequest,
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
     ) -> Result<MigrationRecord, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        let cancel_flag = state.cancel_flag.clone();
-        let run_mutex = state.run_mutex.clone();
-        let elevated_cancel_slot = state.active_elevated_cancel_flag.clone();
+        let dir = app_data_dir(&app)?;
+        let (cancel_flag, run_mutex, elevated_slot) = (
+            state.cancel_flag.clone(),
+            state.run_mutex.clone(),
+            state.active_elevated_cancel_flag.clone(),
+        );
         let app_handle = app.clone();
 
-        tauri::async_runtime::spawn_blocking(move || {
-            let _run_guard = run_mutex
+        spawn_cmd("Directory migration task", move || {
+            let _guard = run_mutex
                 .try_lock()
                 .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
             cancel_flag.store(false, Ordering::SeqCst);
@@ -386,7 +361,7 @@ pub mod migrator_ipc {
 
             if needs_admin && !elevated::is_current_process_elevated() {
                 let result = elevated::run_elevated_job(
-                    &app_data_dir,
+                    &dir,
                     ElevatedAction::Migrate {
                         source_path: req.source_path.trim().to_string(),
                         target_path: req.target_path.trim().to_string(),
@@ -394,48 +369,49 @@ pub mod migrator_ipc {
                         category: req.category,
                         harden_acl,
                     },
-                    &elevated_cancel_slot,
-                    |progress| {
-                        let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
+                    &elevated_slot,
+                    |p| {
+                        let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &p);
                     },
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|e| e.to_string())?;
 
                 return match result {
                     ElevatedJobResult::Migrated { mut record } => {
                         record.requires_admin = true;
-                        migrator::journal::upsert_migration_record(&app_data_dir, record.clone())
-                            .map_err(|err| err.to_string())?;
-                        migrator::journal::remove_journal(&app_data_dir)
-                            .map_err(|err| err.to_string())?;
+                        migrator::journal::upsert_migration_record(&dir, record.clone())
+                            .map_err(|e| e.to_string())?;
+                        migrator::journal::remove_journal(&dir).map_err(|e| e.to_string())?;
                         Ok(record)
                     }
                     _ => Err("提权 Worker 返回了意外的迁移结果类型".to_string()),
                 };
             }
 
-            let internal_req = MigrationRequest {
-                app_name: req.app_name,
-                source_path,
-                target_path,
-                app_data_dir,
-                requires_admin: needs_admin,
-                options: MigrationOptions {
-                    harden_program_files_acl: harden_acl && elevated::is_current_process_elevated(),
-                    ..MigrationOptions::default()
+            migrator::migrate_directory(
+                &MigrationRequest {
+                    app_name: req.app_name,
+                    source_path,
+                    target_path,
+                    app_data_dir: dir,
+                    requires_admin: needs_admin,
+                    options: MigrationOptions {
+                        harden_program_files_acl: harden_acl
+                            && elevated::is_current_process_elevated(),
+                        ..MigrationOptions::default()
+                    },
                 },
-            };
-
-            migrator::migrate_directory(&internal_req, &cancel_flag, |progress| {
-                let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
-            })
-            .map_err(|err| err.to_string())
+                &cancel_flag,
+                |p| {
+                    let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &p);
+                },
+            )
+            .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|err| format!("Directory migration task failed: {err}"))?
     }
 
-    /// Signals the active migration or restore transaction to cancel safely at the next checkpoint.
+    /// Signals the active migration or restore transaction to cancel at the next checkpoint.
     #[tauri::command]
     pub fn cancel_active_migration(state: tauri::State<'_, MigrationState>) -> Result<(), String> {
         state.trigger_cancel();
@@ -447,88 +423,82 @@ pub mod migrator_ipc {
     pub async fn list_migrated_records(
         app: tauri::AppHandle,
     ) -> Result<Vec<MigrationHealthEntry>, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        tauri::async_runtime::spawn_blocking(move || {
-            migrator::inspect_migration_health(&app_data_dir).map_err(|err| err.to_string())
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("List migrated records task", move || {
+            migrator::inspect_migration_health(&dir).map_err(|e| e.to_string())
         })
         .await
-        .map_err(|err| format!("List migrated records task failed: {err}"))?
     }
 
-    /// Restores a previously migrated record losslessly back to its original path, emitting
-    /// `migration://progress`. Automatically elevates when the record requires administrator rights.
+    /// Restores a previously migrated record losslessly back to its original path.
     #[tauri::command]
     pub async fn restore_migrated_record(
         record_id: String,
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
     ) -> Result<(), String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        let cancel_flag = state.cancel_flag.clone();
-        let run_mutex = state.run_mutex.clone();
-        let elevated_cancel_slot = state.active_elevated_cancel_flag.clone();
+        let dir = app_data_dir(&app)?;
+        let (cancel_flag, run_mutex, elevated_slot) = (
+            state.cancel_flag.clone(),
+            state.run_mutex.clone(),
+            state.active_elevated_cancel_flag.clone(),
+        );
         let app_handle = app.clone();
 
-        tauri::async_runtime::spawn_blocking(move || {
-            let _run_guard = run_mutex
+        spawn_cmd("Restore migrated record task", move || {
+            let _guard = run_mutex
                 .try_lock()
                 .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
             cancel_flag.store(false, Ordering::SeqCst);
 
-            let records =
-                migrator::load_migrations(&app_data_dir).map_err(|err| err.to_string())?;
-            let record = records
+            let record = migrator::load_migrations(&dir)
+                .map_err(|e| e.to_string())?
                 .into_iter()
                 .find(|r| r.id == record_id)
                 .ok_or_else(|| format!("migration record not found: {record_id}"))?;
-
             let needs_admin = record.requires_admin
                 || elevated::path_requires_admin(Path::new(&record.source_path));
 
             if needs_admin && !elevated::is_current_process_elevated() {
                 let result = elevated::run_elevated_job(
-                    &app_data_dir,
+                    &dir,
                     ElevatedAction::Restore { record },
-                    &elevated_cancel_slot,
-                    |progress| {
-                        let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
+                    &elevated_slot,
+                    |p| {
+                        let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &p);
                     },
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|e| e.to_string())?;
 
                 return match result {
                     ElevatedJobResult::Restored { report } => {
-                        let _ = migrator::journal::remove_migration_record(
-                            &app_data_dir,
-                            &report.record.id,
-                        )
-                        .map_err(|err| err.to_string())?;
-                        migrator::journal::remove_journal(&app_data_dir)
-                            .map_err(|err| err.to_string())?;
+                        let _ = migrator::journal::remove_migration_record(&dir, &report.record.id)
+                            .map_err(|e| e.to_string())?;
+                        migrator::journal::remove_journal(&dir).map_err(|e| e.to_string())?;
                         Ok(())
                     }
                     _ => Err("提权 Worker 返回了意外的回迁结果类型".to_string()),
                 };
             }
 
-            let restore_req = RestoreRequest {
-                record_id,
-                app_data_dir,
-                options: MigrationOptions::default(),
-            };
-
-            migrator::restore_migrated_dir(&restore_req, &cancel_flag, |progress| {
-                let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &progress);
-            })
-            .map(|_report| ())
-            .map_err(|err| err.to_string())
+            migrator::restore_migrated_dir(
+                &RestoreRequest {
+                    record_id,
+                    app_data_dir: dir,
+                    options: MigrationOptions::default(),
+                },
+                &cancel_flag,
+                |p| {
+                    let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &p);
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|err| format!("Restore migrated record task failed: {err}"))?
     }
 
-    /// Removes an unhealthy/orphan migration ledger entry and optionally unlinks its dangling junction.
-    /// Automatically elevates when unlinking a dangling junction inside a protected system directory.
+    /// Removes an orphan migration record and optionally unlinks its dangling junction.
     #[tauri::command]
     pub async fn remove_orphan_migration_record(
         record_id: String,
@@ -536,31 +506,32 @@ pub mod migrator_ipc {
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
     ) -> Result<(), String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        let run_mutex = state.run_mutex.clone();
-        let elevated_cancel_slot = state.active_elevated_cancel_flag.clone();
+        let dir = app_data_dir(&app)?;
+        let (run_mutex, elevated_slot) = (
+            state.run_mutex.clone(),
+            state.active_elevated_cancel_flag.clone(),
+        );
 
-        tauri::async_runtime::spawn_blocking(move || {
-            let _run_guard = run_mutex
+        spawn_cmd("Remove orphan migration record task", move || {
+            let _guard = run_mutex
                 .try_lock()
                 .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
 
             if remove_dangling_junction && !elevated::is_current_process_elevated() {
-                if let Some(existing) =
-                    migrator::read_journal(&app_data_dir).map_err(|err| err.to_string())?
-                {
+                if let Some(existing) = migrator::read_journal(&dir).map_err(|e| e.to_string())? {
                     return Err(format!(
                         "incomplete migration journal found (tx_id={}); run crash recovery first",
                         existing.tx_id
                     ));
                 }
-
-                let health_items = migrator::inspect_migration_health(&app_data_dir)
-                    .map_err(|err| err.to_string())?;
-                if let Some(entry) = health_items.into_iter().find(|i| i.record.id == record_id) {
+                if let Some(entry) = migrator::inspect_migration_health(&dir)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|i| i.record.id == record_id)
+                {
                     if entry.status == MigrationHealthStatus::Healthy {
                         return Err(
-                            "该迁移记录状态正常，请使用「一键还原」而非清理孤儿记录".to_string(),
+                            "该迁移记录状态正常，请使用「一键还原」而非清理孤儿记录".to_string()
                         );
                     }
                     let src = PathBuf::from(&entry.record.source_path);
@@ -572,22 +543,20 @@ pub mod migrator_ipc {
 
                     if needs_admin && has_reparse {
                         let result = elevated::run_elevated_job(
-                            &app_data_dir,
+                            &dir,
                             ElevatedAction::RemoveDanglingJunction {
                                 source_path: entry.record.source_path,
                             },
-                            &elevated_cancel_slot,
+                            &elevated_slot,
                             |_| {},
                         )
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|e| e.to_string())?;
 
                         return match result {
                             ElevatedJobResult::RemovedDanglingJunction => {
-                                let _ = migrator::journal::remove_migration_record(
-                                    &app_data_dir,
-                                    &record_id,
-                                )
-                                .map_err(|err| err.to_string())?;
+                                let _ =
+                                    migrator::journal::remove_migration_record(&dir, &record_id)
+                                        .map_err(|e| e.to_string())?;
                                 Ok(())
                             }
                             _ => Err("提权 Worker 返回了意外的悬空联接清理结果".to_string()),
@@ -596,84 +565,72 @@ pub mod migrator_ipc {
                 }
             }
 
-            migrator::remove_orphan_migration_record(
-                &app_data_dir,
-                &record_id,
-                remove_dangling_junction,
-            )
-            .map_err(|err| err.to_string())
+            migrator::remove_orphan_migration_record(&dir, &record_id, remove_dangling_junction)
+                .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|err| format!("Remove orphan migration record task failed: {err}"))?
     }
 
     /// Checks `<AppData>/migration_journal.json` on startup and recovers any crashed transaction.
-    /// For admin-required journals when running non-elevated, defers recovery and sets
-    /// `needs_admin_recovery = true` so the UI can prompt the user for on-demand UAC recovery.
     #[tauri::command]
     pub async fn check_and_recover_migration_journal(
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
     ) -> Result<Option<JournalRecoveryReport>, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
+        let dir = app_data_dir(&app)?;
         let run_mutex = state.run_mutex.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let Ok(_run_guard) = run_mutex.try_lock() else {
+        spawn_cmd("Journal recovery task", move || {
+            let Ok(_guard) = run_mutex.try_lock() else {
                 return Ok(None);
             };
-            migrator::recover_incomplete_journal(&app_data_dir).map_err(|err| err.to_string())
+            migrator::recover_incomplete_journal(&dir).map_err(|e| e.to_string())
         })
         .await
-        .map_err(|err| format!("Journal recovery task failed: {err}"))?
     }
 
-    /// Launches a one-shot elevated worker to recover an incomplete admin-protected WAL journal
-    /// and synchronizes `migrations.json` in the standard-privilege main process on success.
+    /// Launches a one-shot elevated worker to recover an admin-protected WAL journal.
     #[tauri::command]
     pub async fn recover_admin_migration_journal(
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
     ) -> Result<JournalRecoveryReport, String> {
-        let app_data_dir = resolve_app_data_dir(&app)?;
-        let run_mutex = state.run_mutex.clone();
-        let elevated_cancel_slot = state.active_elevated_cancel_flag.clone();
-
-        tauri::async_runtime::spawn_blocking(move || {
-            let _run_guard = run_mutex
+        let dir = app_data_dir(&app)?;
+        let (run_mutex, elevated_slot) = (
+            state.run_mutex.clone(),
+            state.active_elevated_cancel_flag.clone(),
+        );
+        spawn_cmd("Admin journal recovery task", move || {
+            let _guard = run_mutex
                 .try_lock()
                 .map_err(|_| "已有正在进行的搬家或还原任务，请等待其完成".to_string())?;
-
             if elevated::is_current_process_elevated() {
-                return migrator::recover_incomplete_journal(&app_data_dir)
-                    .map_err(|err| err.to_string())?
+                return migrator::recover_incomplete_journal(&dir)
+                    .map_err(|e| e.to_string())?
                     .ok_or_else(|| "未检测到待恢复的迁移事务日志".to_string());
             }
-
-            let result = elevated::run_elevated_job(
-                &app_data_dir,
+            match elevated::run_elevated_job(
+                &dir,
                 ElevatedAction::RecoverJournal,
-                &elevated_cancel_slot,
+                &elevated_slot,
                 |_| {},
             )
-            .map_err(|err| err.to_string())?;
-
-            match result {
+            .map_err(|e| e.to_string())?
+            {
                 ElevatedJobResult::RecoveredJournal {
                     report,
                     completed_record,
                     removed_record_id,
                 } => {
                     if let Some(rec) = completed_record {
-                        migrator::journal::upsert_migration_record(&app_data_dir, rec)
-                            .map_err(|err| err.to_string())?;
+                        migrator::journal::upsert_migration_record(&dir, rec)
+                            .map_err(|e| e.to_string())?;
                     }
                     if let Some(rec_id) = removed_record_id {
-                        let _ = migrator::journal::remove_migration_record(&app_data_dir, &rec_id)
-                            .map_err(|err| err.to_string())?;
+                        let _ = migrator::journal::remove_migration_record(&dir, &rec_id)
+                            .map_err(|e| e.to_string())?;
                     }
                     if report.is_some() {
-                        migrator::journal::remove_journal(&app_data_dir)
-                            .map_err(|err| err.to_string())?;
+                        migrator::journal::remove_journal(&dir).map_err(|e| e.to_string())?;
                     }
                     report.ok_or_else(|| "未检测到待恢复的管理员迁移事务日志".to_string())
                 }
@@ -681,12 +638,12 @@ pub mod migrator_ipc {
             }
         })
         .await
-        .map_err(|err| format!("Admin journal recovery task failed: {err}"))?
     }
 }
 
 /// Windows-only beginner basic cleanup ("一键清理") Tauri command handlers.
 pub mod sys_cleaner_ipc {
+    use super::spawn_cmd;
     use crate::sys_cleaner::{
         self, BasicCleanupRunResult, BasicCleanupScanResult, FixedDrivesInfo,
     };
@@ -694,43 +651,37 @@ pub mod sys_cleaner_ipc {
     /// Lists local fixed drives (`DRIVE_FIXED`) on Windows and resolves the default drive.
     #[tauri::command]
     pub async fn list_fixed_drives() -> Result<FixedDrivesInfo, String> {
-        tauri::async_runtime::spawn_blocking(sys_cleaner::list_fixed_drives)
-            .await
-            .map_err(|err| format!("Fixed drives query task failed: {err}"))?
+        spawn_cmd("Fixed drives query task", sys_cleaner::list_fixed_drives).await
     }
 
-    /// Scans the five basic cleanup categories for `drive` (e.g. `C:\`).
+    /// Scans all five basic cleanup categories across the machine in a single pass.
     #[tauri::command]
-    pub async fn scan_basic_cleanup(drive: String) -> Result<BasicCleanupScanResult, String> {
-        tauri::async_runtime::spawn_blocking(move || sys_cleaner::scan_basic_cleanup(drive))
-            .await
-            .map_err(|err| format!("Basic cleanup scan task failed: {err}"))?
+    pub async fn scan_basic_cleanup() -> Result<BasicCleanupScanResult, String> {
+        spawn_cmd("Basic cleanup scan task", sys_cleaner::scan_basic_cleanup).await
     }
 
-    /// Runs basic cleanup for selected category IDs belonging to `drive`.
+    /// Runs basic cleanup for selected category IDs and optional single-drive recycle bin target.
     #[tauri::command]
     pub async fn run_basic_cleanup(
-        drive: String,
         item_ids: Vec<String>,
+        recycle_bin_drive: Option<String>,
     ) -> Result<BasicCleanupRunResult, String> {
-        tauri::async_runtime::spawn_blocking(move || {
-            sys_cleaner::run_basic_cleanup(drive, item_ids)
+        spawn_cmd("Basic cleanup run task", move || {
+            sys_cleaner::run_basic_cleanup(item_ids, recycle_bin_drive)
         })
         .await
-        .map_err(|err| format!("Basic cleanup run task failed: {err}"))?
     }
 }
 
 /// Windows-only no-UAC memory release ("内存释放") Tauri command handlers.
 pub mod memory_cleaner_ipc {
+    use super::spawn_cmd;
     use crate::memory_cleaner::{self, MemorySnapshot, MemoryTrimResult};
 
     /// Reads current physical memory usage and estimated system cache size.
     #[tauri::command]
     pub async fn get_memory_snapshot() -> Result<MemorySnapshot, String> {
-        tauri::async_runtime::spawn_blocking(memory_cleaner::get_memory_snapshot)
-            .await
-            .map_err(|err| format!("Memory snapshot task failed: {err}"))?
+        spawn_cmd("Memory snapshot task", memory_cleaner::get_memory_snapshot).await
     }
 
     /// Trims working sets of eligible background processes while skipping protected targets.
@@ -739,11 +690,81 @@ pub mod memory_cleaner_ipc {
         protected_processes: Vec<String>,
         app: tauri::AppHandle,
     ) -> Result<MemoryTrimResult, String> {
-        tauri::async_runtime::spawn_blocking(move || {
+        spawn_cmd("Memory trim task", move || {
             memory_cleaner::trim_memory(protected_processes, &app)
         })
         .await
-        .map_err(|err| format!("Memory trim task failed: {err}"))?
+    }
+}
+
+/// Cross-platform disk space analyzer ("空间分析") Tauri command handlers.
+pub mod space_analyzer_ipc {
+    use super::spawn_cmd;
+    use crate::space_analyzer::{
+        self, SpaceAnalyzerState, SpaceChildrenView, SpaceScanSummary, SpaceTrashResult,
+        TopFileEntry, SPACE_SCAN_PROGRESS_EVENT,
+    };
+    use tauri::Emitter;
+
+    /// Concurrently scans `target_path` into an in-memory arena tree with throttled progress events.
+    #[tauri::command]
+    pub async fn start_space_scan(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, SpaceAnalyzerState>,
+        target_path: String,
+    ) -> Result<SpaceScanSummary, String> {
+        let shared = state.inner().clone();
+        spawn_cmd("Space scan task", move || {
+            space_analyzer::run_space_scan_with_state(&shared, &target_path, |p| {
+                let _ = app.emit(SPACE_SCAN_PROGRESS_EVENT, p);
+            })
+        })
+        .await
+    }
+
+    /// Signals the active space scan to cancel as soon as possible.
+    #[tauri::command]
+    pub fn cancel_space_scan(state: tauri::State<'_, SpaceAnalyzerState>) -> Result<(), String> {
+        space_analyzer::cancel_scan(state.inner());
+        Ok(())
+    }
+
+    /// Returns immediate children and breadcrumbs for `dir_path` (or root when `None`).
+    #[tauri::command]
+    pub async fn get_space_children(
+        state: tauri::State<'_, SpaceAnalyzerState>,
+        dir_path: Option<String>,
+    ) -> Result<SpaceChildrenView, String> {
+        let shared = state.inner().clone();
+        spawn_cmd("Space children query", move || {
+            space_analyzer::get_children_view(&shared, dir_path)
+        })
+        .await
+    }
+
+    /// Returns the largest regular files (up to 100) from the current scanned tree.
+    #[tauri::command]
+    pub async fn get_space_top_files(
+        state: tauri::State<'_, SpaceAnalyzerState>,
+    ) -> Result<Vec<TopFileEntry>, String> {
+        let shared = state.inner().clone();
+        spawn_cmd("Space top files query", move || {
+            space_analyzer::get_top_files(&shared)
+        })
+        .await
+    }
+
+    /// Moves a validated item inside the scanned root to the OS Recycle Bin and updates the tree.
+    #[tauri::command]
+    pub async fn trash_space_item(
+        state: tauri::State<'_, SpaceAnalyzerState>,
+        path: String,
+    ) -> Result<SpaceTrashResult, String> {
+        let shared = state.inner().clone();
+        spawn_cmd("Space trash task", move || {
+            space_analyzer::trash_item(&shared, path)
+        })
+        .await
     }
 }
 
@@ -754,14 +775,11 @@ mod tests {
     #[test]
     fn get_rules_returns_builtin_t1_rules_with_camel_case_json() {
         let rules = get_rules().expect("get_rules should succeed");
-        assert!(!rules.is_empty());
-
         let json = serde_json::to_value(&rules).unwrap();
-        let first = &json[0];
-        assert_eq!(first["id"], "node-modules");
-        assert_eq!(first["ecosystem"], "node");
-        assert_eq!(first["targetDir"], "node_modules");
-        assert_eq!(first["anchors"][0]["kind"], "siblingFile");
-        assert_eq!(first["anchors"][0]["value"], "package.json");
+        assert_eq!(json[0]["id"], "node-modules");
+        assert_eq!(json[0]["ecosystem"], "node");
+        assert_eq!(json[0]["targetDir"], "node_modules");
+        assert_eq!(json[0]["anchors"][0]["kind"], "siblingFile");
+        assert_eq!(json[0]["anchors"][0]["value"], "package.json");
     }
 }

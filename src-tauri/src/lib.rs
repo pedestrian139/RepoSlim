@@ -8,6 +8,7 @@ pub mod migrator;
 pub mod models;
 pub mod rules;
 pub mod scanner;
+pub mod space_analyzer;
 pub mod sys_cleaner;
 
 use tauri::Manager;
@@ -16,6 +17,8 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 // Windows draws its own Fluent caption buttons in the webview; macOS keeps native traffic lights via Overlay.
@@ -28,6 +31,7 @@ pub fn run() {
         })
         .manage(scanner::v05::ScanSessionState::default())
         .manage(migrator::MigrationState::default())
+        .manage(space_analyzer::SpaceAnalyzerState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
             commands::v05::scan_workspace,
@@ -60,6 +64,11 @@ pub fn run() {
             commands::sys_cleaner_ipc::run_basic_cleanup,
             commands::memory_cleaner_ipc::get_memory_snapshot,
             commands::memory_cleaner_ipc::trim_memory,
+            commands::space_analyzer_ipc::start_space_scan,
+            commands::space_analyzer_ipc::cancel_space_scan,
+            commands::space_analyzer_ipc::get_space_children,
+            commands::space_analyzer_ipc::get_space_top_files,
+            commands::space_analyzer_ipc::trash_space_item,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

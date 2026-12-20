@@ -163,6 +163,26 @@ fn execute_cached_target(
     clean_whole_target(&verified, mode)
 }
 
+fn ensure_no_reparse_ancestor(
+    path_fs: &Path,
+    display: &str,
+    context: &str,
+) -> Result<(), CleanFailure> {
+    match has_reparse_ancestor(path_fs) {
+        Ok(true) => Err(CleanFailure {
+            path: display.to_string(),
+            reason: format!(
+                "refusing to delete path with symlink or reparse-point ancestor {context}: {display}"
+            ),
+        }),
+        Ok(false) => Ok(()),
+        Err(err) => Err(CleanFailure {
+            path: display.to_string(),
+            reason: format!("failed to re-verify path ancestors {context} {display}: {err}"),
+        }),
+    }
+}
+
 fn clean_whole_target(target: &VerifiedTarget, mode: CleanMode) -> TargetCleanOutcome {
     match mode {
         CleanMode::Permanent => {
@@ -183,32 +203,16 @@ fn clean_whole_target(target: &VerifiedTarget, mode: CleanMode) -> TargetCleanOu
         }
         CleanMode::Recycle => {
             let estimated_bytes = measure_directory_size(&target.fs_path);
-            match has_reparse_ancestor(&target.fs_path) {
-                Ok(true) => {
-                    return TargetCleanOutcome {
-                        freed_bytes: 0,
-                        failures: vec![CleanFailure {
-                            path: target.display_path.display().to_string(),
-                            reason: format!(
-                                "refusing to move path with symlink or reparse-point ancestor to recycle bin: {}",
-                                target.display_path.display()
-                            ),
-                        }],
-                    };
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    return TargetCleanOutcome {
-                        freed_bytes: 0,
-                        failures: vec![CleanFailure {
-                            path: target.display_path.display().to_string(),
-                            reason: format!(
-                                "failed to re-verify path ancestors before recycle delete {}: {err}",
-                                target.display_path.display()
-                            ),
-                        }],
-                    };
-                }
+            let display = target.display_path.display().to_string();
+            if let Err(failure) = ensure_no_reparse_ancestor(
+                &target.fs_path,
+                &display,
+                "before moving to recycle bin",
+            ) {
+                return TargetCleanOutcome {
+                    freed_bytes: 0,
+                    failures: vec![failure],
+                };
             }
             let trash_path = prepare_trash_path(&target.fs_path);
             match trash::delete(&trash_path) {
@@ -336,6 +340,14 @@ fn clean_rust_target_preserving_release(
                 }
                 CleanMode::Recycle => {
                     let est = measure_directory_size(&child_fs);
+                    if let Err(failure) = ensure_no_reparse_ancestor(
+                        &child_fs,
+                        &child_display,
+                        "before moving child directory to recycle bin",
+                    ) {
+                        failures.push(failure);
+                        continue;
+                    }
                     let trash_path = prepare_trash_path(&child_fs);
                     match trash::delete(&trash_path) {
                         Ok(()) => {
@@ -344,7 +356,9 @@ fn clean_rust_target_preserving_release(
                         Err(err) => {
                             failures.push(CleanFailure {
                                 path: child_display,
-                                reason: format!("failed to move child directory to recycle bin: {err}"),
+                                reason: format!(
+                                    "failed to move child directory to recycle bin: {err}"
+                                ),
                             });
                         }
                     }
@@ -352,6 +366,12 @@ fn clean_rust_target_preserving_release(
             }
         } else {
             let file_size = if meta.is_file() { meta.len() } else { 0 };
+            if let Err(failure) =
+                ensure_no_reparse_ancestor(&child_fs, &child_display, "before deleting child file")
+            {
+                failures.push(failure);
+                continue;
+            }
             match mode {
                 CleanMode::Permanent => {
                     clear_readonly(&child_fs, &meta);
@@ -803,15 +823,14 @@ mod tests {
             assert_eq!(report.freed_bytes, 0);
         }
 
-        let low_level = crate::cleaner::clean_items(
-            &[CleanRequestItem {
+        assert!(verify_target_before_delete(
+            &CleanRequestItem {
                 path: project.join("node_modules"),
                 rule_id: Some("node-modules".to_string()),
-            }],
-            crate::cleaner::CleanMode::Permanent,
-        );
-        assert_eq!(low_level.succeeded_count, 0);
-        assert_eq!(low_level.failed_count, 1);
+            },
+            default_rules(),
+        )
+        .is_err());
 
         assert_eq!(fs::read(&other_nm_file).unwrap(), vec![b'P'; 1024]);
         let _ = fs::remove_dir(&project);

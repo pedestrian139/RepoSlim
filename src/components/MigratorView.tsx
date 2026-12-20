@@ -47,6 +47,8 @@ type Props = {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   migratedCount: number;
   onMigratedCountChange: (count: number) => void;
+  pendingMigratePath?: string | null;
+  onConsumePendingMigratePath?: () => void;
   onNotify: (input: ToastInput) => void;
 };
 
@@ -95,6 +97,8 @@ export function MigratorView({
   onUpdateSettings,
   migratedCount,
   onMigratedCountChange,
+  pendingMigratePath,
+  onConsumePendingMigratePath,
   onNotify,
 }: Props) {
   const [gateOpen, setGateOpen] = useState(false);
@@ -112,6 +116,7 @@ export function MigratorView({
   const [advancedError, setAdvancedError] = useState<string | null>(null);
   const [advancedQuery, setAdvancedQuery] = useState('');
   const [hideBlocked, setHideBlocked] = useState(true);
+  const [customSourcePath, setCustomSourcePath] = useState('');
   const [customCandidate, setCustomCandidate] = useState<MigrationCandidate | null>(null);
   const [inspectingCustom, setInspectingCustom] = useState(false);
 
@@ -184,6 +189,26 @@ export function MigratorView({
     }
   }, [onMigratedCountChange]);
 
+  // Prefill source path when jumped from Space Analyzer; never auto-start migration.
+  useEffect(() => {
+    if (!pendingMigratePath) return;
+    const cleaned = stripExtendedPrefix(pendingMigratePath).trim();
+    if (cleaned) {
+      setCustomSourcePath(cleaned);
+      setCustomCandidate(null);
+      if (settings.advancedMigrationAccepted && activeTab !== 'advanced') {
+        onTabChange('advanced');
+      }
+    }
+    onConsumePendingMigratePath?.();
+  }, [
+    pendingMigratePath,
+    onConsumePendingMigratePath,
+    settings.advancedMigrationAccepted,
+    activeTab,
+    onTabChange,
+  ]);
+
   // If advanced gate is relocked from Settings while on advanced tab, fall back to common.
   useEffect(() => {
     if (activeTab === 'advanced' && !settings.advancedMigrationAccepted) {
@@ -245,12 +270,27 @@ export function MigratorView({
     }
   }
 
+  async function handleInspectCustomPath(rawPath: string) {
+    const trimmed = rawPath.trim();
+    if (!trimmed || inspectingCustom) return;
+    setInspectingCustom(true);
+    try {
+      const inspected = await inspectCustomMigrationTarget(trimmed);
+      setCustomCandidate(inspected);
+    } catch (e) {
+      onNotify({ type: 'error', message: `自定义目录体检失败：${toErrorMessage(e)}` });
+    } finally {
+      setInspectingCustom(false);
+    }
+  }
+
   async function handlePickCustomTarget() {
     if (inspectingCustom) return;
     setInspectingCustom(true);
     try {
       const picked = await pickDirectory({ title: '选择要搬家的本地软件目录' });
       if (!picked) return;
+      setCustomSourcePath(stripExtendedPrefix(picked));
       const inspected = await inspectCustomMigrationTarget(picked);
       setCustomCandidate(inspected);
     } catch (e) {
@@ -465,6 +505,52 @@ export function MigratorView({
       <div className="min-h-0 flex-1 overflow-y-auto pr-1">
         {activeTab === 'common' && (
           <div className="flex flex-col gap-5 pb-4">
+            {(customSourcePath || customCandidate) && (
+              <section className="rs-card flex flex-col gap-3 px-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-medium">来自空间分析的待搬家目录</div>
+                  <button
+                    type="button"
+                    className="rs-inline-link text-xs"
+                    onClick={() => {
+                      setCustomSourcePath('');
+                      setCustomCandidate(null);
+                    }}
+                  >
+                    清除
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={customSourcePath}
+                    onChange={(e) => setCustomSourcePath(e.target.value)}
+                    placeholder="源目录路径"
+                    aria-label="自定义源目录路径"
+                    className="rs-input min-w-[220px] flex-1 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-primary shrink-0"
+                    disabled={inspectingCustom || !customSourcePath.trim()}
+                    onClick={() => void handleInspectCustomPath(customSourcePath)}
+                  >
+                    {inspectingCustom ? (
+                      <LoaderCircle size={14} className="animate-spin" />
+                    ) : (
+                      <FolderPlus size={14} />
+                    )}
+                    体检目录
+                  </button>
+                </div>
+                {customCandidate && (
+                  <div className="border-t border-line pt-3">
+                    {renderCandidateCard(customCandidate)}
+                  </div>
+                )}
+              </section>
+            )}
+
             {commonError && (
               <Notice tone="danger" title="常用软件扫描失败">
                 {commonError}
@@ -522,6 +608,25 @@ export function MigratorView({
                     <FolderPlus size={14} />
                   )}
                   选择目录体检
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={customSourcePath}
+                  onChange={(e) => setCustomSourcePath(e.target.value)}
+                  placeholder="输入或预填要搬家的本地源目录路径…"
+                  aria-label="自定义源目录路径"
+                  className="rs-input min-w-[220px] flex-1 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  className="rs-btn shrink-0"
+                  disabled={inspectingCustom || !customSourcePath.trim()}
+                  onClick={() => void handleInspectCustomPath(customSourcePath)}
+                >
+                  体检目录
                 </button>
               </div>
 

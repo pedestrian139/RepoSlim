@@ -57,7 +57,8 @@ fn normalize_windows_inner(raw: &str, base_dir: &str, allow_base_join: bool) -> 
         if has_drive_prefix(rest) {
             return format_drive_path(rest, base_dir, allow_base_join);
         }
-        return format!(r"\\?\{}", rest.replace('/', r"\"));
+        let collapsed = collapse_segments(rest.split(['\\', '/']));
+        return format!(r"\\?\{}", collapsed.join(r"\"));
     }
 
     // Standard UNC path: `\\server\share...` or `//server/share...`
@@ -105,14 +106,31 @@ fn format_drive_path(path: &str, base_dir: &str, allow_base_join: bool) -> Strin
     let rest = &path[2..];
 
     // Drive-relative path like `C:foo\bar` (missing separator after `:`)
-    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') && allow_base_join {
-        let clean_base = strip_verbatim_prefix_str(base_dir);
-        if has_drive_prefix(&clean_base)
-            && clean_base.as_bytes()[0].eq_ignore_ascii_case(&path.as_bytes()[0])
-        {
-            let joined = format!(r"{clean_base}\{rest}");
-            return format_drive_path(&joined, "", false);
+    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
+        if allow_base_join {
+            let clean_base = strip_verbatim_prefix_str(base_dir);
+            if has_drive_prefix(&clean_base)
+                && clean_base.as_bytes()[0].eq_ignore_ascii_case(&path.as_bytes()[0])
+            {
+                let joined = format!(r"{clean_base}\{rest}");
+                return format_drive_path(&joined, "", false);
+            }
         }
+        let mut stack = Vec::new();
+        for seg in rest.split(['\\', '/']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if matches!(stack.last(), Some(&"..") | None) {
+                        stack.push("..");
+                    } else {
+                        stack.pop();
+                    }
+                }
+                other => stack.push(other),
+            }
+        }
+        return format!("{drive}:{}", stack.join(r"\"));
     }
 
     let collapsed = collapse_segments(rest.split(['\\', '/']));
@@ -190,12 +208,71 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Returns metadata for a directory entry without following symbolic links or reparse points.
+///
+/// Rust's `DirEntry::metadata()` is documented never to follow symlinks on Windows or Unix.
+/// On Windows it reads directly from the cached `WIN32_FIND_DATAW` returned by directory
+/// enumeration, eliminating one extra kernel syscall per file/directory.
+pub(crate) fn entry_symlink_metadata(entry: &std::fs::DirEntry) -> std::io::Result<Metadata> {
+    entry.metadata()
+}
+
+/// Returns `true` if `raw` is already a canonical Windows verbatim drive path (`\\?\C:\...`)
+/// containing no forward slashes, duplicate separators, or `.` / `..` segments.
+fn is_clean_verbatim_drive_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() < 7
+        || &b[..4] != br"\\?\"
+        || !b[4].is_ascii_alphabetic()
+        || b[5] != b':'
+        || b[6] != b'\\'
+    {
+        return false;
+    }
+    let rest = &raw[7..];
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.contains('/') || rest.ends_with('\\') {
+        return false;
+    }
+    rest.split('\\')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Returns `true` when `raw` requires `current_dir()` to resolve (relative, root-relative, or
+/// drive-relative paths). Absolute drive, UNC, verbatim, and device paths need no base dir.
+fn needs_base_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') {
+        return false;
+    }
+    if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+    {
+        return false;
+    }
+    true
+}
+
 /// Normalizes a `Path` to a Windows `\\?\` extended-length `PathBuf` using the current working
 /// directory to resolve relative paths.
 pub fn normalize_windows_long_path(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {
         return path.to_path_buf();
     };
+    if is_clean_verbatim_drive_path(raw) {
+        return path.to_path_buf();
+    }
+    if !needs_base_dir(raw) {
+        return PathBuf::from(normalize_windows_long_path_str(raw, ""));
+    }
     let base = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
@@ -368,6 +445,30 @@ mod tests {
         assert_eq!(
             normalize_windows_long_path_str(r"\\?\a中文\node_modules", r"D:\work"),
             r"\\?\a中文\node_modules"
+        );
+    }
+
+    #[test]
+    fn collapses_parent_segments_on_non_drive_verbatim_paths() {
+        assert_eq!(
+            normalize_windows_long_path_str(r"\\?\Volume{id}\a\..\b", r"D:\work"),
+            r"\\?\Volume{id}\b"
+        );
+    }
+
+    #[test]
+    fn does_not_promote_cross_drive_relative_path_to_drive_root() {
+        assert_eq!(
+            normalize_windows_long_path_str(r"D:foo\bar", r"C:\work"),
+            r"D:foo\bar"
+        );
+        assert_eq!(
+            normalize_windows_long_path_str(r"D:..\foo\.\bar", r"C:\work"),
+            r"D:..\foo\bar"
+        );
+        assert_eq!(
+            normalize_windows_long_path_str(r"D:foo\bar", r"D:\work"),
+            r"\\?\D:\work\foo\bar"
         );
     }
 

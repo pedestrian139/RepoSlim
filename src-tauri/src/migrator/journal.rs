@@ -1,13 +1,15 @@
 //! Layer 4 WAL journal (`migration_journal.json`), atomic migration ledger (`migrations.json`),
 //! startup crash recovery, and ledger health inspection.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+use crate::audit::atomic_write_bytes_with_retry;
 
 use crate::migrator::{
     append_path_suffix, clean_display_path, current_unix_ms, is_valid_junction_to, paths_equal,
@@ -24,7 +26,6 @@ pub const MIGRATION_JOURNAL_FILENAME: &str = "migration_journal.json";
 pub const MIGRATIONS_LEDGER_FILENAME: &str = "migrations.json";
 
 static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted WAL stage written atomically prior to entering each state-machine transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,51 +240,12 @@ fn save_migrations_unlocked(
 }
 
 fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), MigratorError> {
-    if let Some(parent) = target_fs.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
-                MigratorError::JournalError(format!(
-                    "failed to create directory {}: {err}",
-                    clean_display_path(parent)
-                ))
-            })?;
-        }
-    }
-
-    let parent = target_fs
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target_fs
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("reposlim.json");
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(MigratorError::JournalError(format!(
-            "failed to write temporary journal/ledger file: {err}"
-        )));
-    }
-
-    if let Err(err) = retry_io(5, 100, || fs::rename(&tmp_path, target_fs)) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(MigratorError::JournalError(format!(
+    atomic_write_bytes_with_retry(target_fs, bytes, "reposlim.json", 5, 100).map_err(|err| {
+        MigratorError::JournalError(format!(
             "failed to replace {} atomically: {err}",
             clean_display_path(target_fs)
-        )));
-    }
-
-    Ok(())
+        ))
+    })
 }
 
 /// Validates that a journal's auxiliary staging/backup/restore paths strictly match the
@@ -486,6 +448,15 @@ where
             let junction_ok = target_is_real_dir && is_valid_junction_to(&source, &target)?;
 
             if junction_ok {
+                // Close the Verifying -> Swapping live-write window on crash recovery:
+                // never delete `<backup>` unless its full directory/file content matches `<target>`.
+                if path_exists_no_follow(&backup) && !trees_content_equal(&backup, &target)? {
+                    return Err(MigratorError::JournalError(format!(
+                        "检测到交换阶段崩溃且原备份目录 {} 与目标目录 {} 内容不一致；为防止丢失增量写入数据，已完整保留两份目录、联接点与 WAL 日志，请先手动核对处理",
+                        clean_display_path(&backup),
+                        clean_display_path(&target)
+                    )));
+                }
                 // Idempotently ensure Program Files ACL hardening is never bypassed on crash recovery.
                 if is_elevated && crate::migrator::elevated::is_program_files_path(&source) {
                     crate::migrator::elevated::harden_program_files_acl(&target).map_err(
@@ -584,7 +555,16 @@ where
             }
         }
         JournalStage::Cleaning => {
-            if is_existing_real_dir(&target) && is_valid_junction_to(&source, &target)? {
+            let target_intact = is_existing_real_dir(&target) && is_valid_junction_to(&source, &target)?;
+            if !target_intact && path_exists_no_follow(&backup) {
+                return Err(MigratorError::JournalError(format!(
+                    "检测到 Cleaning 阶段恢复异常：目标目录 {} 缺失或源联接点 {} 已失效，无法安全删除原备份目录 {}；已完整保留备份与 WAL 日志，请先手动核对处理",
+                    clean_display_path(&target),
+                    clean_display_path(&source),
+                    clean_display_path(&backup)
+                )));
+            }
+            if target_intact {
                 if is_elevated && crate::migrator::elevated::is_program_files_path(&source) {
                     crate::migrator::elevated::harden_program_files_acl(&target).map_err(
                         |err| {
@@ -744,7 +724,15 @@ where
             }
         }
         JournalStage::RestoringCleaning => {
-            if is_existing_real_dir(&source) {
+            let source_intact = is_existing_real_dir(&source);
+            if !source_intact && path_exists_no_follow(&target) {
+                return Err(MigratorError::JournalError(format!(
+                    "检测到 RestoringCleaning 阶段恢复异常：原目录 {} 不存在，无法安全删除目标目录 {}；已完整保留目标目录、账本与 WAL 日志，请先手动核对处理",
+                    clean_display_path(&source),
+                    clean_display_path(&target)
+                )));
+            }
+            if source_intact {
                 if skip_ledger_write {
                     ledger_op.remove_record_id = Some(journal.tx_id.clone());
                 } else {
@@ -911,6 +899,142 @@ fn is_existing_real_dir(path: &Path) -> bool {
         Ok(meta) => meta.is_dir() && !is_symlink_or_reparse(&meta),
         Err(_) => false,
     }
+}
+
+type TreeCompareEntries = (BTreeSet<PathBuf>, BTreeMap<PathBuf, u64>);
+
+fn collect_tree_for_compare(root: &Path) -> Result<Option<TreeCompareEntries>, MigratorError> {
+    let root_fs = to_fs_path(root);
+    let root_meta = match fs::symlink_metadata(&root_fs) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(MigratorError::JournalError(format!(
+                "failed to inspect directory {} during recovery check: {err}",
+                clean_display_path(root)
+            )));
+        }
+    };
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Ok(None);
+    }
+
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    let mut stack = vec![(root_fs, PathBuf::new())];
+
+    while let Some((dir_fs, rel_dir)) = stack.pop() {
+        let entries = fs::read_dir(&dir_fs).map_err(|err| {
+            MigratorError::JournalError(format!(
+                "failed to read directory {} during recovery check: {err}",
+                clean_display_path(&dir_fs)
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to iterate directory {} during recovery check: {err}",
+                    clean_display_path(&dir_fs)
+                ))
+            })?;
+            let child_fs = to_fs_path(&entry.path());
+            let child_rel = rel_dir.join(entry.file_name());
+            let meta = fs::symlink_metadata(&child_fs).map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to inspect {} during recovery check: {err}",
+                    clean_display_path(&child_fs)
+                ))
+            })?;
+            if is_symlink_or_reparse(&meta) {
+                return Ok(None);
+            }
+            if meta.is_dir() {
+                dirs.insert(child_rel.clone());
+                stack.push((child_fs, child_rel));
+            } else if meta.is_file() {
+                files.insert(child_rel, meta.len());
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some((dirs, files)))
+}
+
+fn files_bytes_equal(a_fs: &Path, b_fs: &Path) -> Result<bool, MigratorError> {
+    let mut fa = File::open(a_fs).map_err(|err| {
+        MigratorError::JournalError(format!(
+            "failed to open {} during recovery check: {err}",
+            clean_display_path(a_fs)
+        ))
+    })?;
+    let mut fb = File::open(b_fs).map_err(|err| {
+        MigratorError::JournalError(format!(
+            "failed to open {} during recovery check: {err}",
+            clean_display_path(b_fs)
+        ))
+    })?;
+
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    let mut fill_a = 0usize;
+    let mut fill_b = 0usize;
+
+    loop {
+        if fill_a == 0 {
+            fill_a = fa.read(&mut buf_a).map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to read {} during recovery check: {err}",
+                    clean_display_path(a_fs)
+                ))
+            })?;
+        }
+        if fill_b == 0 {
+            fill_b = fb.read(&mut buf_b).map_err(|err| {
+                MigratorError::JournalError(format!(
+                    "failed to read {} during recovery check: {err}",
+                    clean_display_path(b_fs)
+                ))
+            })?;
+        }
+        if fill_a == 0 && fill_b == 0 {
+            return Ok(true);
+        }
+        if fill_a == 0 || fill_b == 0 {
+            return Ok(false);
+        }
+        let n = fill_a.min(fill_b);
+        if buf_a[..n] != buf_b[..n] {
+            return Ok(false);
+        }
+        buf_a.copy_within(n..fill_a, 0);
+        buf_b.copy_within(n..fill_b, 0);
+        fill_a -= n;
+        fill_b -= n;
+    }
+}
+
+fn trees_content_equal(a: &Path, b: &Path) -> Result<bool, MigratorError> {
+    let Some((dirs_a, files_a)) = collect_tree_for_compare(a)? else {
+        return Ok(false);
+    };
+    let Some((dirs_b, files_b)) = collect_tree_for_compare(b)? else {
+        return Ok(false);
+    };
+    if dirs_a != dirs_b || files_a != files_b {
+        return Ok(false);
+    }
+
+    let a_fs_root = to_fs_path(a);
+    let b_fs_root = to_fs_path(b);
+    for rel in files_a.keys() {
+        if !files_bytes_equal(&a_fs_root.join(rel), &b_fs_root.join(rel))? {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 fn read_link_or_junction_target(path: &Path) -> Result<Option<PathBuf>, MigratorError> {
@@ -1333,6 +1457,129 @@ mod tests {
             fs::read(dst.join("keep.dat")).unwrap(),
             b"do-not-delete-before-cleaning"
         );
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
+        assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapping_recovery_refuses_to_delete_backup_when_backup_and_target_diverge() {
+        use crate::migrator::create_junction;
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("DivergedApp");
+        let dst = tmp.path().join("Migrated/DivergedApp");
+        let bak = append_path_suffix(&src, BACKUP_DIR_SUFFIX);
+
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("data.bin"), b"old-copy").unwrap();
+        fs::create_dir_all(&bak).unwrap();
+        fs::write(bak.join("data.bin"), b"newer-write").unwrap();
+        create_junction(&dst, &src).unwrap();
+
+        let j = make_journal(&src, &dst, JournalStage::Swapping);
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("diverged backup must block deletion during Swapping recovery");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert_eq!(fs::read(bak.join("data.bin")).unwrap(), b"newer-write");
+        assert_eq!(fs::read(dst.join("data.bin")).unwrap(), b"old-copy");
+        assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapping_recovery_completes_when_junction_valid_and_backup_matches_target() {
+        use crate::migrator::create_junction;
+
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("MatchingApp");
+        let dst = tmp.path().join("Migrated/MatchingApp");
+        let bak = append_path_suffix(&src, BACKUP_DIR_SUFFIX);
+
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("data.bin"), b"identical-bytes").unwrap();
+        fs::create_dir_all(&bak).unwrap();
+        fs::write(bak.join("data.bin"), b"identical-bytes").unwrap();
+        create_junction(&dst, &src).unwrap();
+
+        let j = make_journal(&src, &dst, JournalStage::Swapping);
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let rep = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .unwrap()
+            .expect("matching backup & target should complete swap recovery");
+        assert_eq!(rep.action, RecoveryAction::CompletedCleaningFromValidJunction);
+        assert!(!bak.exists());
+        assert_eq!(fs::read(dst.join("data.bin")).unwrap(), b"identical-bytes");
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
+        assert!(read_journal(&app_data).unwrap().is_none());
+    }
+
+    #[test]
+    fn cleaning_recovery_refuses_to_delete_backup_when_target_or_junction_missing() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("BrokenCleanApp");
+        let dst = tmp.path().join("Migrated/BrokenCleanApp");
+        let bak = append_path_suffix(&src, BACKUP_DIR_SUFFIX);
+
+        fs::create_dir_all(&bak).unwrap();
+        fs::write(bak.join("sole.dat"), b"only-copy").unwrap();
+
+        let j = make_journal(&src, &dst, JournalStage::Cleaning);
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("Cleaning recovery must fail closed when target/junction is missing");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert_eq!(fs::read(bak.join("sole.dat")).unwrap(), b"only-copy");
+        assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[test]
+    fn restoring_cleaning_recovery_refuses_to_delete_target_when_source_missing() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("MissingRestoredSource");
+        let dst = tmp.path().join("Migrated/MissingRestoredSource");
+        let rst = append_path_suffix(&src, RESTORE_DIR_SUFFIX);
+
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("sole.dat"), b"only-copy").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-restore-missing-src".to_string(),
+            app_name: "MissingRestoredSource".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            total_bytes: 9,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: false,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j = make_journal(&src, &dst, JournalStage::RestoringCleaning);
+        j.tx_id = "tx-restore-missing-src".to_string();
+        j.restore_path = Some(clean_display_path(&rst));
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("RestoringCleaning must fail closed when source is missing");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert_eq!(fs::read(dst.join("sole.dat")).unwrap(), b"only-copy");
         assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
         assert!(read_journal(&app_data).unwrap().is_some());
     }

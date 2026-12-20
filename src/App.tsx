@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { LoaderCircle, Shield, X } from 'lucide-react';
 import { AuditLogsView } from './components/AuditLogsView';
-import { BasicCleanupView } from './components/BasicCleanupView';
 import {
   DEFAULT_TOAST_DURATION,
   DynamicIslandToast,
@@ -12,9 +11,9 @@ import {
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
-import { ScanView } from './components/ScanView';
 import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { Sidebar, type ViewKey } from './components/Sidebar';
+import { SpaceCleanupHub } from './components/SpaceCleanupHub';
 import { Titlebar, useWindowMaximized } from './components/Titlebar';
 import { stripExtendedPrefix, toErrorMessage } from './lib/format';
 import {
@@ -59,12 +58,12 @@ export default function App() {
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? 'macos' : 'windows',
   );
   const [osResolved, setOsResolved] = useState(false);
-  const [view, setView] = useState<ViewKey>('scan');
+  const [view, setView] = useState<ViewKey>('cleanup');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
-  const [basicMounted, setBasicMounted] = useState(false);
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
+  const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [pathHistory, setPathHistory] = useState<string[]>(() => loadPathHistory());
@@ -226,19 +225,31 @@ export default function App() {
     setView('migrator');
   }, [os]);
 
+  const handleRequestMigrateFromSpace = useCallback(
+    (sourcePath: string) => {
+      if (os !== 'windows') return;
+      setPendingMigratePath(sourcePath);
+      setMigratorMounted(true);
+      setView('migrator');
+    },
+    [os],
+  );
+
+  const handleConsumePendingMigratePath = useCallback(() => {
+    setPendingMigratePath(null);
+  }, []);
+
   const isWindows = os === 'windows';
 
   useEffect(() => {
-    if (!isWindows && (view === 'migrator' || view === 'basic' || view === 'memory')) {
-      setView('scan');
+    if (!isWindows && (view === 'migrator' || view === 'memory')) {
+      setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
-    } else if (isWindows && view === 'basic' && !basicMounted) {
-      setBasicMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
-  }, [isWindows, view, migratorMounted, basicMounted, memoryMounted]);
+  }, [isWindows, view, migratorMounted, memoryMounted]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -350,7 +361,6 @@ export default function App() {
       <Sidebar
         view={view}
         isMac={os === 'macos'}
-        showBasicCleanup={isWindows}
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
         onNavigate={setView}
@@ -358,9 +368,10 @@ export default function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         <Titlebar showControls={isWindows} maximized={maximized} />
         <div className="min-h-0 flex-1">
-          {/* Kept mounted so scan results and selection survive view switches. */}
-          <div className="h-full" hidden={view !== 'scan'}>
-            <ScanView
+          {/* Kept mounted so scan results and sub-tab states survive view switches. */}
+          <div className="h-full" hidden={view !== 'cleanup'}>
+            <SpaceCleanupHub
+              active={view === 'cleanup'}
               os={os}
               settings={settings}
               history={pathHistory}
@@ -370,18 +381,11 @@ export default function App() {
               onCleaned={() => setLogsVersion((v) => v + 1)}
               onIgnoreProjects={handleIgnoreProjects}
               onOpenIgnoredManager={openIgnoredManager}
+              onOpenMigrator={openMigratorCommon}
+              onRequestMigrate={handleRequestMigrateFromSpace}
               onNotify={notify}
             />
           </div>
-          {isWindows && basicMounted && (
-            <div className="h-full" hidden={view !== 'basic'}>
-              <BasicCleanupView
-                active={view === 'basic'}
-                onOpenMigrator={openMigratorCommon}
-                onNotify={notify}
-              />
-            </div>
-          )}
           {isWindows && memoryMounted && (
             <div className="h-full" hidden={view !== 'memory'}>
               <MemoryReleaseView active={view === 'memory'} onNotify={notify} />
@@ -397,6 +401,8 @@ export default function App() {
                 onUpdateSettings={handleUpdateSettings}
                 migratedCount={migratedCount}
                 onMigratedCountChange={setMigratedCount}
+                pendingMigratePath={pendingMigratePath}
+                onConsumePendingMigratePath={handleConsumePendingMigratePath}
                 onNotify={notify}
               />
             </div>

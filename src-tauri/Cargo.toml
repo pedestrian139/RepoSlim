@@ -19,9 +19,12 @@ serde_json = "1"
 rayon = "1.12.0"
 trash = "5.4.0"
 tauri-plugin-dialog = "2.9.0"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+proptest = "1"
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"

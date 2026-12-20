@@ -11,10 +11,11 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::rules::path_norm::has_reparse_ancestor;
+use crate::rules::path_norm::{entry_symlink_metadata, has_reparse_ancestor};
+use crate::rules::registry::match_verified_dir_fs;
 use crate::rules::{
-    default_rules, is_blacklisted, is_symlink_or_reparse, match_directory_with_rules,
-    strip_verbatim_prefix, to_fs_path, CleanRule, Ecosystem,
+    default_rules, is_blacklisted_with_home, is_symlink_or_reparse, match_directory_with_rules,
+    strip_verbatim_prefix, to_fs_path, user_home_dir, CleanRule, Ecosystem,
 };
 
 /// A single matched build-artifact directory discovered during scanning.
@@ -141,7 +142,14 @@ pub(crate) fn strip_trailing_separators(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let mut s = raw;
-        while s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+        while s.ends_with('\\') || s.ends_with('/') {
+            let bytes = s.as_bytes();
+            let is_bare_root = bytes.len() == 1;
+            let is_drive_root =
+                bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            if is_bare_root || is_drive_root {
+                break;
+            }
             s.pop();
         }
         PathBuf::from(s)
@@ -163,7 +171,8 @@ pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<Sca
     let root_fs = to_fs_path(&trimmed_root);
     let root_display = strip_verbatim_prefix(&root_fs);
 
-    if is_blacklisted(&root_fs) {
+    let home = user_home_dir();
+    if is_blacklisted_with_home(&root_fs, home.as_deref()) {
         return Err(ScanError::BlacklistedRoot(
             root_display.display().to_string(),
         ));
@@ -208,7 +217,7 @@ pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<Sca
             permission_denied_count: stats.permission_denied_count,
         }
     } else {
-        scan_dir_recursive(&root_fs, rules)
+        scan_dir_recursive(&root_fs, rules, home.as_deref())
     };
 
     partial.items.sort_by(|a, b| {
@@ -232,7 +241,7 @@ pub fn scan_directory_with_rules(root: &Path, rules: &[CleanRule]) -> Result<Sca
     })
 }
 
-fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule]) -> PartialScan {
+fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule], home: Option<&Path>) -> PartialScan {
     let entries = match std::fs::read_dir(dir_fs) {
         Ok(rd) => rd,
         Err(err) => {
@@ -260,8 +269,8 @@ fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule]) -> PartialScan {
             }
         };
 
-        let child_fs = entry.path();
-        let meta = match std::fs::symlink_metadata(&child_fs) {
+        // Zero-extra-syscall on Windows via cached WIN32_FIND_DATAW (never follows symlinks).
+        let meta = match entry_symlink_metadata(&entry) {
             Ok(m) => m,
             Err(err) => {
                 local_skipped += 1;
@@ -282,8 +291,10 @@ fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule]) -> PartialScan {
             continue;
         }
 
+        let child_fs = entry.path();
+
         // Hardcoded blacklist: never enter or match.
-        if is_blacklisted(&child_fs) {
+        if is_blacklisted_with_home(&child_fs, home) {
             local_skipped += 1;
             continue;
         }
@@ -294,7 +305,11 @@ fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule]) -> PartialScan {
     let child_scan = subdirs
         .into_par_iter()
         .map(|subdir_fs| {
-            if let Some(matched) = match_directory_with_rules(&subdir_fs, rules) {
+            let matched = subdir_fs
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| match_verified_dir_fs(&subdir_fs, name, rules));
+            if let Some(matched) = matched {
                 // Hit-and-prune: stop rule traversal and measure total bytes/files concurrently.
                 let stats = measure_dir_fs(&subdir_fs);
                 PartialScan {
@@ -311,7 +326,7 @@ fn scan_dir_recursive(dir_fs: &Path, rules: &[CleanRule]) -> PartialScan {
                     permission_denied_count: stats.permission_denied_count,
                 }
             } else {
-                scan_dir_recursive(&subdir_fs, rules)
+                scan_dir_recursive(&subdir_fs, rules, home)
             }
         })
         .reduce(PartialScan::default, PartialScan::merge);
@@ -353,8 +368,7 @@ fn measure_dir_fs(dir_fs: &Path) -> DirStats {
             }
         };
 
-        let child_fs = entry.path();
-        let meta = match std::fs::symlink_metadata(&child_fs) {
+        let meta = match entry_symlink_metadata(&entry) {
             Ok(m) => m,
             Err(err) => {
                 local.skipped_count += 1;
@@ -375,7 +389,7 @@ fn measure_dir_fs(dir_fs: &Path) -> DirStats {
             local.size_bytes = local.size_bytes.saturating_add(meta.len());
             local.file_count = local.file_count.saturating_add(1);
         } else if meta.is_dir() {
-            subdirs.push(child_fs);
+            subdirs.push(entry.path());
         }
     }
 
@@ -632,8 +646,27 @@ mod tests {
         if dot_sandbox.is_dir() {
             let result = scan_directory(&dot_sandbox).expect(".sandbox scan should succeed");
             for item in &result.items {
-                assert!(!is_blacklisted(&item.path));
+                assert!(!crate::rules::is_blacklisted(&item.path));
             }
+        }
+    }
+
+    #[test]
+    fn strip_trailing_separators_handles_short_relative_paths_and_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(strip_trailing_separators(Path::new(r"C:\")), PathBuf::from(r"C:\"));
+            assert_eq!(strip_trailing_separators(Path::new(r"C:\\\")), PathBuf::from(r"C:\"));
+            assert_eq!(strip_trailing_separators(Path::new(r"a\")), PathBuf::from("a"));
+            assert_eq!(strip_trailing_separators(Path::new(r"ab\")), PathBuf::from("ab"));
+            assert_eq!(strip_trailing_separators(Path::new(r"\")), PathBuf::from(r"\"));
+            assert_eq!(strip_trailing_separators(Path::new("a/")), PathBuf::from("a"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(strip_trailing_separators(Path::new("/")), PathBuf::from("/"));
+            assert_eq!(strip_trailing_separators(Path::new("a/")), PathBuf::from("a"));
+            assert_eq!(strip_trailing_separators(Path::new("ab/")), PathBuf::from("ab"));
         }
     }
 }

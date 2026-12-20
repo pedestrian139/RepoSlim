@@ -1,6 +1,8 @@
 //! Declarative T1 cleaning rules registry and mandatory anchor validation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -124,8 +126,9 @@ const GRADLE_ANCHORS: &[AnchorSpec] = &[
 ];
 const CMAKE_SIBLING_ANCHORS: &[AnchorSpec] = &[AnchorSpec::SiblingFile("CMakeLists.txt")];
 const CMAKE_INTERNAL_REQUIRED: &[AnchorSpec] = &[AnchorSpec::InternalFile("CMakeCache.txt")];
-const UNITY_VERSION_ANCHORS: &[AnchorSpec] =
-    &[AnchorSpec::SiblingFile("ProjectSettings/ProjectVersion.txt")];
+const UNITY_VERSION_ANCHORS: &[AnchorSpec] = &[AnchorSpec::SiblingFile(
+    "ProjectSettings/ProjectVersion.txt",
+)];
 const UNITY_ASSETS_REQUIRED: &[AnchorSpec] = &[AnchorSpec::SiblingDir("Assets")];
 const DOTNET_PROJ_ANCHORS: &[AnchorSpec] = &[
     AnchorSpec::SiblingExtension("csproj"),
@@ -142,6 +145,65 @@ const UNITY_ANCHOR_SUMMARY: &str = "同级 ProjectSettings/ProjectVersion.txt �
 const DOTNET_ANCHOR_SUMMARY: &str = "同级 *.csproj / *.fsproj / *.vbproj（排除 Unity）";
 const UNREAL_ANCHOR_SUMMARY: &str = "同级 *.uproject";
 
+macro_rules! t1_rule {
+    ($id:expr, $name:expr, $eco:ident, $dir:expr, $anchors:expr, $summary:expr, $desc:expr) => {
+        CleanRule {
+            id: $id,
+            name: $name,
+            ecosystem: Ecosystem::$eco,
+            target_dir: $dir,
+            target_match: TargetMatch::Exact,
+            anchors: $anchors,
+            required_anchors: &[],
+            exclude_anchors: &[],
+            anchor_summary: $summary,
+            description: $desc,
+        }
+    };
+    ($id:expr, $name:expr, $eco:ident, $dir:expr, prefix, $anchors:expr, req: $req:expr, $summary:expr, $desc:expr) => {
+        CleanRule {
+            id: $id,
+            name: $name,
+            ecosystem: Ecosystem::$eco,
+            target_dir: $dir,
+            target_match: TargetMatch::Prefix,
+            anchors: $anchors,
+            required_anchors: $req,
+            exclude_anchors: &[],
+            anchor_summary: $summary,
+            description: $desc,
+        }
+    };
+    ($id:expr, $name:expr, $eco:ident, $dir:expr, $anchors:expr, req: $req:expr, $summary:expr, $desc:expr) => {
+        CleanRule {
+            id: $id,
+            name: $name,
+            ecosystem: Ecosystem::$eco,
+            target_dir: $dir,
+            target_match: TargetMatch::Exact,
+            anchors: $anchors,
+            required_anchors: $req,
+            exclude_anchors: &[],
+            anchor_summary: $summary,
+            description: $desc,
+        }
+    };
+    ($id:expr, $name:expr, $eco:ident, $dir:expr, $anchors:expr, excl: $excl:expr, $summary:expr, $desc:expr) => {
+        CleanRule {
+            id: $id,
+            name: $name,
+            ecosystem: Ecosystem::$eco,
+            target_dir: $dir,
+            target_match: TargetMatch::Exact,
+            anchors: $anchors,
+            required_anchors: &[],
+            exclude_anchors: $excl,
+            anchor_summary: $summary,
+            description: $desc,
+        }
+    };
+}
+
 /// Built-in T1 build-artifact rules across 15 ecosystems.
 ///
 /// Priority ordering invariants:
@@ -151,153 +213,119 @@ const UNREAL_ANCHOR_SUMMARY: &str = "同级 *.uproject";
 /// - Unity (`Obj`) precedes .NET (`obj`), and .NET explicitly excludes Unity projects.
 pub const T1_RULES: &[CleanRule] = &[
     // 1. Node.js / Frontend
-    CleanRule {
-        id: "node-modules",
-        name: "Node.js 依赖包",
-        ecosystem: Ecosystem::Node,
-        target_dir: "node_modules",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Node.js 依赖目录（同级 package.json）",
-    },
-    CleanRule {
-        id: "next-build",
-        name: "Next.js 构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".next",
-        target_match: TargetMatch::Exact,
-        anchors: &[
+    t1_rule!(
+        "node-modules",
+        "Node.js 依赖包",
+        Node,
+        "node_modules",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Node.js 依赖目录（同级 package.json）"
+    ),
+    t1_rule!(
+        "next-build",
+        "Next.js 构建缓存",
+        Node,
+        ".next",
+        &[
             AnchorSpec::SiblingFile("package.json"),
             AnchorSpec::SiblingFile("next.config.js"),
             AnchorSpec::SiblingFile("next.config.mjs"),
             AnchorSpec::SiblingFile("next.config.ts"),
             AnchorSpec::SiblingFile("next.config.cjs"),
         ],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 package.json / next.config.*",
-        description: "Next.js 构建输出与缓存（同级 package.json 或 next.config.*）",
-    },
-    CleanRule {
-        id: "nuxt-build",
-        name: "Nuxt 构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".nuxt",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Nuxt 开发与构建缓存（同级 package.json）",
-    },
-    CleanRule {
-        id: "svelte-kit-build",
-        name: "SvelteKit 构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".svelte-kit",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "SvelteKit 生成产物与缓存（同级 package.json）",
-    },
-    CleanRule {
-        id: "turbo-cache",
-        name: "Turborepo 缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".turbo",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Turborepo 本地任务缓存（同级 package.json）",
-    },
-    CleanRule {
-        id: "parcel-cache",
-        name: "Parcel 构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".parcel-cache",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Parcel 打包增量缓存（同级 package.json）",
-    },
-    CleanRule {
-        id: "angular-cache",
-        name: "Angular 构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".angular",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Angular CLI 持久化构建缓存（同级 package.json）",
-    },
-    CleanRule {
-        id: "vite-cache",
-        name: "Vite 预构建缓存",
-        ecosystem: Ecosystem::Node,
-        target_dir: ".vite",
-        target_match: TargetMatch::Exact,
-        anchors: NODE_PKG_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: NODE_ANCHOR_SUMMARY,
-        description: "Vite 依赖预构建缓存（同级 package.json）",
-    },
+        "同级 package.json / next.config.*",
+        "Next.js 构建输出与缓存（同级 package.json 或 next.config.*）"
+    ),
+    t1_rule!(
+        "nuxt-build",
+        "Nuxt 构建缓存",
+        Node,
+        ".nuxt",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Nuxt 开发与构建缓存（同级 package.json）"
+    ),
+    t1_rule!(
+        "svelte-kit-build",
+        "SvelteKit 构建缓存",
+        Node,
+        ".svelte-kit",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "SvelteKit 生成产物与缓存（同级 package.json）"
+    ),
+    t1_rule!(
+        "turbo-cache",
+        "Turborepo 缓存",
+        Node,
+        ".turbo",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Turborepo 本地任务缓存（同级 package.json）"
+    ),
+    t1_rule!(
+        "parcel-cache",
+        "Parcel 构建缓存",
+        Node,
+        ".parcel-cache",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Parcel 打包增量缓存（同级 package.json）"
+    ),
+    t1_rule!(
+        "angular-cache",
+        "Angular 构建缓存",
+        Node,
+        ".angular",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Angular CLI 持久化构建缓存（同级 package.json）"
+    ),
+    t1_rule!(
+        "vite-cache",
+        "Vite 预构建缓存",
+        Node,
+        ".vite",
+        NODE_PKG_ANCHORS,
+        NODE_ANCHOR_SUMMARY,
+        "Vite 依赖预构建缓存（同级 package.json）"
+    ),
     // 2. Rust (precedes Maven & Scala `target`)
-    CleanRule {
-        id: "rust-target",
-        name: "Rust Cargo 构建产物",
-        ecosystem: Ecosystem::Rust,
-        target_dir: "target",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("Cargo.toml")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 Cargo.toml",
-        description: "Cargo 编译产物目录（同级 Cargo.toml，支持 release 保护）",
-    },
+    t1_rule!(
+        "rust-target",
+        "Rust Cargo 构建产物",
+        Rust,
+        "target",
+        &[AnchorSpec::SiblingFile("Cargo.toml")],
+        "同级 Cargo.toml",
+        "Cargo 编译产物目录（同级 Cargo.toml，支持 release 保护）"
+    ),
     // 3. Python
-    CleanRule {
-        id: "python-venv-dot",
-        name: "Python 虚拟环境 (.venv)",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".venv",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::InternalFile("pyvenv.cfg")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "内部 pyvenv.cfg",
-        description: "Python 虚拟环境（内部含 pyvenv.cfg）",
-    },
-    CleanRule {
-        id: "python-venv",
-        name: "Python 虚拟环境 (venv)",
-        ecosystem: Ecosystem::Python,
-        target_dir: "venv",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::InternalFile("pyvenv.cfg")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "内部 pyvenv.cfg",
-        description: "Python 虚拟环境（内部含 pyvenv.cfg）",
-    },
-    CleanRule {
-        id: "python-pycache",
-        name: "Python 字节码缓存",
-        ecosystem: Ecosystem::Python,
-        target_dir: "__pycache__",
-        target_match: TargetMatch::Exact,
-        anchors: &[
+    t1_rule!(
+        "python-venv-dot",
+        "Python 虚拟环境 (.venv)",
+        Python,
+        ".venv",
+        &[AnchorSpec::InternalFile("pyvenv.cfg")],
+        "内部 pyvenv.cfg",
+        "Python 虚拟环境（内部含 pyvenv.cfg）"
+    ),
+    t1_rule!(
+        "python-venv",
+        "Python 虚拟环境 (venv)",
+        Python,
+        "venv",
+        &[AnchorSpec::InternalFile("pyvenv.cfg")],
+        "内部 pyvenv.cfg",
+        "Python 虚拟环境（内部含 pyvenv.cfg）"
+    ),
+    t1_rule!(
+        "python-pycache",
+        "Python 字节码缓存",
+        Python,
+        "__pycache__",
+        &[
             AnchorSpec::SiblingFile("pyproject.toml"),
             AnchorSpec::SiblingFile("requirements.txt"),
             AnchorSpec::SiblingFile("setup.py"),
@@ -307,359 +335,209 @@ pub const T1_RULES: &[CleanRule] = &[
             AnchorSpec::InternalExtension("pyc"),
             AnchorSpec::InternalExtension("pyo"),
         ],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 Python 源码/清单或内部 *.pyc",
-        description: "Python 字节码缓存（同级 Python 文件/清单或内部 *.pyc/*.pyo）",
-    },
-    CleanRule {
-        id: "python-tox",
-        name: "tox 测试环境",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".tox",
-        target_match: TargetMatch::Exact,
-        anchors: PYTHON_TOOL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: PYTHON_TOOL_SUMMARY,
-        description: "tox 多环境测试目录（同级 Python 项目清单）",
-    },
-    CleanRule {
-        id: "python-nox",
-        name: "nox 测试环境",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".nox",
-        target_match: TargetMatch::Exact,
-        anchors: PYTHON_TOOL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: PYTHON_TOOL_SUMMARY,
-        description: "nox 自动化测试目录（同级 Python 项目清单）",
-    },
-    CleanRule {
-        id: "python-pytest-cache",
-        name: "pytest 缓存",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".pytest_cache",
-        target_match: TargetMatch::Exact,
-        anchors: PYTHON_TOOL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: PYTHON_TOOL_SUMMARY,
-        description: "pytest 运行缓存（同级 Python 项目清单）",
-    },
-    CleanRule {
-        id: "python-mypy-cache",
-        name: "mypy 类型检查缓存",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".mypy_cache",
-        target_match: TargetMatch::Exact,
-        anchors: PYTHON_TOOL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: PYTHON_TOOL_SUMMARY,
-        description: "mypy 增量类型检查缓存（同级 Python 项目清单）",
-    },
-    CleanRule {
-        id: "python-ruff-cache",
-        name: "Ruff 检查缓存",
-        ecosystem: Ecosystem::Python,
-        target_dir: ".ruff_cache",
-        target_match: TargetMatch::Exact,
-        anchors: PYTHON_TOOL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: PYTHON_TOOL_SUMMARY,
-        description: "Ruff 代码检查缓存（同级 Python 项目清单）",
-    },
+        "同级 Python 源码/清单或内部 *.pyc",
+        "Python 字节码缓存（同级 Python 文件/清单或内部 *.pyc/*.pyo）"
+    ),
+    t1_rule!(
+        "python-tox",
+        "tox 测试环境",
+        Python,
+        ".tox",
+        PYTHON_TOOL_ANCHORS,
+        PYTHON_TOOL_SUMMARY,
+        "tox 多环境测试目录（同级 Python 项目清单）"
+    ),
+    t1_rule!(
+        "python-nox",
+        "nox 测试环境",
+        Python,
+        ".nox",
+        PYTHON_TOOL_ANCHORS,
+        PYTHON_TOOL_SUMMARY,
+        "nox 自动化测试目录（同级 Python 项目清单）"
+    ),
+    t1_rule!(
+        "python-pytest-cache",
+        "pytest 缓存",
+        Python,
+        ".pytest_cache",
+        PYTHON_TOOL_ANCHORS,
+        PYTHON_TOOL_SUMMARY,
+        "pytest 运行缓存（同级 Python 项目清单）"
+    ),
+    t1_rule!(
+        "python-mypy-cache",
+        "mypy 类型检查缓存",
+        Python,
+        ".mypy_cache",
+        PYTHON_TOOL_ANCHORS,
+        PYTHON_TOOL_SUMMARY,
+        "mypy 增量类型检查缓存（同级 Python 项目清单）"
+    ),
+    t1_rule!(
+        "python-ruff-cache",
+        "Ruff 检查缓存",
+        Python,
+        ".ruff_cache",
+        PYTHON_TOOL_ANCHORS,
+        PYTHON_TOOL_SUMMARY,
+        "Ruff 代码检查缓存（同级 Python 项目清单）"
+    ),
     // 4. C/C++ (CMake) — precedes Gradle/Flutter `build` with strict internal CMakeCache.txt check
-    CleanRule {
-        id: "cmake-build",
-        name: "CMake 构建目录",
-        ecosystem: Ecosystem::CppCmake,
-        target_dir: "build",
-        target_match: TargetMatch::Exact,
-        anchors: CMAKE_SIBLING_ANCHORS,
-        required_anchors: CMAKE_INTERNAL_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: CMAKE_ANCHOR_SUMMARY,
-        description: "CMake 构建输出（同级 CMakeLists.txt 且内部含 CMakeCache.txt）",
-    },
-    CleanRule {
-        id: "cmake-build-prefix",
-        name: "CMake 配置构建目录",
-        ecosystem: Ecosystem::CppCmake,
-        target_dir: "cmake-build-*",
-        target_match: TargetMatch::Prefix,
-        anchors: CMAKE_SIBLING_ANCHORS,
-        required_anchors: CMAKE_INTERNAL_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: CMAKE_ANCHOR_SUMMARY,
-        description: "CLion / CMake 多配置构建目录（同级 CMakeLists.txt 且内部含 CMakeCache.txt）",
-    },
+    t1_rule!("cmake-build", "CMake 构建目录", CppCmake, "build", CMAKE_SIBLING_ANCHORS, req: CMAKE_INTERNAL_REQUIRED, CMAKE_ANCHOR_SUMMARY, "CMake 构建输出（同级 CMakeLists.txt 且内部含 CMakeCache.txt）"),
+    t1_rule!("cmake-build-prefix", "CMake 配置构建目录", CppCmake, "cmake-build-*", prefix, CMAKE_SIBLING_ANCHORS, req: CMAKE_INTERNAL_REQUIRED, CMAKE_ANCHOR_SUMMARY, "CLion / CMake 多配置构建目录（同级 CMakeLists.txt 且内部含 CMakeCache.txt）"),
     // 5. Java / Gradle
-    CleanRule {
-        id: "gradle-cache",
-        name: "Gradle 项目缓存",
-        ecosystem: Ecosystem::JavaGradle,
-        target_dir: ".gradle",
-        target_match: TargetMatch::Exact,
-        anchors: GRADLE_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: GRADLE_ANCHOR_SUMMARY,
-        description: "项目本地 Gradle 缓存（同级 Gradle 构建文件）",
-    },
-    CleanRule {
-        id: "gradle-build",
-        name: "Gradle 构建产物",
-        ecosystem: Ecosystem::JavaGradle,
-        target_dir: "build",
-        target_match: TargetMatch::Exact,
-        anchors: GRADLE_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: GRADLE_ANCHOR_SUMMARY,
-        description: "Gradle 构建输出（同级 Gradle 构建文件）",
-    },
+    t1_rule!(
+        "gradle-cache",
+        "Gradle 项目缓存",
+        JavaGradle,
+        ".gradle",
+        GRADLE_ANCHORS,
+        GRADLE_ANCHOR_SUMMARY,
+        "项目本地 Gradle 缓存（同级 Gradle 构建文件）"
+    ),
+    t1_rule!(
+        "gradle-build",
+        "Gradle 构建产物",
+        JavaGradle,
+        "build",
+        GRADLE_ANCHORS,
+        GRADLE_ANCHOR_SUMMARY,
+        "Gradle 构建输出（同级 Gradle 构建文件）"
+    ),
     // 6. Java / Maven (after Rust)
-    CleanRule {
-        id: "maven-target",
-        name: "Maven 构建产物",
-        ecosystem: Ecosystem::JavaMaven,
-        target_dir: "target",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("pom.xml")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 pom.xml",
-        description: "Maven 编译与打包产物（同级 pom.xml）",
-    },
+    t1_rule!(
+        "maven-target",
+        "Maven 构建产物",
+        JavaMaven,
+        "target",
+        &[AnchorSpec::SiblingFile("pom.xml")],
+        "同级 pom.xml",
+        "Maven 编译与打包产物（同级 pom.xml）"
+    ),
     // 7. Scala (sbt) (after Rust & Maven)
-    CleanRule {
-        id: "scala-target",
-        name: "Scala sbt 构建产物",
-        ecosystem: Ecosystem::Scala,
-        target_dir: "target",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("build.sbt")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 build.sbt",
-        description: "sbt 编译产物目录（同级 build.sbt）",
-    },
+    t1_rule!(
+        "scala-target",
+        "Scala sbt 构建产物",
+        Scala,
+        "target",
+        &[AnchorSpec::SiblingFile("build.sbt")],
+        "同级 build.sbt",
+        "sbt 编译产物目录（同级 build.sbt）"
+    ),
     // 8. Unity (strictly precedes .NET so Unity `Obj` never collides with .NET `obj`)
-    CleanRule {
-        id: "unity-library",
-        name: "Unity 资源库缓存",
-        ecosystem: Ecosystem::Unity,
-        target_dir: "Library",
-        target_match: TargetMatch::Exact,
-        anchors: UNITY_VERSION_ANCHORS,
-        required_anchors: UNITY_ASSETS_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: UNITY_ANCHOR_SUMMARY,
-        description: "Unity 导入资源缓存（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）",
-    },
-    CleanRule {
-        id: "unity-temp",
-        name: "Unity 临时目录",
-        ecosystem: Ecosystem::Unity,
-        target_dir: "Temp",
-        target_match: TargetMatch::Exact,
-        anchors: UNITY_VERSION_ANCHORS,
-        required_anchors: UNITY_ASSETS_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: UNITY_ANCHOR_SUMMARY,
-        description: "Unity 编辑器临时构建目录（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）",
-    },
-    CleanRule {
-        id: "unity-obj",
-        name: "Unity 中间编译目录",
-        ecosystem: Ecosystem::Unity,
-        target_dir: "Obj",
-        target_match: TargetMatch::Exact,
-        anchors: UNITY_VERSION_ANCHORS,
-        required_anchors: UNITY_ASSETS_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: UNITY_ANCHOR_SUMMARY,
-        description: "Unity 脚本编译中间文件（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）",
-    },
-    CleanRule {
-        id: "unity-logs",
-        name: "Unity 日志目录",
-        ecosystem: Ecosystem::Unity,
-        target_dir: "Logs",
-        target_match: TargetMatch::Exact,
-        anchors: UNITY_VERSION_ANCHORS,
-        required_anchors: UNITY_ASSETS_REQUIRED,
-        exclude_anchors: &[],
-        anchor_summary: UNITY_ANCHOR_SUMMARY,
-        description: "Unity 编辑器运行日志（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）",
-    },
+    t1_rule!("unity-library", "Unity 资源库缓存", Unity, "Library", UNITY_VERSION_ANCHORS, req: UNITY_ASSETS_REQUIRED, UNITY_ANCHOR_SUMMARY, "Unity 导入资源缓存（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）"),
+    t1_rule!("unity-temp", "Unity 临时目录", Unity, "Temp", UNITY_VERSION_ANCHORS, req: UNITY_ASSETS_REQUIRED, UNITY_ANCHOR_SUMMARY, "Unity 编辑器临时构建目录（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）"),
+    t1_rule!("unity-obj", "Unity 中间编译目录", Unity, "Obj", UNITY_VERSION_ANCHORS, req: UNITY_ASSETS_REQUIRED, UNITY_ANCHOR_SUMMARY, "Unity 脚本编译中间文件（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）"),
+    t1_rule!("unity-logs", "Unity 日志目录", Unity, "Logs", UNITY_VERSION_ANCHORS, req: UNITY_ASSETS_REQUIRED, UNITY_ANCHOR_SUMMARY, "Unity 编辑器运行日志（同级 ProjectSettings/ProjectVersion.txt 且存在 Assets/）"),
     // 9. C# / .NET (after Unity, explicitly excluding Unity projects)
-    CleanRule {
-        id: "dotnet-bin",
-        name: ".NET 编译输出 (bin)",
-        ecosystem: Ecosystem::Dotnet,
-        target_dir: "bin",
-        target_match: TargetMatch::Exact,
-        anchors: DOTNET_PROJ_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: UNITY_VERSION_ANCHORS,
-        anchor_summary: DOTNET_ANCHOR_SUMMARY,
-        description: ".NET 构建输出目录（同级 *.csproj / *.fsproj / *.vbproj，排除 Unity 项目）",
-    },
-    CleanRule {
-        id: "dotnet-obj",
-        name: ".NET 中间产物 (obj)",
-        ecosystem: Ecosystem::Dotnet,
-        target_dir: "obj",
-        target_match: TargetMatch::Exact,
-        anchors: DOTNET_PROJ_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: UNITY_VERSION_ANCHORS,
-        anchor_summary: DOTNET_ANCHOR_SUMMARY,
-        description: ".NET 中间编译产物（同级 *.csproj / *.fsproj / *.vbproj，排除 Unity 项目）",
-    },
+    t1_rule!("dotnet-bin", ".NET 编译输出 (bin)", Dotnet, "bin", DOTNET_PROJ_ANCHORS, excl: UNITY_VERSION_ANCHORS, DOTNET_ANCHOR_SUMMARY, ".NET 构建输出目录（同级 *.csproj / *.fsproj / *.vbproj，排除 Unity 项目）"),
+    t1_rule!("dotnet-obj", ".NET 中间产物 (obj)", Dotnet, "obj", DOTNET_PROJ_ANCHORS, excl: UNITY_VERSION_ANCHORS, DOTNET_ANCHOR_SUMMARY, ".NET 中间编译产物（同级 *.csproj / *.fsproj / *.vbproj，排除 Unity 项目）"),
     // 10. Swift (SPM)
-    CleanRule {
-        id: "swift-build",
-        name: "SwiftPM 构建产物",
-        ecosystem: Ecosystem::Swift,
-        target_dir: ".build",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("Package.swift")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 Package.swift",
-        description: "Swift Package Manager 构建产物（同级 Package.swift）",
-    },
+    t1_rule!(
+        "swift-build",
+        "SwiftPM 构建产物",
+        Swift,
+        ".build",
+        &[AnchorSpec::SiblingFile("Package.swift")],
+        "同级 Package.swift",
+        "Swift Package Manager 构建产物（同级 Package.swift）"
+    ),
     // 11. Zig
-    CleanRule {
-        id: "zig-dot-cache",
-        name: "Zig 本地缓存 (.zig-cache)",
-        ecosystem: Ecosystem::Zig,
-        target_dir: ".zig-cache",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("build.zig")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 build.zig",
-        description: "Zig 编译器增量缓存（同级 build.zig）",
-    },
-    CleanRule {
-        id: "zig-cache",
-        name: "Zig 旧版缓存 (zig-cache)",
-        ecosystem: Ecosystem::Zig,
-        target_dir: "zig-cache",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("build.zig")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 build.zig",
-        description: "Zig 旧版本地编译缓存（同级 build.zig）",
-    },
-    CleanRule {
-        id: "zig-out",
-        name: "Zig 构建输出",
-        ecosystem: Ecosystem::Zig,
-        target_dir: "zig-out",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("build.zig")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 build.zig",
-        description: "Zig 构建安装产物（同级 build.zig）",
-    },
+    t1_rule!(
+        "zig-dot-cache",
+        "Zig 本地缓存 (.zig-cache)",
+        Zig,
+        ".zig-cache",
+        &[AnchorSpec::SiblingFile("build.zig")],
+        "同级 build.zig",
+        "Zig 编译器增量缓存（同级 build.zig）"
+    ),
+    t1_rule!(
+        "zig-cache",
+        "Zig 旧版缓存 (zig-cache)",
+        Zig,
+        "zig-cache",
+        &[AnchorSpec::SiblingFile("build.zig")],
+        "同级 build.zig",
+        "Zig 旧版本地编译缓存（同级 build.zig）"
+    ),
+    t1_rule!(
+        "zig-out",
+        "Zig 构建输出",
+        Zig,
+        "zig-out",
+        &[AnchorSpec::SiblingFile("build.zig")],
+        "同级 build.zig",
+        "Zig 构建安装产物（同级 build.zig）"
+    ),
     // 12. Elixir (Mix)
-    CleanRule {
-        id: "elixir-build",
-        name: "Mix 编译产物",
-        ecosystem: Ecosystem::Elixir,
-        target_dir: "_build",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("mix.exs")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 mix.exs",
-        description: "Elixir Mix 编译输出（同级 mix.exs）",
-    },
-    CleanRule {
-        id: "elixir-deps",
-        name: "Mix 依赖目录",
-        ecosystem: Ecosystem::Elixir,
-        target_dir: "deps",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("mix.exs")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 mix.exs",
-        description: "Elixir Mix 拉取的依赖包（同级 mix.exs）",
-    },
+    t1_rule!(
+        "elixir-build",
+        "Mix 编译产物",
+        Elixir,
+        "_build",
+        &[AnchorSpec::SiblingFile("mix.exs")],
+        "同级 mix.exs",
+        "Elixir Mix 编译输出（同级 mix.exs）"
+    ),
+    t1_rule!(
+        "elixir-deps",
+        "Mix 依赖目录",
+        Elixir,
+        "deps",
+        &[AnchorSpec::SiblingFile("mix.exs")],
+        "同级 mix.exs",
+        "Elixir Mix 拉取的依赖包（同级 mix.exs）"
+    ),
     // 13. Flutter / Dart
-    CleanRule {
-        id: "flutter-build",
-        name: "Flutter 构建产物",
-        ecosystem: Ecosystem::Flutter,
-        target_dir: "build",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("pubspec.yaml")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 pubspec.yaml",
-        description: "Flutter / Dart 构建输出（同级 pubspec.yaml）",
-    },
-    CleanRule {
-        id: "flutter-dart-tool",
-        name: "Dart 工具缓存",
-        ecosystem: Ecosystem::Flutter,
-        target_dir: ".dart_tool",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("pubspec.yaml")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 pubspec.yaml",
-        description: "Dart / Flutter 包配置与工具缓存（同级 pubspec.yaml）",
-    },
+    t1_rule!(
+        "flutter-build",
+        "Flutter 构建产物",
+        Flutter,
+        "build",
+        &[AnchorSpec::SiblingFile("pubspec.yaml")],
+        "同级 pubspec.yaml",
+        "Flutter / Dart 构建输出（同级 pubspec.yaml）"
+    ),
+    t1_rule!(
+        "flutter-dart-tool",
+        "Dart 工具缓存",
+        Flutter,
+        ".dart_tool",
+        &[AnchorSpec::SiblingFile("pubspec.yaml")],
+        "同级 pubspec.yaml",
+        "Dart / Flutter 包配置与工具缓存（同级 pubspec.yaml）"
+    ),
     // 14. Godot
-    CleanRule {
-        id: "godot-cache",
-        name: "Godot 导入缓存",
-        ecosystem: Ecosystem::Godot,
-        target_dir: ".godot",
-        target_match: TargetMatch::Exact,
-        anchors: &[AnchorSpec::SiblingFile("project.godot")],
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: "同级 project.godot",
-        description: "Godot 4 导入资源与着色器缓存（同级 project.godot）",
-    },
+    t1_rule!(
+        "godot-cache",
+        "Godot 导入缓存",
+        Godot,
+        ".godot",
+        &[AnchorSpec::SiblingFile("project.godot")],
+        "同级 project.godot",
+        "Godot 4 导入资源与着色器缓存（同级 project.godot）"
+    ),
     // 15. Unreal Engine (deliberately never touches `Saved`)
-    CleanRule {
-        id: "unreal-intermediate",
-        name: "Unreal 中间构建目录",
-        ecosystem: Ecosystem::Unreal,
-        target_dir: "Intermediate",
-        target_match: TargetMatch::Exact,
-        anchors: UNREAL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: UNREAL_ANCHOR_SUMMARY,
-        description: "Unreal Engine 临时编译中间产物（同级 *.uproject）",
-    },
-    CleanRule {
-        id: "unreal-ddc",
-        name: "Unreal 派生数据缓存",
-        ecosystem: Ecosystem::Unreal,
-        target_dir: "DerivedDataCache",
-        target_match: TargetMatch::Exact,
-        anchors: UNREAL_ANCHORS,
-        required_anchors: &[],
-        exclude_anchors: &[],
-        anchor_summary: UNREAL_ANCHOR_SUMMARY,
-        description: "Unreal Engine 派生数据缓存（同级 *.uproject）",
-    },
+    t1_rule!(
+        "unreal-intermediate",
+        "Unreal 中间构建目录",
+        Unreal,
+        "Intermediate",
+        UNREAL_ANCHORS,
+        UNREAL_ANCHOR_SUMMARY,
+        "Unreal Engine 临时编译中间产物（同级 *.uproject）"
+    ),
+    t1_rule!(
+        "unreal-ddc",
+        "Unreal 派生数据缓存",
+        Unreal,
+        "DerivedDataCache",
+        UNREAL_ANCHORS,
+        UNREAL_ANCHOR_SUMMARY,
+        "Unreal Engine 派生数据缓存（同级 *.uproject）"
+    ),
 ];
 
 /// Returns the built-in T1 rule registry.
@@ -678,8 +556,123 @@ pub fn match_directory(dir: &Path) -> Option<RuleMatch> {
     match_directory_with_rules(dir, T1_RULES)
 }
 
+struct RuleIndex {
+    exact: HashMap<String, Vec<&'static CleanRule>>,
+    prefixes: Vec<(&'static str, &'static CleanRule)>,
+}
+
+fn default_rule_index() -> &'static RuleIndex {
+    static INDEX: OnceLock<RuleIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut exact: HashMap<String, Vec<&'static CleanRule>> = HashMap::new();
+        let mut prefixes = Vec::new();
+        for rule in T1_RULES {
+            match rule.target_match {
+                TargetMatch::Exact => {
+                    #[cfg(windows)]
+                    let key = rule.target_dir.to_ascii_lowercase();
+                    #[cfg(not(windows))]
+                    let key = rule.target_dir.to_string();
+                    exact.entry(key).or_default().push(rule);
+                }
+                TargetMatch::Prefix => {
+                    let prefix = rule.target_dir.trim_end_matches('*');
+                    if !prefix.is_empty() {
+                        prefixes.push((prefix, rule));
+                    }
+                }
+            }
+        }
+        RuleIndex { exact, prefixes }
+    })
+}
+
+fn has_default_rule_name_match(dir_name: &str) -> bool {
+    let idx = default_rule_index();
+    #[cfg(windows)]
+    let has_exact = idx.exact.contains_key(&dir_name.to_ascii_lowercase());
+    #[cfg(not(windows))]
+    let has_exact = idx.exact.contains_key(dir_name);
+    if has_exact {
+        return true;
+    }
+    idx.prefixes
+        .iter()
+        .any(|(prefix, _)| dir_name_matches(dir_name, prefix, TargetMatch::Prefix))
+}
+
+fn is_default_rule_slice(rules: &[CleanRule]) -> bool {
+    std::ptr::eq(rules.as_ptr(), T1_RULES.as_ptr()) && rules.len() == T1_RULES.len()
+}
+
+/// Evaluates rules against a directory that the caller has already normalized (`to_fs_path`),
+/// checked against `is_blacklisted`, and verified via `symlink_metadata` to be a real directory.
+pub(crate) fn match_verified_dir_fs(
+    dir_fs: &Path,
+    dir_name: &str,
+    rules: &[CleanRule],
+) -> Option<RuleMatch> {
+    if is_default_rule_slice(rules) {
+        let idx = default_rule_index();
+        #[cfg(windows)]
+        let exact_hits = idx.exact.get(&dir_name.to_ascii_lowercase());
+        #[cfg(not(windows))]
+        let exact_hits = idx.exact.get(dir_name);
+        if let Some(bucket) = exact_hits {
+            for rule in bucket {
+                if let Some(anchor_path) = evaluate_rule_anchors(dir_fs, rule) {
+                    return Some(RuleMatch {
+                        rule_id: rule.id,
+                        rule_name: rule.name,
+                        ecosystem: rule.ecosystem,
+                        anchor_path,
+                    });
+                }
+            }
+        }
+        for (prefix, rule) in &idx.prefixes {
+            if dir_name_matches(dir_name, prefix, TargetMatch::Prefix) {
+                if let Some(anchor_path) = evaluate_rule_anchors(dir_fs, rule) {
+                    return Some(RuleMatch {
+                        rule_id: rule.id,
+                        rule_name: rule.name,
+                        ecosystem: rule.ecosystem,
+                        anchor_path,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    for rule in rules {
+        if !dir_name_matches(dir_name, rule.target_dir, rule.target_match) {
+            continue;
+        }
+        if let Some(anchor_path) = evaluate_rule_anchors(dir_fs, rule) {
+            return Some(RuleMatch {
+                rule_id: rule.id,
+                rule_name: rule.name,
+                ecosystem: rule.ecosystem,
+                anchor_path,
+            });
+        }
+    }
+
+    None
+}
+
 /// Matches a candidate directory against a caller-supplied rule slice.
 pub fn match_directory_with_rules(dir: &Path, rules: &[CleanRule]) -> Option<RuleMatch> {
+    // O(1) name pre-filter for default T1 rules before any filesystem I/O or normalization.
+    if is_default_rule_slice(rules) {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            if name != "." && name != ".." && !has_default_rule_name_match(name) {
+                return None;
+            }
+        }
+    }
+
     let fs_dir = to_fs_path(dir);
 
     // Hardcoded blacklist can never be overridden by any rule.
@@ -696,22 +689,7 @@ pub fn match_directory_with_rules(dir: &Path, rules: &[CleanRule]) -> Option<Rul
     let clean_dir = strip_verbatim_prefix(&fs_dir);
     let dir_name = clean_dir.file_name()?.to_str()?;
 
-    for rule in rules {
-        // Fast name/prefix pre-filter before any anchor filesystem I/O.
-        if !dir_name_matches(dir_name, rule.target_dir, rule.target_match) {
-            continue;
-        }
-        if let Some(anchor_path) = evaluate_rule_anchors(&fs_dir, rule) {
-            return Some(RuleMatch {
-                rule_id: rule.id,
-                rule_name: rule.name,
-                ecosystem: rule.ecosystem,
-                anchor_path,
-            });
-        }
-    }
-
-    None
+    match_verified_dir_fs(&fs_dir, dir_name, rules)
 }
 
 fn dir_name_matches(actual: &str, expected: &str, mode: TargetMatch) -> bool {
@@ -770,7 +748,9 @@ fn find_any_anchor(fs_dir: &Path, anchors: &[AnchorSpec]) -> Option<PathBuf> {
 
     for anchor in anchors {
         match *anchor {
-            AnchorSpec::SiblingFile(_) | AnchorSpec::SiblingDir(_) | AnchorSpec::InternalFile(_) => {
+            AnchorSpec::SiblingFile(_)
+            | AnchorSpec::SiblingDir(_)
+            | AnchorSpec::InternalFile(_) => {
                 if let Some(found) = find_single_anchor(fs_dir, *anchor) {
                     return Some(found);
                 }
@@ -848,7 +828,11 @@ fn parent_dir_for_io(dir: &Path) -> Option<&Path> {
 /// Resolves a `/`-separated relative path beneath `base_fs` component-by-component so
 /// Windows `\\?\` verbatim paths never receive raw `/` separators and no intermediate
 /// symlink or junction is ever traversed.
-fn resolve_safe_relative(base_fs: &Path, rel: &str, expect_dir: bool) -> Option<PathBuf> {
+pub(crate) fn resolve_safe_relative(
+    base_fs: &Path,
+    rel: &str,
+    expect_dir: bool,
+) -> Option<PathBuf> {
     let mut parts = Vec::new();
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
@@ -971,7 +955,10 @@ mod tests {
         let dot_venv_match = match_directory(&dot_venv).expect(".venv should match");
         assert_eq!(dot_venv_match.rule_id, "python-venv-dot");
         assert_eq!(dot_venv_match.ecosystem, Ecosystem::Python);
-        assert_eq!(dot_venv_match.anchor_path.file_name().unwrap(), "pyvenv.cfg");
+        assert_eq!(
+            dot_venv_match.anchor_path.file_name().unwrap(),
+            "pyvenv.cfg"
+        );
 
         let plain_venv_match = match_directory(&plain_venv).expect("venv should match");
         assert_eq!(plain_venv_match.rule_id, "python-venv");
@@ -1055,7 +1042,10 @@ mod tests {
 
         // 4. C/C++ (CMake): build + cmake-build-debug/release; reject build without CMakeCache.txt
         let cmake = root.join("cmake-app");
-        write_file(&cmake.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\n");
+        write_file(
+            &cmake.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\n",
+        );
         let cmake_build = cmake.join("build");
         write_file(&cmake_build.join("CMakeCache.txt"), "# cache\n");
         let cmake_dbg = cmake.join("cmake-build-debug");
@@ -1148,7 +1138,10 @@ mod tests {
 
         // 9. Elixir (Mix)
         let elixir = root.join("elixir-app");
-        write_file(&elixir.join("mix.exs"), "defmodule Demo.MixProject do end\n");
+        write_file(
+            &elixir.join("mix.exs"),
+            "defmodule Demo.MixProject do end\n",
+        );
         for (dir, rule_id) in [("_build", "elixir-build"), ("deps", "elixir-deps")] {
             let p = elixir.join(dir);
             fs::create_dir_all(&p).unwrap();
@@ -1160,7 +1153,10 @@ mod tests {
         // 10. Flutter / Dart
         let flutter = root.join("flutter-app");
         write_file(&flutter.join("pubspec.yaml"), "name: demo\n");
-        for (dir, rule_id) in [("build", "flutter-build"), (".dart_tool", "flutter-dart-tool")] {
+        for (dir, rule_id) in [
+            ("build", "flutter-build"),
+            (".dart_tool", "flutter-dart-tool"),
+        ] {
             let p = flutter.join(dir);
             fs::create_dir_all(&p).unwrap();
             let m = match_directory(&p).expect("flutter dir should match");

@@ -534,7 +534,7 @@ fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<Prefl
 /// - On Windows, expands full path + 8.3 short names (`GetFullPathNameW` + `GetLongPathNameW`)
 ///   for non-reparse existing prefixes without following reparse points.
 /// - Lexically collapses `.` / `..` and repeated separators across both Windows and Unix syntax.
-fn canonicalize_path_for_blacklist(path: &Path) -> String {
+pub(crate) fn canonicalize_path_for_blacklist(path: &Path) -> String {
     let raw = strip_nt_and_verbatim_prefix_str(path.to_string_lossy().trim());
     if raw.is_empty() {
         return String::new();
@@ -597,6 +597,11 @@ fn canonicalize_path_for_blacklist(path: &Path) -> String {
 
 /// Checks whether `path` is a volume root, protected OS directory, or blocked system container.
 pub(crate) fn is_protected_system_path(path: &Path) -> bool {
+    let raw_trimmed = path.to_string_lossy();
+    if crate::rules::blacklist::is_blocked_windows_namespace(raw_trimmed.trim()) {
+        return true;
+    }
+
     let lower = canonicalize_path_for_blacklist(path);
     if lower.is_empty() {
         return true;
@@ -1496,6 +1501,9 @@ mod tests {
             r"C:\ProgramData\\Microsoft",
             r"\\.\C:\Windows",
             r"\??\C:\Windows\System32",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows",
+            r"\\?\Volume{12345678-0000-0000-0000-000000000000}\Windows",
         ] {
             assert!(
                 is_protected_system_path(Path::new(blocked_sys)),

@@ -11,13 +11,14 @@ use crate::migrator::engine::RestoreReport;
 use crate::migrator::journal::{
     validate_journal_suffix_invariants, MigrationJournal, RecoveryReport,
 };
-use crate::migrator::preflight::{is_common_container_path, is_protected_system_path};
+use crate::migrator::preflight::{
+    canonicalize_path_for_blacklist, is_common_container_path, is_protected_system_path,
+};
 use crate::migrator::scanner::MigrationCategory;
 use crate::migrator::{
     clean_display_path, path_is_same_or_descendant, MigrationProgress, MigrationRecord,
     MigratorError,
 };
-use crate::rules::strip_verbatim_prefix;
 
 /// CLI flag intercepted at the very top of `main.rs` before initializing Tauri/WebView2.
 pub const ELEVATED_WORKER_ARG: &str = "--elevated-worker";
@@ -123,10 +124,7 @@ pub fn is_user_cancelled_uac_error(error_message: &str) -> bool {
 
 /// Returns `true` when `path` resides under `Program Files` or `Program Files (x86)` on any drive.
 pub fn is_program_files_path(path: &Path) -> bool {
-    let lower = strip_verbatim_prefix(path)
-        .to_string_lossy()
-        .replace('/', r"\")
-        .to_ascii_lowercase();
+    let lower = canonicalize_path_for_blacklist(path);
     let trimmed = lower.trim_end_matches('\\');
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
@@ -145,10 +143,7 @@ pub fn path_requires_admin(path: &Path) -> bool {
     if is_program_files_path(path) {
         return true;
     }
-    let lower = strip_verbatim_prefix(path)
-        .to_string_lossy()
-        .replace('/', r"\")
-        .to_ascii_lowercase();
+    let lower = canonicalize_path_for_blacklist(path);
     let trimmed = lower.trim_end_matches('\\');
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
@@ -1222,6 +1217,9 @@ mod tests {
             r"C:\Program Files_Portable\Tool"
         )));
         assert!(!path_requires_admin(Path::new(r"D:\Games\MyGame")));
+        assert!(is_program_files_path(Path::new(r"C:\Users\..\Program Files\MyApp")));
+        assert!(path_requires_admin(Path::new(r"C:\Users\..\Program Files\MyApp")));
+        assert!(path_requires_admin(Path::new(r"C:\Temp\..\ProgramData\Vendor")));
     }
 
     #[test]

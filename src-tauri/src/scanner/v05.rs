@@ -3,16 +3,18 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
 use crate::ignored::is_project_ignored;
 use crate::models::{ProjectGroup, ScanResult, SlimItem};
-use crate::rules::path_norm::has_reparse_ancestor;
+use crate::rules::path_norm::{entry_symlink_metadata, has_reparse_ancestor};
+use crate::rules::registry::resolve_safe_relative;
 use crate::rules::{
-    is_blacklisted, is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path, Ecosystem,
+    is_blacklisted_with_home, is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path,
+    user_home_dir, Ecosystem,
 };
 use crate::scanner::{self, ScanError, ScanItem};
 
@@ -225,8 +227,9 @@ pub fn scan_workspace_with_cache_and_ignored(
     let workspace_root = raw_scan.root_path;
 
     let mut groups: HashMap<String, ProjectAccumulator> = HashMap::new();
+    let mut verified_clean_dirs: HashSet<PathBuf> = HashSet::new();
     for item in raw_scan.items {
-        if path_chain_has_reparse_point(&workspace_root, &item.path) {
+        if path_chain_has_reparse_point(&workspace_root, &item.path, &mut verified_clean_dirs) {
             continue;
         }
         let project_root = resolve_project_root(&item.path, &workspace_root);
@@ -255,10 +258,11 @@ pub fn scan_workspace_with_cache_and_ignored(
     }
 
     let now_ms = system_time_to_unix_ms(SystemTime::now()).unwrap_or(0);
+    let home = user_home_dir();
 
     let built_groups: Vec<(ProjectGroup, Vec<CachedSlimTarget>)> = active_groups
         .into_par_iter()
-        .map(|acc| build_project_group(acc, now_ms))
+        .map(|acc| build_project_group(acc, now_ms, home.as_deref()))
         .collect();
 
     let mut projects = Vec::with_capacity(built_groups.len());
@@ -293,16 +297,23 @@ pub fn scan_workspace_with_cache_and_ignored(
     Ok((result, cache))
 }
 
-fn path_chain_has_reparse_point(workspace_root: &Path, item_path: &Path) -> bool {
+fn path_chain_has_reparse_point(
+    workspace_root: &Path,
+    item_path: &Path,
+    verified_clean_dirs: &mut HashSet<PathBuf>,
+) -> bool {
     let root_clean = scanner::strip_trailing_separators(workspace_root);
     let item_clean = scanner::strip_trailing_separators(item_path);
 
-    let root_meta = match std::fs::symlink_metadata(to_fs_path(&root_clean)) {
-        Ok(m) => m,
-        Err(_) => return true,
-    };
-    if is_symlink_or_reparse(&root_meta) {
-        return true;
+    if !verified_clean_dirs.contains(&root_clean) {
+        let root_meta = match std::fs::symlink_metadata(to_fs_path(&root_clean)) {
+            Ok(m) => m,
+            Err(_) => return true,
+        };
+        if is_symlink_or_reparse(&root_meta) {
+            return true;
+        }
+        verified_clean_dirs.insert(root_clean.clone());
     }
 
     let root_comps: Vec<_> = root_clean.components().collect();
@@ -317,12 +328,17 @@ fn path_chain_has_reparse_point(workspace_root: &Path, item_path: &Path) -> bool
     }
 
     let root_len = root_comps.len();
-    let mut cur = root_clean.clone();
+    let mut cur = root_clean;
     for comp in &item_comps[root_len..] {
         cur.push(comp.as_os_str());
+        if verified_clean_dirs.contains(&cur) {
+            continue;
+        }
         match std::fs::symlink_metadata(to_fs_path(&cur)) {
             Ok(meta) if is_symlink_or_reparse(&meta) => return true,
-            Ok(_) => {}
+            Ok(_) => {
+                verified_clean_dirs.insert(cur.clone());
+            }
             Err(_) => return true,
         }
     }
@@ -356,6 +372,7 @@ fn build_slim_item(item: &ScanItem, project_root: &Path) -> SlimItem {
 fn build_project_group(
     acc: ProjectAccumulator,
     now_ms: i64,
+    home: Option<&Path>,
 ) -> (ProjectGroup, Vec<CachedSlimTarget>) {
     let root_path_str = acc.root_path.display().to_string();
     let project_name = acc
@@ -382,7 +399,7 @@ fn build_project_group(
             .then_with(|| a.relative_path.cmp(&b.relative_path))
     });
 
-    let last_modified_ts = compute_latest_source_mtime(&acc.root_path);
+    let last_modified_ts = compute_latest_source_mtime(&acc.root_path, home);
     let source_active_days = last_modified_ts.map(|ts| {
         let diff_ms = now_ms.saturating_sub(ts).max(0);
         u32::try_from(diff_ms / MS_PER_DAY).unwrap_or(u32::MAX)
@@ -471,7 +488,7 @@ fn has_project_anchor_file(dir: &Path) -> bool {
     let dir_fs = to_fs_path(dir);
 
     for rel in PROJECT_ANCHOR_FILES {
-        if has_safe_relative_file(&dir_fs, rel) {
+        if resolve_safe_relative(&dir_fs, rel, false).is_some() {
             return true;
         }
     }
@@ -499,31 +516,6 @@ fn has_project_anchor_file(dir: &Path) -> bool {
     false
 }
 
-fn has_safe_relative_file(base_fs: &Path, rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return false;
-    }
-
-    let mut cur = base_fs.to_path_buf();
-    for (idx, part) in parts.iter().enumerate() {
-        cur.push(part);
-        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
-            return false;
-        };
-        if is_symlink_or_reparse(&meta) {
-            return false;
-        }
-        let is_last = idx + 1 == parts.len();
-        if is_last {
-            return meta.file_type().is_file();
-        } else if !meta.is_dir() {
-            return false;
-        }
-    }
-    false
-}
-
 fn has_non_symlink_release_dir(target_dir: &Path) -> bool {
     let release_fs = to_fs_path(&target_dir.join("release"));
     match std::fs::symlink_metadata(&release_fs) {
@@ -532,11 +524,26 @@ fn has_non_symlink_release_dir(target_dir: &Path) -> bool {
     }
 }
 
+fn excluded_source_dirs_set() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        EXCLUDED_SOURCE_DIRS
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    })
+}
+
+fn source_file_extensions_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| SOURCE_FILE_EXTENSIONS.iter().copied().collect())
+}
+
 /// Traverses `project_root` (strictly skipping symlinks/junctions, blacklisted paths,
 /// build directories, and hidden dot-directories) to find the latest source file `mtime`.
-fn compute_latest_source_mtime(project_root: &Path) -> Option<i64> {
+fn compute_latest_source_mtime(project_root: &Path, home: Option<&Path>) -> Option<i64> {
     let root_fs = to_fs_path(project_root);
-    if is_blacklisted(&root_fs) {
+    if is_blacklisted_with_home(&root_fs, home) {
         return None;
     }
     let meta = std::fs::symlink_metadata(&root_fs).ok()?;
@@ -544,37 +551,55 @@ fn compute_latest_source_mtime(project_root: &Path) -> Option<i64> {
         return None;
     }
 
-    scan_source_dir_mtime(&root_fs).and_then(system_time_to_unix_ms)
+    scan_source_dir_mtime(&root_fs, home).and_then(system_time_to_unix_ms)
 }
 
-fn scan_source_dir_mtime(dir_fs: &Path) -> Option<SystemTime> {
+fn scan_source_dir_mtime(dir_fs: &Path, home: Option<&Path>) -> Option<SystemTime> {
     let entries = std::fs::read_dir(dir_fs).ok()?;
     let mut latest: Option<SystemTime> = None;
+    let mut subdirs = Vec::new();
 
     for entry in entries.flatten() {
-        let child_fs = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&child_fs) else {
-            continue;
+        let meta = match entry_symlink_metadata(&entry) {
+            Ok(m) => m,
+            Err(_) => continue,
         };
         if is_symlink_or_reparse(&meta) {
             continue;
         }
 
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
             continue;
         };
 
         if meta.is_dir() {
-            if is_excluded_source_dir(&name) || is_blacklisted(&child_fs) {
+            if is_excluded_source_dir(name) {
                 continue;
             }
-            if let Some(child_latest) = scan_source_dir_mtime(&child_fs) {
-                latest = Some(max_time(latest, child_latest));
+            let child_fs = entry.path();
+            if is_blacklisted_with_home(&child_fs, home) {
+                continue;
             }
-        } else if meta.is_file() && is_valid_source_file(&child_fs, &name) {
+            subdirs.push(child_fs);
+        } else if meta.is_file() && is_valid_source_file(name) {
             if let Ok(mtime) = meta.modified() {
                 latest = Some(max_time(latest, mtime));
             }
+        }
+    }
+
+    if subdirs.len() == 1 {
+        if let Some(child_latest) = scan_source_dir_mtime(&subdirs[0], home) {
+            latest = Some(max_time(latest, child_latest));
+        }
+    } else if subdirs.len() > 1 {
+        let sub_latest = subdirs
+            .into_par_iter()
+            .filter_map(|sub| scan_source_dir_mtime(&sub, home))
+            .reduce_with(|a, b| if a > b { a } else { b });
+        if let Some(child_latest) = sub_latest {
+            latest = Some(max_time(latest, child_latest));
         }
     }
 
@@ -590,9 +615,7 @@ fn max_time(current: Option<SystemTime>, candidate: SystemTime) -> SystemTime {
 
 fn is_excluded_source_dir(name: &str) -> bool {
     name.starts_with('.')
-        || EXCLUDED_SOURCE_DIRS
-            .iter()
-            .any(|excluded| name.eq_ignore_ascii_case(excluded))
+        || excluded_source_dirs_set().contains(&name.to_ascii_lowercase())
         || EXCLUDED_SOURCE_DIR_PREFIXES.iter().any(|prefix| {
             name.as_bytes()
                 .get(..prefix.len())
@@ -601,7 +624,7 @@ fn is_excluded_source_dir(name: &str) -> bool {
         })
 }
 
-fn is_valid_source_file(path: &Path, file_name: &str) -> bool {
+fn is_valid_source_file(file_name: &str) -> bool {
     if file_name.starts_with('.') {
         return false;
     }
@@ -611,12 +634,10 @@ fn is_valid_source_file(path: &Path, file_name: &str) -> bool {
     {
         return false;
     }
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    SOURCE_FILE_EXTENSIONS
-        .iter()
-        .any(|valid| ext.eq_ignore_ascii_case(valid))
+    source_file_extensions_set().contains(ext.to_ascii_lowercase().as_str())
 }
 
 fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {

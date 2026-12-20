@@ -2,13 +2,13 @@
 //! and path-boundary prefix matching.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::audit::atomic_write_bytes_with_retry;
 use crate::models::{IgnoreProjectInput, IgnoredProjectEntry};
 use crate::rules::{strip_verbatim_prefix_str, to_fs_path};
 
@@ -16,7 +16,6 @@ use crate::rules::{strip_verbatim_prefix_str, to_fs_path};
 pub const IGNORED_PROJECTS_FILENAME: &str = "ignored_projects.json";
 
 static IGNORED_FILE_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Normalizes a raw project path string into a cross-platform comparison key without touching
 /// the filesystem (`fs::canonicalize` is intentionally avoided so deleted directories can still
@@ -242,40 +241,8 @@ fn save_ignored_unlocked(target_fs: &Path, entries: &[IgnoredProjectEntry]) -> R
 }
 
 fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target_fs
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target_fs
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(IGNORED_PROJECTS_FILENAME);
-
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to write temporary ignored projects file: {err}"
-        ));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target_fs) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to replace ignored projects file atomically: {err}"
-        ));
-    }
-
-    Ok(())
+    atomic_write_bytes_with_retry(target_fs, bytes, IGNORED_PROJECTS_FILENAME, 1, 0)
+        .map_err(|err| format!("failed to replace ignored projects file atomically: {err}"))
 }
 
 #[cfg(test)]

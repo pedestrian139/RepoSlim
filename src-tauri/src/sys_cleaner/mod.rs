@@ -6,12 +6,11 @@
 //!   Firefox (`Profiles\*` -> `cache2`)
 //! - `thumbnails`: `%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db` (direct children only)
 //! - `dx_shader`: `%LOCALAPPDATA%\D3DSCache`
-//! - `recycle_bin`: per-drive Windows Recycle Bin via `SHQueryRecycleBinW` / `SHEmptyRecycleBinW`
+//! - `recycle_bin`: all local fixed drives via `SHQueryRecycleBinW` / `SHEmptyRecycleBinW` (supports emptying all drives or a single drive)
 //!
 //! Security guarantees:
 //! - Zero external processes (`cmd.exe`, `powershell.exe`, `cleanmgr.exe`, etc. are never invoked).
-//! - Drive linkage: items 1–4 resolve their actual drive from `%TEMP%` / `%LOCALAPPDATA%` and are
-//!   skipped if they do not reside on the selected drive.
+//! - Single full-machine scan reports each cache item's real resolved drive from `%TEMP%` / `%LOCALAPPDATA%`.
 //! - Anti-traversal: `has_reparse_ancestor` and `is_symlink_or_reparse` are enforced at entry and
 //!   prior to every single file deletion.
 
@@ -42,12 +41,22 @@ pub struct BasicCleanupItem {
     pub note: Option<String>,
 }
 
-/// Full scan report for a selected drive.
+/// Per-drive Recycle Bin size and item count summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveRecycleBinInfo {
+    pub drive: String,
+    pub size_bytes: u64,
+    pub item_count: u64,
+}
+
+/// Full-machine scan report covering all five basic cleanup categories.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BasicCleanupScanResult {
-    pub drive: String,
+    pub drives: Vec<String>,
     pub items: Vec<BasicCleanupItem>,
+    pub recycle_bin_by_drive: Vec<DriveRecycleBinInfo>,
 }
 
 /// Per-category execution summary returned by `run_basic_cleanup`.
@@ -66,7 +75,7 @@ pub struct BasicCleanupItemRunResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BasicCleanupRunResult {
-    pub drive: String,
+    pub recycle_bin_drive: Option<String>,
     pub freed_bytes: u64,
     pub deleted_files: u64,
     pub skipped_files: u64,
@@ -88,40 +97,63 @@ pub fn list_fixed_drives() -> Result<FixedDrivesInfo, String> {
     }
 }
 
-/// Scans the five basic cleanup categories for the given canonical drive root (e.g. `C:\`).
-pub fn scan_basic_cleanup(drive: String) -> Result<BasicCleanupScanResult, String> {
+/// Scans all five basic cleanup categories across the machine in a single pass.
+pub fn scan_basic_cleanup() -> Result<BasicCleanupScanResult, String> {
     #[cfg(windows)]
     {
-        let normalized_drive = engine::validate_drive_root(&drive)?;
-        let env = engine::BasicCleanupEnv::from_system();
-        Ok(engine::scan_with_env(&normalized_drive, &env))
+        let (fixed_drives, running_browsers) = rayon::join(
+            || win_api::list_fixed_drives_win().drives,
+            win_api::detect_running_browsers,
+        );
+        let env = engine::BasicCleanupEnv {
+            fixed_drives,
+            temp_dir: std::env::var_os("TEMP")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from),
+            local_app_data: std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from),
+            now: std::time::SystemTime::now(),
+            running_browsers,
+            temp_drive_override: None,
+            local_app_data_drive_override: None,
+            recycle_bin_by_drive_override: None,
+        };
+        Ok(engine::scan_with_env(&env))
     }
     #[cfg(not(windows))]
     {
-        let _ = drive;
         Ok(BasicCleanupScanResult {
-            drive: String::new(),
+            drives: Vec::new(),
             items: Vec::new(),
+            recycle_bin_by_drive: Vec::new(),
         })
     }
 }
 
-/// Executes cleanup for selected category IDs belonging to `drive`.
+/// Executes cleanup for selected category IDs.
+/// When `recycle_bin_drive` is `None` (or `"ALL"`), empties Recycle Bin on all drives;
+/// when `Some("X:\\")`, empties only that drive's Recycle Bin.
 pub fn run_basic_cleanup(
-    drive: String,
     item_ids: Vec<String>,
+    recycle_bin_drive: Option<String>,
 ) -> Result<BasicCleanupRunResult, String> {
     #[cfg(windows)]
     {
-        let normalized_drive = engine::validate_drive_root(&drive)?;
+        let normalized_rb_drive =
+            engine::normalize_recycle_bin_drive(recycle_bin_drive.as_deref())?;
         let env = engine::BasicCleanupEnv::from_system();
-        Ok(engine::run_with_env(&normalized_drive, &item_ids, &env))
+        Ok(engine::run_with_env(
+            &item_ids,
+            normalized_rb_drive.as_deref(),
+            &env,
+        ))
     }
     #[cfg(not(windows))]
     {
-        let _ = (drive, item_ids);
+        let _ = (item_ids, recycle_bin_drive);
         Ok(BasicCleanupRunResult {
-            drive: String::new(),
+            recycle_bin_drive: None,
             freed_bytes: 0,
             deleted_files: 0,
             skipped_files: 0,
@@ -137,10 +169,15 @@ mod engine {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
-    use crate::rules::path_norm::{has_reparse_ancestor, is_symlink_or_reparse, to_fs_path};
+    use rayon::prelude::*;
+
+    use crate::rules::path_norm::{
+        entry_symlink_metadata, has_reparse_ancestor, is_symlink_or_reparse, to_fs_path,
+    };
 
     use super::{
         BasicCleanupItem, BasicCleanupItemRunResult, BasicCleanupRunResult, BasicCleanupScanResult,
+        DriveRecycleBinInfo,
     };
 
     pub const ITEM_TEMP: &str = "temp";
@@ -153,28 +190,22 @@ mod engine {
 
     const CHROMIUM_CACHE_SUBDIRS: &[&str] = &["Cache", "Code Cache", "GPUCache"];
 
-    #[derive(Debug, Clone)]
-    pub struct RecycleBinStatus {
-        pub available: bool,
-        pub bytes: u64,
-        pub file_count: u64,
-        pub note: Option<String>,
-    }
-
     pub struct BasicCleanupEnv {
+        pub fixed_drives: Vec<String>,
         pub temp_dir: Option<PathBuf>,
         pub local_app_data: Option<PathBuf>,
         pub now: SystemTime,
         pub running_browsers: Vec<String>,
         pub temp_drive_override: Option<String>,
         pub local_app_data_drive_override: Option<String>,
-        pub recycle_bin_override: Option<RecycleBinStatus>,
+        pub recycle_bin_by_drive_override: Option<Vec<DriveRecycleBinInfo>>,
     }
 
     impl BasicCleanupEnv {
         #[cfg(windows)]
         pub fn from_system() -> Self {
             Self {
+                fixed_drives: super::win_api::list_fixed_drives_win().drives,
                 temp_dir: std::env::var_os("TEMP")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from),
@@ -185,7 +216,7 @@ mod engine {
                 running_browsers: super::win_api::detect_running_browsers(),
                 temp_drive_override: None,
                 local_app_data_drive_override: None,
-                recycle_bin_override: None,
+                recycle_bin_by_drive_override: None,
             }
         }
 
@@ -247,8 +278,18 @@ mod engine {
         }
     }
 
-    fn drives_match(selected_drive: &str, resolved_drive: Option<&str>) -> bool {
-        matches!(resolved_drive, Some(d) if d.eq_ignore_ascii_case(selected_drive))
+    /// Normalizes the optional recycle bin drive parameter.
+    /// `None`, empty string, and `"ALL"` (case-insensitive) map to `Ok(None)` (all drives);
+    /// otherwise validates canonical Windows drive root syntax (`X:\`).
+    pub fn normalize_recycle_bin_drive(raw: Option<&str>) -> Result<Option<String>, String> {
+        let Some(value) = raw else {
+            return Ok(None);
+        };
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ALL") {
+            return Ok(None);
+        }
+        validate_drive_root(trimmed).map(Some)
     }
 
     fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
@@ -283,11 +324,42 @@ mod engine {
         file_count: u64,
     }
 
+    impl FileStats {
+        fn merge(self, other: Self) -> Self {
+            Self {
+                bytes: self.bytes.saturating_add(other.bytes),
+                file_count: self.file_count.saturating_add(other.file_count),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct DeleteStats {
         freed_bytes: u64,
         deleted_files: u64,
         skipped_files: u64,
+    }
+
+    impl DeleteStats {
+        fn merge(self, other: Self) -> Self {
+            Self {
+                freed_bytes: self.freed_bytes.saturating_add(other.freed_bytes),
+                deleted_files: self.deleted_files.saturating_add(other.deleted_files),
+                skipped_files: self.skipped_files.saturating_add(other.skipped_files),
+            }
+        }
+    }
+
+    /// Converts `SystemTime` to 64-bit Windows `FILETIME` (100ns ticks since 1601-01-01 UTC).
+    #[cfg(windows)]
+    fn system_time_to_filetime(t: SystemTime) -> Option<u64> {
+        const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        let dur = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let ticks = dur
+            .as_secs()
+            .checked_mul(10_000_000)?
+            .checked_add(u64::from(dur.subsec_nanos() / 100))?;
+        ticks.checked_add(EPOCH_DIFF_100NS)
     }
 
     fn entry_is_safe_root(root: &Path) -> bool {
@@ -303,83 +375,174 @@ mod engine {
         matches!(has_reparse_ancestor(root), Ok(false))
     }
 
-    fn walk_regular_files<F>(root: &Path, mut on_file: F)
-    where
-        F: FnMut(&Path, &std::fs::Metadata),
-    {
+    /// Fast parallel directory tree measurement (zero extra syscalls, zero per-file path alloc on Windows).
+    fn measure_tree_fast(root: &Path, max_age_cutoff: Option<SystemTime>) -> FileStats {
         if !entry_is_safe_root(root) {
-            return;
+            return FileStats::default();
         }
-
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let fs_dir = to_fs_path(&dir);
-            let Ok(entries) = std::fs::read_dir(&fs_dir) else {
-                continue;
+        #[cfg(windows)]
+        {
+            let max_mtime_ft = match max_age_cutoff {
+                Some(cutoff) => match system_time_to_filetime(cutoff) {
+                    Some(ft) => Some(ft),
+                    None => return FileStats::default(),
+                },
+                None => None,
             };
-            for entry in entries.flatten() {
-                let child = dir.join(entry.file_name());
-                let fs_child = to_fs_path(&child);
-                let Ok(meta) = std::fs::symlink_metadata(&fs_child) else {
-                    continue;
-                };
-                if is_symlink_or_reparse(&meta) {
-                    continue;
-                }
-                if meta.is_dir() {
-                    stack.push(child);
-                } else if meta.is_file() {
-                    on_file(&child, &meta);
-                }
-            }
+            let fs_root = to_fs_path(root);
+            let (bytes, file_count) = super::win_api::measure_tree_fast_win(&fs_root, max_mtime_ft);
+            FileStats { bytes, file_count }
+        }
+        #[cfg(not(windows))]
+        {
+            let now = max_age_cutoff.map(|c| c + TEMP_MIN_AGE);
+            measure_tree_portable(&to_fs_path(root), now)
         }
     }
 
-    fn safe_remove_regular_file(
-        file_path: &Path,
-        min_age_check: Option<SystemTime>,
-        stats: &mut DeleteStats,
-    ) {
-        match has_reparse_ancestor(file_path) {
-            Ok(false) => {}
-            Ok(true) => return,
-            Err(err) if err.kind() == ErrorKind::NotFound => return,
-            Err(_) => {
-                stats.skipped_files += 1;
-                return;
+    #[cfg(not(windows))]
+    fn measure_tree_portable(dir_fs: &Path, now_for_temp: Option<SystemTime>) -> FileStats {
+        let Ok(entries) = std::fs::read_dir(dir_fs) else {
+            return FileStats::default();
+        };
+        let mut local = FileStats::default();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(meta) = entry_symlink_metadata(&entry) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                subdirs.push(entry.path());
+            } else if meta.is_file() {
+                let eligible = now_for_temp
+                    .map(|now| is_temp_file_eligible(&meta, now))
+                    .unwrap_or(true);
+                if eligible {
+                    local.bytes = local.bytes.saturating_add(meta.len());
+                    local.file_count += 1;
+                }
             }
         }
+        if subdirs.is_empty() {
+            return local;
+        }
+        let sub_stats = subdirs
+            .into_par_iter()
+            .map(|sub| measure_tree_portable(&sub, now_for_temp))
+            .reduce(FileStats::default, FileStats::merge);
+        local.merge(sub_stats)
+    }
 
+    /// Removes a verified single regular file whose parent directory ancestor chain was just checked.
+    fn safe_remove_file_verified_parent(
+        file_path: &Path,
+        min_age_check: Option<SystemTime>,
+    ) -> DeleteStats {
+        let mut stats = DeleteStats::default();
         let fs_path = to_fs_path(file_path);
         let meta = match std::fs::symlink_metadata(&fs_path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) if err.kind() == ErrorKind::NotFound => return stats,
             Err(_) => {
                 stats.skipped_files += 1;
-                return;
+                return stats;
             }
         };
-
         if is_symlink_or_reparse(&meta) || !meta.is_file() {
-            return;
+            return stats;
         }
         if let Some(now) = min_age_check {
             if !is_temp_file_eligible(&meta, now) {
-                return;
+                return stats;
             }
         }
-
         let file_len = meta.len();
         match std::fs::remove_file(&fs_path) {
             Ok(()) => {
-                stats.freed_bytes = stats.freed_bytes.saturating_add(file_len);
-                stats.deleted_files += 1;
+                stats.freed_bytes = file_len;
+                stats.deleted_files = 1;
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => stats.skipped_files = 1,
+        }
+        stats
+    }
+
+    /// Parallel cleanup checking `has_reparse_ancestor` once per directory (not once per file)
+    /// while still re-verifying single-level `symlink_metadata` immediately before every unlink.
+    fn clean_tree_parallel(root: &Path, min_age_check: Option<SystemTime>) -> DeleteStats {
+        if !entry_is_safe_root(root) {
+            return DeleteStats::default();
+        }
+        clean_dir_parallel(root, min_age_check)
+    }
+
+    fn clean_dir_parallel(dir: &Path, min_age_check: Option<SystemTime>) -> DeleteStats {
+        match has_reparse_ancestor(dir) {
+            Ok(false) => {}
+            Ok(true) => return DeleteStats::default(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return DeleteStats::default(),
             Err(_) => {
-                stats.skipped_files += 1;
+                return DeleteStats {
+                    skipped_files: 1,
+                    ..DeleteStats::default()
+                };
             }
         }
+
+        let fs_dir = to_fs_path(dir);
+        let Ok(entries) = std::fs::read_dir(&fs_dir) else {
+            return DeleteStats::default();
+        };
+
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(meta) = entry_symlink_metadata(&entry) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            let child = dir.join(entry.file_name());
+            if meta.is_dir() {
+                subdirs.push(child);
+            } else if meta.is_file() {
+                let eligible = min_age_check
+                    .map(|now| is_temp_file_eligible(&meta, now))
+                    .unwrap_or(true);
+                if eligible {
+                    files.push(child);
+                }
+            }
+        }
+
+        let file_stats = if files.len() >= 32 {
+            files
+                .into_par_iter()
+                .map(|f| safe_remove_file_verified_parent(&f, min_age_check))
+                .reduce(DeleteStats::default, DeleteStats::merge)
+        } else {
+            files.into_iter().fold(DeleteStats::default(), |acc, f| {
+                acc.merge(safe_remove_file_verified_parent(&f, min_age_check))
+            })
+        };
+
+        let dir_stats = if subdirs.len() > 1 {
+            subdirs
+                .into_par_iter()
+                .map(|sub| clean_dir_parallel(&sub, min_age_check))
+                .reduce(DeleteStats::default, DeleteStats::merge)
+        } else if let Some(sub) = subdirs.into_iter().next() {
+            clean_dir_parallel(&sub, min_age_check)
+        } else {
+            DeleteStats::default()
+        };
+
+        file_stats.merge(dir_stats)
     }
 
     fn discover_browser_cache_dirs(local_app_data: &Path) -> Vec<PathBuf> {
@@ -405,17 +568,19 @@ mod engine {
                 if !is_chromium_profile_dir(name_str) {
                     continue;
                 }
-                let profile_dir = user_data.join(&name);
-                let Ok(meta) = std::fs::symlink_metadata(to_fs_path(&profile_dir)) else {
+                let Ok(meta) = entry_symlink_metadata(&entry) else {
                     continue;
                 };
                 if !meta.is_dir() || is_symlink_or_reparse(&meta) {
                     continue;
                 }
+                let profile_dir = user_data.join(&name);
                 for sub in CHROMIUM_CACHE_SUBDIRS {
                     let candidate = profile_dir.join(sub);
-                    if entry_is_safe_root(&candidate) {
-                        cache_dirs.push(candidate);
+                    if let Ok(sub_meta) = std::fs::symlink_metadata(to_fs_path(&candidate)) {
+                        if sub_meta.is_dir() && !is_symlink_or_reparse(&sub_meta) {
+                            cache_dirs.push(candidate);
+                        }
                     }
                 }
             }
@@ -429,16 +594,17 @@ mod engine {
         if entry_is_safe_root(&firefox_profiles) {
             if let Ok(entries) = std::fs::read_dir(to_fs_path(&firefox_profiles)) {
                 for entry in entries.flatten() {
-                    let profile_dir = firefox_profiles.join(entry.file_name());
-                    let Ok(meta) = std::fs::symlink_metadata(to_fs_path(&profile_dir)) else {
+                    let Ok(meta) = entry_symlink_metadata(&entry) else {
                         continue;
                     };
                     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
                         continue;
                     }
-                    let cache2 = profile_dir.join("cache2");
-                    if entry_is_safe_root(&cache2) {
-                        cache_dirs.push(cache2);
+                    let cache2 = firefox_profiles.join(entry.file_name()).join("cache2");
+                    if let Ok(c_meta) = std::fs::symlink_metadata(to_fs_path(&cache2)) {
+                        if c_meta.is_dir() && !is_symlink_or_reparse(&c_meta) {
+                            cache_dirs.push(cache2);
+                        }
                     }
                 }
             }
@@ -469,39 +635,62 @@ mod engine {
             if !is_thumbcache_db(name_str) {
                 continue;
             }
-            let file_path = explorer_dir.join(&name);
-            let Ok(meta) = std::fs::symlink_metadata(to_fs_path(&file_path)) else {
+            let Ok(meta) = entry_symlink_metadata(&entry) else {
                 continue;
             };
             if is_symlink_or_reparse(&meta) || !meta.is_file() {
                 continue;
             }
-            on_file(&file_path, &meta);
+            on_file(&explorer_dir.join(&name), &meta);
         }
     }
 
-    fn query_recycle_bin(drive: &str, env: &BasicCleanupEnv) -> RecycleBinStatus {
-        if let Some(status) = &env.recycle_bin_override {
-            return status.clone();
+    fn query_all_recycle_bins(
+        env: &BasicCleanupEnv,
+    ) -> (Vec<DriveRecycleBinInfo>, bool, Option<String>) {
+        if let Some(list) = &env.recycle_bin_by_drive_override {
+            return (list.clone(), true, None);
         }
         #[cfg(windows)]
         {
-            super::win_api::query_recycle_bin_win(drive)
+            if env.fixed_drives.is_empty() {
+                return (Vec::new(), true, None);
+            }
+            let statuses: Vec<_> = env
+                .fixed_drives
+                .par_iter()
+                .map(|drive| (drive.clone(), super::win_api::query_recycle_bin_win(drive)))
+                .collect();
+            let mut per_drive = Vec::with_capacity(statuses.len());
+            let mut any_available = false;
+            let mut first_error: Option<String> = None;
+            for (drive, status) in statuses {
+                if status.available {
+                    any_available = true;
+                } else if first_error.is_none() {
+                    first_error = status.note;
+                }
+                per_drive.push(DriveRecycleBinInfo {
+                    drive,
+                    size_bytes: status.bytes,
+                    item_count: status.file_count,
+                });
+            }
+            let note = if any_available { None } else { first_error };
+            (per_drive, any_available, note)
         }
         #[cfg(not(windows))]
         {
-            let _ = drive;
-            RecycleBinStatus {
-                available: false,
-                bytes: 0,
-                file_count: 0,
-                note: Some("仅支持 Windows 回收站".to_string()),
-            }
+            let _ = env;
+            (Vec::new(), false, Some("仅支持 Windows 回收站".to_string()))
         }
     }
 
-    fn empty_recycle_bin(drive: &str, env: &BasicCleanupEnv) -> BasicCleanupItemRunResult {
-        if env.recycle_bin_override.is_some() {
+    fn empty_recycle_bin(
+        recycle_bin_drive: Option<&str>,
+        env: &BasicCleanupEnv,
+    ) -> BasicCleanupItemRunResult {
+        if env.recycle_bin_by_drive_override.is_some() {
             return BasicCleanupItemRunResult {
                 id: ITEM_RECYCLE_BIN.to_string(),
                 label: "回收站".to_string(),
@@ -513,11 +702,11 @@ mod engine {
         }
         #[cfg(windows)]
         {
-            super::win_api::empty_recycle_bin_win(drive)
+            super::win_api::empty_recycle_bin_win(recycle_bin_drive, &env.fixed_drives)
         }
         #[cfg(not(windows))]
         {
-            let _ = drive;
+            let _ = recycle_bin_drive;
             BasicCleanupItemRunResult {
                 id: ITEM_RECYCLE_BIN.to_string(),
                 label: "回收站".to_string(),
@@ -529,29 +718,65 @@ mod engine {
         }
     }
 
-    fn unavailable_note(resolved_drive: Option<&str>, missing_label: &str) -> Option<String> {
-        match resolved_drive {
-            Some(d) => Some(format!("当前位于 {d}")),
-            None => Some(missing_label.to_string()),
-        }
-    }
-
-    pub fn scan_with_env(drive: &str, env: &BasicCleanupEnv) -> BasicCleanupScanResult {
-        let mut items = Vec::with_capacity(5);
-
-        // 1. temp
+    pub fn scan_with_env(env: &BasicCleanupEnv) -> BasicCleanupScanResult {
         let temp_drive = env.resolved_temp_drive();
-        if drives_match(drive, temp_drive.as_deref()) {
-            let mut stats = FileStats::default();
-            if let Some(temp_dir) = &env.temp_dir {
-                walk_regular_files(temp_dir, |_path, meta| {
-                    if is_temp_file_eligible(meta, env.now) {
-                        stats.bytes = stats.bytes.saturating_add(meta.len());
-                        stats.file_count += 1;
-                    }
-                });
-            }
-            items.push(BasicCleanupItem {
+        let local_drive = env.resolved_local_app_data_drive();
+        let temp_cutoff = env.now.checked_sub(TEMP_MIN_AGE);
+
+        // Execute all 5 independent categories concurrently with Rayon.
+        let ((temp_stats, browser_stats), ((thumb_stats, dx_stats), (recycle_bin_by_drive, rb_available, rb_note))) =
+            rayon::join(
+                || {
+                    rayon::join(
+                        || match (&env.temp_dir, temp_cutoff) {
+                            (Some(dir), Some(_)) => measure_tree_fast(dir, temp_cutoff),
+                            _ => FileStats::default(),
+                        },
+                        || match &env.local_app_data {
+                            Some(local_dir) => discover_browser_cache_dirs(local_dir)
+                                .into_par_iter()
+                                .map(|cache_dir| measure_tree_fast(&cache_dir, None))
+                                .reduce(FileStats::default, FileStats::merge),
+                            None => FileStats::default(),
+                        },
+                    )
+                },
+                || {
+                    rayon::join(
+                        || {
+                            rayon::join(
+                                || {
+                                    let mut stats = FileStats::default();
+                                    if let Some(local_dir) = &env.local_app_data {
+                                        visit_thumbnail_files(local_dir, |_path, meta| {
+                                            stats.bytes = stats.bytes.saturating_add(meta.len());
+                                            stats.file_count += 1;
+                                        });
+                                    }
+                                    stats
+                                },
+                                || match &env.local_app_data {
+                                    Some(local_dir) => {
+                                        measure_tree_fast(&local_dir.join("D3DSCache"), None)
+                                    }
+                                    None => FileStats::default(),
+                                },
+                            )
+                        },
+                        || query_all_recycle_bins(env),
+                    )
+                },
+            );
+
+        let total_rb_bytes = recycle_bin_by_drive
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.size_bytes));
+        let total_rb_items = recycle_bin_by_drive
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.item_count));
+
+        let items = vec![
+            BasicCleanupItem {
                 id: ITEM_TEMP.to_string(),
                 label: "用户临时文件".to_string(),
                 description: "清理超过 24 小时的系统与软件临时文件，保留近期正在使用的文件"
@@ -560,85 +785,26 @@ mod engine {
                 risk_note: None,
                 available_on_drive: true,
                 resolved_drive: temp_drive,
-                bytes: stats.bytes,
-                file_count: stats.file_count,
+                bytes: temp_stats.bytes,
+                file_count: temp_stats.file_count,
                 running_processes: Vec::new(),
                 note: None,
-            });
-        } else {
-            items.push(BasicCleanupItem {
-                id: ITEM_TEMP.to_string(),
-                label: "用户临时文件".to_string(),
-                description: "清理超过 24 小时的系统与软件临时文件，保留近期正在使用的文件"
-                    .to_string(),
-                default_checked: true,
-                risk_note: None,
-                available_on_drive: false,
-                resolved_drive: temp_drive.clone(),
-                bytes: 0,
-                file_count: 0,
-                running_processes: Vec::new(),
-                note: unavailable_note(temp_drive.as_deref(), "未找到用户临时目录"),
-            });
-        }
-
-        let local_drive = env.resolved_local_app_data_drive();
-        let local_available = drives_match(drive, local_drive.as_deref());
-
-        // 2. browser_cache
-        if local_available {
-            let mut stats = FileStats::default();
-            if let Some(local_dir) = &env.local_app_data {
-                for cache_dir in discover_browser_cache_dirs(local_dir) {
-                    walk_regular_files(&cache_dir, |_path, meta| {
-                        stats.bytes = stats.bytes.saturating_add(meta.len());
-                        stats.file_count += 1;
-                    });
-                }
-            }
-            items.push(BasicCleanupItem {
+            },
+            BasicCleanupItem {
                 id: ITEM_BROWSER_CACHE.to_string(),
                 label: "浏览器页面缓存".to_string(),
-                description:
-                    "清理 Edge、Chrome、Firefox 的网页与资源缓存，绝不触碰登录状态、密码与书签"
-                        .to_string(),
+                description: "清理 Edge、Chrome、Firefox 的网页与资源缓存，绝不触碰登录状态、密码与书签"
+                    .to_string(),
                 default_checked: true,
                 risk_note: None,
                 available_on_drive: true,
                 resolved_drive: local_drive.clone(),
-                bytes: stats.bytes,
-                file_count: stats.file_count,
+                bytes: browser_stats.bytes,
+                file_count: browser_stats.file_count,
                 running_processes: env.running_browsers.clone(),
                 note: None,
-            });
-        } else {
-            items.push(BasicCleanupItem {
-                id: ITEM_BROWSER_CACHE.to_string(),
-                label: "浏览器页面缓存".to_string(),
-                description:
-                    "清理 Edge、Chrome、Firefox 的网页与资源缓存，绝不触碰登录状态、密码与书签"
-                        .to_string(),
-                default_checked: true,
-                risk_note: None,
-                available_on_drive: false,
-                resolved_drive: local_drive.clone(),
-                bytes: 0,
-                file_count: 0,
-                running_processes: Vec::new(),
-                note: unavailable_note(local_drive.as_deref(), "未找到本地应用数据目录"),
-            });
-        }
-
-        // 3. thumbnails
-        if local_available {
-            let mut stats = FileStats::default();
-            if let Some(local_dir) = &env.local_app_data {
-                visit_thumbnail_files(local_dir, |_path, meta| {
-                    stats.bytes = stats.bytes.saturating_add(meta.len());
-                    stats.file_count += 1;
-                });
-            }
-            items.push(BasicCleanupItem {
+            },
+            BasicCleanupItem {
                 id: ITEM_THUMBNAILS.to_string(),
                 label: "缩略图缓存".to_string(),
                 description: "清理资源管理器生成的图片与视频缩略图缓存，系统会按需自动重建"
@@ -647,245 +813,133 @@ mod engine {
                 risk_note: None,
                 available_on_drive: true,
                 resolved_drive: local_drive.clone(),
-                bytes: stats.bytes,
-                file_count: stats.file_count,
+                bytes: thumb_stats.bytes,
+                file_count: thumb_stats.file_count,
                 running_processes: Vec::new(),
                 note: None,
-            });
-        } else {
-            items.push(BasicCleanupItem {
-                id: ITEM_THUMBNAILS.to_string(),
-                label: "缩略图缓存".to_string(),
-                description: "清理资源管理器生成的图片与视频缩略图缓存，系统会按需自动重建"
-                    .to_string(),
-                default_checked: true,
-                risk_note: None,
-                available_on_drive: false,
-                resolved_drive: local_drive.clone(),
-                bytes: 0,
-                file_count: 0,
-                running_processes: Vec::new(),
-                note: unavailable_note(local_drive.as_deref(), "未找到本地应用数据目录"),
-            });
-        }
-
-        // 4. dx_shader
-        if local_available {
-            let mut stats = FileStats::default();
-            if let Some(local_dir) = &env.local_app_data {
-                let d3ds_dir = local_dir.join("D3DSCache");
-                walk_regular_files(&d3ds_dir, |_path, meta| {
-                    stats.bytes = stats.bytes.saturating_add(meta.len());
-                    stats.file_count += 1;
-                });
-            }
-            items.push(BasicCleanupItem {
+            },
+            BasicCleanupItem {
                 id: ITEM_DX_SHADER.to_string(),
                 label: "DirectX 着色器缓存".to_string(),
                 description: "清理显卡与游戏生成的 DirectX 着色器预编译缓存".to_string(),
                 default_checked: false,
                 risk_note: Some("清理后游戏首次进入可能会重新编译着色器，短暂轻微卡顿。".to_string()),
                 available_on_drive: true,
-                resolved_drive: local_drive.clone(),
-                bytes: stats.bytes,
-                file_count: stats.file_count,
+                resolved_drive: local_drive,
+                bytes: dx_stats.bytes,
+                file_count: dx_stats.file_count,
                 running_processes: Vec::new(),
                 note: None,
-            });
-        } else {
-            items.push(BasicCleanupItem {
-                id: ITEM_DX_SHADER.to_string(),
-                label: "DirectX 着色器缓存".to_string(),
-                description: "清理显卡与游戏生成的 DirectX 着色器预编译缓存".to_string(),
+            },
+            BasicCleanupItem {
+                id: ITEM_RECYCLE_BIN.to_string(),
+                label: "回收站".to_string(),
+                description: "清空全部盘符的 Windows 回收站".to_string(),
                 default_checked: false,
-                risk_note: Some("清理后游戏首次进入可能会重新编译着色器，短暂轻微卡顿。".to_string()),
-                available_on_drive: false,
-                resolved_drive: local_drive.clone(),
-                bytes: 0,
-                file_count: 0,
+                risk_note: Some("清空回收站后其中的文件通常难以恢复。".to_string()),
+                available_on_drive: rb_available,
+                resolved_drive: None,
+                bytes: total_rb_bytes,
+                file_count: total_rb_items,
                 running_processes: Vec::new(),
-                note: unavailable_note(local_drive.as_deref(), "未找到本地应用数据目录"),
-            });
-        }
-
-        // 5. recycle_bin
-        let rb = query_recycle_bin(drive, env);
-        items.push(BasicCleanupItem {
-            id: ITEM_RECYCLE_BIN.to_string(),
-            label: "回收站".to_string(),
-            description: "清空当前所选盘符的 Windows 回收站".to_string(),
-            default_checked: false,
-            risk_note: Some("清空当前所选盘符的回收站后通常难以恢复。".to_string()),
-            available_on_drive: rb.available,
-            resolved_drive: Some(drive.to_string()),
-            bytes: rb.bytes,
-            file_count: rb.file_count,
-            running_processes: Vec::new(),
-            note: rb.note,
-        });
+                note: rb_note,
+            },
+        ];
 
         BasicCleanupScanResult {
-            drive: drive.to_string(),
+            drives: env.fixed_drives.clone(),
             items,
+            recycle_bin_by_drive,
         }
     }
 
     pub fn run_with_env(
-        drive: &str,
         item_ids: &[String],
+        recycle_bin_drive: Option<&str>,
         env: &BasicCleanupEnv,
     ) -> BasicCleanupRunResult {
         let requested: HashSet<&str> = item_ids.iter().map(String::as_str).collect();
         let mut results = Vec::new();
 
-        let temp_drive = env.resolved_temp_drive();
-        let local_drive = env.resolved_local_app_data_drive();
-        let local_available = drives_match(drive, local_drive.as_deref());
-
         if requested.contains(ITEM_TEMP) {
-            if drives_match(drive, temp_drive.as_deref()) {
-                let mut stats = DeleteStats::default();
-                if let Some(temp_dir) = &env.temp_dir {
-                    let mut candidates = Vec::new();
-                    walk_regular_files(temp_dir, |path, meta| {
-                        if is_temp_file_eligible(meta, env.now) {
-                            candidates.push(path.to_path_buf());
-                        }
-                    });
-                    for file in candidates {
-                        safe_remove_regular_file(&file, Some(env.now), &mut stats);
-                    }
-                }
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_TEMP.to_string(),
-                    label: "用户临时文件".to_string(),
-                    freed_bytes: stats.freed_bytes,
-                    deleted_files: stats.deleted_files,
-                    skipped_files: stats.skipped_files,
-                    skipped_reason: None,
-                });
-            } else {
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_TEMP.to_string(),
-                    label: "用户临时文件".to_string(),
-                    freed_bytes: 0,
-                    deleted_files: 0,
-                    skipped_files: 0,
-                    skipped_reason: unavailable_note(temp_drive.as_deref(), "未找到用户临时目录"),
-                });
-            }
+            let stats = env
+                .temp_dir
+                .as_deref()
+                .map(|dir| clean_tree_parallel(dir, Some(env.now)))
+                .unwrap_or_default();
+            results.push(BasicCleanupItemRunResult {
+                id: ITEM_TEMP.to_string(),
+                label: "用户临时文件".to_string(),
+                freed_bytes: stats.freed_bytes,
+                deleted_files: stats.deleted_files,
+                skipped_files: stats.skipped_files,
+                skipped_reason: None,
+            });
         }
 
         if requested.contains(ITEM_BROWSER_CACHE) {
-            if local_available {
-                let mut stats = DeleteStats::default();
-                if let Some(local_dir) = &env.local_app_data {
-                    let mut candidates = Vec::new();
-                    for cache_dir in discover_browser_cache_dirs(local_dir) {
-                        walk_regular_files(&cache_dir, |path, _meta| {
-                            candidates.push(path.to_path_buf());
-                        });
-                    }
-                    for file in candidates {
-                        safe_remove_regular_file(&file, None, &mut stats);
-                    }
-                }
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_BROWSER_CACHE.to_string(),
-                    label: "浏览器页面缓存".to_string(),
-                    freed_bytes: stats.freed_bytes,
-                    deleted_files: stats.deleted_files,
-                    skipped_files: stats.skipped_files,
-                    skipped_reason: None,
-                });
-            } else {
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_BROWSER_CACHE.to_string(),
-                    label: "浏览器页面缓存".to_string(),
-                    freed_bytes: 0,
-                    deleted_files: 0,
-                    skipped_files: 0,
-                    skipped_reason: unavailable_note(
-                        local_drive.as_deref(),
-                        "未找到本地应用数据目录",
-                    ),
-                });
-            }
+            let stats = env
+                .local_app_data
+                .as_deref()
+                .map(|local_dir| {
+                    discover_browser_cache_dirs(local_dir)
+                        .into_par_iter()
+                        .map(|cache_dir| clean_tree_parallel(&cache_dir, None))
+                        .reduce(DeleteStats::default, DeleteStats::merge)
+                })
+                .unwrap_or_default();
+            results.push(BasicCleanupItemRunResult {
+                id: ITEM_BROWSER_CACHE.to_string(),
+                label: "浏览器页面缓存".to_string(),
+                freed_bytes: stats.freed_bytes,
+                deleted_files: stats.deleted_files,
+                skipped_files: stats.skipped_files,
+                skipped_reason: None,
+            });
         }
 
         if requested.contains(ITEM_THUMBNAILS) {
-            if local_available {
-                let mut stats = DeleteStats::default();
-                if let Some(local_dir) = &env.local_app_data {
-                    let mut candidates = Vec::new();
-                    visit_thumbnail_files(local_dir, |path, _meta| {
-                        candidates.push(path.to_path_buf());
-                    });
+            let mut stats = DeleteStats::default();
+            if let Some(local_dir) = &env.local_app_data {
+                let mut candidates = Vec::new();
+                visit_thumbnail_files(local_dir, |path, _meta| {
+                    candidates.push(path.to_path_buf());
+                });
+                let explorer_dir = local_dir.join("Microsoft").join("Windows").join("Explorer");
+                if matches!(has_reparse_ancestor(&explorer_dir), Ok(false)) {
                     for file in candidates {
-                        safe_remove_regular_file(&file, None, &mut stats);
+                        stats = stats.merge(safe_remove_file_verified_parent(&file, None));
                     }
                 }
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_THUMBNAILS.to_string(),
-                    label: "缩略图缓存".to_string(),
-                    freed_bytes: stats.freed_bytes,
-                    deleted_files: stats.deleted_files,
-                    skipped_files: stats.skipped_files,
-                    skipped_reason: None,
-                });
-            } else {
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_THUMBNAILS.to_string(),
-                    label: "缩略图缓存".to_string(),
-                    freed_bytes: 0,
-                    deleted_files: 0,
-                    skipped_files: 0,
-                    skipped_reason: unavailable_note(
-                        local_drive.as_deref(),
-                        "未找到本地应用数据目录",
-                    ),
-                });
             }
+            results.push(BasicCleanupItemRunResult {
+                id: ITEM_THUMBNAILS.to_string(),
+                label: "缩略图缓存".to_string(),
+                freed_bytes: stats.freed_bytes,
+                deleted_files: stats.deleted_files,
+                skipped_files: stats.skipped_files,
+                skipped_reason: None,
+            });
         }
 
         if requested.contains(ITEM_DX_SHADER) {
-            if local_available {
-                let mut stats = DeleteStats::default();
-                if let Some(local_dir) = &env.local_app_data {
-                    let d3ds_dir = local_dir.join("D3DSCache");
-                    let mut candidates = Vec::new();
-                    walk_regular_files(&d3ds_dir, |path, _meta| {
-                        candidates.push(path.to_path_buf());
-                    });
-                    for file in candidates {
-                        safe_remove_regular_file(&file, None, &mut stats);
-                    }
-                }
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_DX_SHADER.to_string(),
-                    label: "DirectX 着色器缓存".to_string(),
-                    freed_bytes: stats.freed_bytes,
-                    deleted_files: stats.deleted_files,
-                    skipped_files: stats.skipped_files,
-                    skipped_reason: None,
-                });
-            } else {
-                results.push(BasicCleanupItemRunResult {
-                    id: ITEM_DX_SHADER.to_string(),
-                    label: "DirectX 着色器缓存".to_string(),
-                    freed_bytes: 0,
-                    deleted_files: 0,
-                    skipped_files: 0,
-                    skipped_reason: unavailable_note(
-                        local_drive.as_deref(),
-                        "未找到本地应用数据目录",
-                    ),
-                });
-            }
+            let stats = env
+                .local_app_data
+                .as_deref()
+                .map(|local_dir| clean_tree_parallel(&local_dir.join("D3DSCache"), None))
+                .unwrap_or_default();
+            results.push(BasicCleanupItemRunResult {
+                id: ITEM_DX_SHADER.to_string(),
+                label: "DirectX 着色器缓存".to_string(),
+                freed_bytes: stats.freed_bytes,
+                deleted_files: stats.deleted_files,
+                skipped_files: stats.skipped_files,
+                skipped_reason: None,
+            });
         }
 
         if requested.contains(ITEM_RECYCLE_BIN) {
-            results.push(empty_recycle_bin(drive, env));
+            results.push(empty_recycle_bin(recycle_bin_drive, env));
         }
 
         let freed_bytes = results
@@ -899,7 +953,7 @@ mod engine {
             .fold(0u64, |acc, r| acc.saturating_add(r.skipped_files));
 
         BasicCleanupRunResult {
-            drive: drive.to_string(),
+            recycle_bin_drive: recycle_bin_drive.map(str::to_string),
             freed_bytes,
             deleted_files,
             skipped_files,
@@ -912,10 +966,25 @@ mod engine {
 mod win_api {
     use std::collections::BTreeSet;
     use std::mem::{size_of, zeroed};
-    use std::ptr::null_mut;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use rayon::prelude::*;
+
+    pub struct RecycleBinStatus {
+        pub available: bool,
+        pub bytes: u64,
+        pub file_count: u64,
+        pub note: Option<String>,
+    }
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -925,7 +994,7 @@ mod win_api {
         SHERB_NOSOUND, SHQUERYRBINFO,
     };
 
-    use super::engine::{RecycleBinStatus, ITEM_RECYCLE_BIN};
+    use super::engine::ITEM_RECYCLE_BIN;
     use super::{BasicCleanupItemRunResult, FixedDrivesInfo};
 
     const DRIVE_FIXED: u32 = 3;
@@ -940,6 +1009,113 @@ mod win_api {
                 }
             }
         }
+    }
+
+    struct FindHandleGuard(HANDLE);
+
+    impl Drop for FindHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    /// Ultra-fast parallel NTFS directory tree measurement using `FindFirstFileExW`
+    /// with `FindExInfoBasic` (skip 8.3 names) and `FIND_FIRST_EX_LARGE_FETCH` (64 KiB buffer).
+    /// Performs zero UTF-16 decoding, zero heap path allocation, and zero extra syscalls per file.
+    pub fn measure_tree_fast_win(root_fs: &Path, max_mtime_ft: Option<u64>) -> (u64, u64) {
+        let mut root_w: Vec<u16> = root_fs.as_os_str().encode_wide().collect();
+        while root_w.last() == Some(&(b'\\' as u16)) {
+            root_w.pop();
+        }
+        if root_w.is_empty() {
+            return (0, 0);
+        }
+        measure_dir_utf16(&root_w, max_mtime_ft)
+    }
+
+    fn measure_dir_utf16(dir_w: &[u16], max_mtime_ft: Option<u64>) -> (u64, u64) {
+        let mut pattern = Vec::with_capacity(dir_w.len() + 3);
+        pattern.extend_from_slice(dir_w);
+        pattern.push(b'\\' as u16);
+        pattern.push(b'*' as u16);
+        pattern.push(0);
+
+        let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+        let handle = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return (0, 0);
+        }
+        let _guard = FindHandleGuard(handle);
+
+        let mut local_bytes = 0u64;
+        let mut local_files = 0u64;
+        let mut subdirs: Vec<Vec<u16>> = Vec::new();
+
+        loop {
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    let c = &data.cFileName;
+                    let is_dot = c[0] == b'.' as u16
+                        && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
+                    if !is_dot {
+                        let name_len = c.iter().position(|&ch| ch == 0).unwrap_or(c.len());
+                        let mut child = Vec::with_capacity(dir_w.len() + 1 + name_len);
+                        child.extend_from_slice(dir_w);
+                        child.push(b'\\' as u16);
+                        child.extend_from_slice(&c[..name_len]);
+                        subdirs.push(child);
+                    }
+                } else {
+                    let eligible = match max_mtime_ft {
+                        Some(cutoff_ft) => {
+                            let mtime_ft = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
+                                | u64::from(data.ftLastWriteTime.dwLowDateTime);
+                            mtime_ft > 0 && mtime_ft <= cutoff_ft
+                        }
+                        None => true,
+                    };
+                    if eligible {
+                        let size = (u64::from(data.nFileSizeHigh) << 32)
+                            | u64::from(data.nFileSizeLow);
+                        local_bytes = local_bytes.saturating_add(size);
+                        local_files += 1;
+                    }
+                }
+            }
+
+            if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+                break;
+            }
+        }
+
+        if subdirs.is_empty() {
+            return (local_bytes, local_files);
+        }
+
+        let (sub_bytes, sub_files) = if subdirs.len() > 1 {
+            subdirs
+                .into_par_iter()
+                .map(|sub| measure_dir_utf16(&sub, max_mtime_ft))
+                .reduce(|| (0, 0), |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1 + f2))
+        } else {
+            measure_dir_utf16(&subdirs[0], max_mtime_ft)
+        };
+
+        (local_bytes.saturating_add(sub_bytes), local_files + sub_files)
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -1059,8 +1235,39 @@ mod win_api {
         }
     }
 
-    pub fn empty_recycle_bin_win(drive: &str) -> BasicCleanupItemRunResult {
-        let before = query_recycle_bin_win(drive);
+    fn query_drives_aggregate(fixed_drives: &[String]) -> RecycleBinStatus {
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        let mut any_available = false;
+        let mut first_err: Option<String> = None;
+
+        for drive in fixed_drives {
+            let status = query_recycle_bin_win(drive);
+            if status.available {
+                any_available = true;
+                total_bytes = total_bytes.saturating_add(status.bytes);
+                total_files = total_files.saturating_add(status.file_count);
+            } else if first_err.is_none() {
+                first_err = status.note;
+            }
+        }
+
+        RecycleBinStatus {
+            available: any_available || fixed_drives.is_empty(),
+            bytes: total_bytes,
+            file_count: total_files,
+            note: if any_available { None } else { first_err },
+        }
+    }
+
+    pub fn empty_recycle_bin_win(
+        target_drive: Option<&str>,
+        fixed_drives: &[String],
+    ) -> BasicCleanupItemRunResult {
+        let before = match target_drive {
+            Some(drive) => query_recycle_bin_win(drive),
+            None => query_drives_aggregate(fixed_drives),
+        };
         if !before.available {
             return BasicCleanupItemRunResult {
                 id: ITEM_RECYCLE_BIN.to_string(),
@@ -1082,10 +1289,18 @@ mod win_api {
             };
         }
 
-        let wide_root = to_wide_null(drive);
         let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
-        let hr = unsafe { SHEmptyRecycleBinW(null_mut(), wide_root.as_ptr(), flags) };
-        let after = query_recycle_bin_win(drive);
+        let hr = match target_drive {
+            Some(drive) => {
+                let wide_root = to_wide_null(drive);
+                unsafe { SHEmptyRecycleBinW(null_mut(), wide_root.as_ptr(), flags) }
+            }
+            None => unsafe { SHEmptyRecycleBinW(null_mut(), null(), flags) },
+        };
+        let after = match target_drive {
+            Some(drive) => query_recycle_bin_win(drive),
+            None => query_drives_aggregate(fixed_drives),
+        };
 
         if hr == 0 {
             let freed_bytes = before.bytes.saturating_sub(after.bytes);
@@ -1139,10 +1354,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::engine::{
-        extract_drive_root, run_with_env, scan_with_env, validate_drive_root, BasicCleanupEnv,
-        RecycleBinStatus, ITEM_BROWSER_CACHE, ITEM_DX_SHADER, ITEM_RECYCLE_BIN, ITEM_TEMP,
-        ITEM_THUMBNAILS,
+        extract_drive_root, normalize_recycle_bin_drive, run_with_env, scan_with_env,
+        validate_drive_root, BasicCleanupEnv, ITEM_BROWSER_CACHE, ITEM_DX_SHADER,
+        ITEM_RECYCLE_BIN, ITEM_TEMP, ITEM_THUMBNAILS,
     };
+    use super::DriveRecycleBinInfo;
 
     fn write_bytes_with_mtime(path: &Path, content: &[u8], mtime: Option<SystemTime>) {
         if let Some(parent) = path.parent() {
@@ -1156,13 +1372,19 @@ mod tests {
         }
     }
 
-    fn mock_recycle_bin_empty() -> RecycleBinStatus {
-        RecycleBinStatus {
-            available: true,
-            bytes: 0,
-            file_count: 0,
-            note: None,
-        }
+    fn mock_recycle_bin_empty() -> Vec<DriveRecycleBinInfo> {
+        vec![
+            DriveRecycleBinInfo {
+                drive: r"C:\".to_string(),
+                size_bytes: 0,
+                item_count: 0,
+            },
+            DriveRecycleBinInfo {
+                drive: r"D:\".to_string(),
+                size_bytes: 0,
+                item_count: 0,
+            },
+        ]
     }
 
     #[test]
@@ -1180,22 +1402,24 @@ mod tests {
         write_bytes_with_mtime(&future_file, &[b'c'; 60], Some(now + Duration::from_secs(3600)));
 
         let env = BasicCleanupEnv {
+            fixed_drives: vec![r"C:\".to_string(), r"D:\".to_string()],
             temp_dir: Some(temp_root),
             local_app_data: None,
             now,
             running_browsers: Vec::new(),
             temp_drive_override: Some(r"C:\".to_string()),
             local_app_data_drive_override: Some(r"C:\".to_string()),
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(mock_recycle_bin_empty()),
         };
 
-        let scan = scan_with_env(r"C:\", &env);
+        let scan = scan_with_env(&env);
         let temp_item = scan.items.iter().find(|i| i.id == ITEM_TEMP).unwrap();
         assert!(temp_item.available_on_drive);
+        assert_eq!(temp_item.resolved_drive.as_deref(), Some(r"C:\"));
         assert_eq!(temp_item.bytes, 120);
         assert_eq!(temp_item.file_count, 1);
 
-        let run = run_with_env(r"C:\", &[ITEM_TEMP.to_string()], &env);
+        let run = run_with_env(&[ITEM_TEMP.to_string()], None, &env);
         assert_eq!(run.freed_bytes, 120);
         assert_eq!(run.deleted_files, 1);
         assert_eq!(run.skipped_files, 0);
@@ -1231,23 +1455,24 @@ mod tests {
         write_bytes_with_mtime(&ff_places, &[8; 800], None);
 
         let env = BasicCleanupEnv {
+            fixed_drives: vec![r"C:\".to_string()],
             temp_dir: None,
             local_app_data: Some(local),
             now: SystemTime::now(),
             running_browsers: vec!["msedge.exe".to_string()],
             temp_drive_override: Some(r"C:\".to_string()),
             local_app_data_drive_override: Some(r"C:\".to_string()),
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(mock_recycle_bin_empty()),
         };
 
-        let scan = scan_with_env(r"C:\", &env);
+        let scan = scan_with_env(&env);
         let item = scan.items.iter().find(|i| i.id == ITEM_BROWSER_CACHE).unwrap();
         assert!(item.available_on_drive);
         assert_eq!(item.bytes, 1000);
         assert_eq!(item.file_count, 4);
         assert_eq!(item.running_processes, vec!["msedge.exe".to_string()]);
 
-        let run = run_with_env(r"C:\", &[ITEM_BROWSER_CACHE.to_string()], &env);
+        let run = run_with_env(&[ITEM_BROWSER_CACHE.to_string()], None, &env);
         assert_eq!(run.freed_bytes, 1000);
         assert_eq!(run.deleted_files, 4);
         assert!(!edge_default_cache.exists());
@@ -1278,21 +1503,22 @@ mod tests {
         write_bytes_with_mtime(&nested, &[4; 888], None);
 
         let env = BasicCleanupEnv {
+            fixed_drives: vec![r"C:\".to_string()],
             temp_dir: None,
             local_app_data: Some(local),
             now: SystemTime::now(),
             running_browsers: Vec::new(),
             temp_drive_override: Some(r"C:\".to_string()),
             local_app_data_drive_override: Some(r"C:\".to_string()),
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(mock_recycle_bin_empty()),
         };
 
-        let scan = scan_with_env(r"C:\", &env);
+        let scan = scan_with_env(&env);
         let item = scan.items.iter().find(|i| i.id == ITEM_THUMBNAILS).unwrap();
         assert_eq!(item.bytes, 125);
         assert_eq!(item.file_count, 2);
 
-        let run = run_with_env(r"C:\", &[ITEM_THUMBNAILS.to_string()], &env);
+        let run = run_with_env(&[ITEM_THUMBNAILS.to_string()], None, &env);
         assert_eq!(run.freed_bytes, 125);
         assert_eq!(run.deleted_files, 2);
         assert!(!t1.exists());
@@ -1302,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn drive_mismatch_marks_unavailable_and_skips_deletion() {
+    fn full_scan_returns_real_drives_and_aggregates_recycle_bin_by_drive() {
         let tmp = TempDir::new().unwrap();
         let temp_root = tmp.path().join("Temp");
         let local = tmp.path().join("LocalAppData");
@@ -1314,51 +1540,82 @@ mod tests {
         write_bytes_with_mtime(&shader, &[2; 200], None);
 
         let env = BasicCleanupEnv {
+            fixed_drives: vec![r"C:\".to_string(), r"D:\".to_string()],
             temp_dir: Some(temp_root),
             local_app_data: Some(local),
             now,
             running_browsers: Vec::new(),
             temp_drive_override: Some(r"C:\".to_string()),
             local_app_data_drive_override: Some(r"C:\".to_string()),
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(vec![
+                DriveRecycleBinInfo {
+                    drive: r"C:\".to_string(),
+                    size_bytes: 1200,
+                    item_count: 2,
+                },
+                DriveRecycleBinInfo {
+                    drive: r"D:\".to_string(),
+                    size_bytes: 5800,
+                    item_count: 5,
+                },
+            ]),
         };
 
-        let scan = scan_with_env(r"D:\", &env);
+        let scan = scan_with_env(&env);
+        assert_eq!(scan.drives, vec![r"C:\".to_string(), r"D:\".to_string()]);
+        assert_eq!(scan.recycle_bin_by_drive.len(), 2);
+
         for id in [ITEM_TEMP, ITEM_BROWSER_CACHE, ITEM_THUMBNAILS, ITEM_DX_SHADER] {
             let item = scan.items.iter().find(|i| i.id == id).unwrap();
-            assert!(!item.available_on_drive, "{id} should be unavailable on D:\\");
-            assert_eq!(item.bytes, 0);
-            assert_eq!(item.file_count, 0);
-            assert_eq!(item.note.as_deref(), Some(r"当前位于 C:\"));
+            assert!(item.available_on_drive, "{id} should be available in full scan");
+            assert_eq!(item.resolved_drive.as_deref(), Some(r"C:\"));
         }
+        assert_eq!(scan.items.iter().find(|i| i.id == ITEM_TEMP).unwrap().bytes, 100);
+        assert_eq!(
+            scan.items.iter().find(|i| i.id == ITEM_DX_SHADER).unwrap().bytes,
+            200
+        );
+
         let rb = scan.items.iter().find(|i| i.id == ITEM_RECYCLE_BIN).unwrap();
         assert!(rb.available_on_drive);
+        assert_eq!(rb.bytes, 7000);
+        assert_eq!(rb.file_count, 7);
+        assert!(rb.resolved_drive.is_none());
 
-        let run = run_with_env(
-            r"D:\",
-            &[ITEM_TEMP.to_string(), ITEM_DX_SHADER.to_string()],
-            &env,
+        let run = run_with_env(&[ITEM_RECYCLE_BIN.to_string()], Some(r"D:\"), &env);
+        assert_eq!(run.recycle_bin_drive.as_deref(), Some(r"D:\"));
+    }
+
+    #[test]
+    fn normalize_recycle_bin_drive_handles_all_and_single_drive() {
+        assert_eq!(normalize_recycle_bin_drive(None).unwrap(), None);
+        assert_eq!(normalize_recycle_bin_drive(Some("")).unwrap(), None);
+        assert_eq!(normalize_recycle_bin_drive(Some("  ")).unwrap(), None);
+        assert_eq!(normalize_recycle_bin_drive(Some("ALL")).unwrap(), None);
+        assert_eq!(normalize_recycle_bin_drive(Some("all")).unwrap(), None);
+        assert_eq!(
+            normalize_recycle_bin_drive(Some(r"d:\")).unwrap().as_deref(),
+            Some(r"D:\")
         );
-        assert_eq!(run.freed_bytes, 0);
-        assert_eq!(run.deleted_files, 0);
-        assert!(old_temp.exists());
-        assert!(shader.exists());
+        assert!(normalize_recycle_bin_drive(Some("D:")).is_err());
+        assert!(normalize_recycle_bin_drive(Some(r"D:\Temp")).is_err());
     }
 
     #[test]
     fn missing_directories_silently_return_zero() {
         let tmp = TempDir::new().unwrap();
         let env = BasicCleanupEnv {
+            fixed_drives: vec![r"C:\".to_string()],
             temp_dir: Some(tmp.path().join("does-not-exist-temp")),
             local_app_data: Some(tmp.path().join("does-not-exist-local")),
             now: SystemTime::now(),
             running_browsers: Vec::new(),
             temp_drive_override: Some(r"C:\".to_string()),
             local_app_data_drive_override: Some(r"C:\".to_string()),
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(mock_recycle_bin_empty()),
         };
 
-        let scan = scan_with_env(r"C:\", &env);
+        let scan = scan_with_env(&env);
         assert_eq!(scan.items.len(), 5);
         for item in &scan.items {
             assert!(item.available_on_drive);
@@ -1390,8 +1647,20 @@ mod tests {
         assert_eq!(drives_json["defaultDrive"], r"C:\");
         assert!(drives_json.get("default_drive").is_none());
 
+        let rb_json = serde_json::to_value(DriveRecycleBinInfo {
+            drive: r"D:\".to_string(),
+            size_bytes: 2048,
+            item_count: 4,
+        })
+        .unwrap();
+        assert_eq!(rb_json["drive"], r"D:\");
+        assert_eq!(rb_json["sizeBytes"], 2048);
+        assert_eq!(rb_json["itemCount"], 4);
+        assert!(rb_json.get("size_bytes").is_none());
+        assert!(rb_json.get("item_count").is_none());
+
         let scan_json = serde_json::to_value(super::BasicCleanupScanResult {
-            drive: r"C:\".to_string(),
+            drives: vec![r"C:\".to_string(), r"D:\".to_string()],
             items: vec![super::BasicCleanupItem {
                 id: ITEM_TEMP.to_string(),
                 label: "用户临时文件".to_string(),
@@ -1405,8 +1674,18 @@ mod tests {
                 running_processes: vec!["msedge.exe".to_string()],
                 note: None,
             }],
+            recycle_bin_by_drive: vec![DriveRecycleBinInfo {
+                drive: r"D:\".to_string(),
+                size_bytes: 2048,
+                item_count: 4,
+            }],
         })
         .unwrap();
+        assert!(scan_json.get("drives").is_some());
+        assert!(scan_json.get("recycleBinByDrive").is_some());
+        assert!(scan_json.get("recycle_bin_by_drive").is_none());
+        assert_eq!(scan_json["recycleBinByDrive"][0]["sizeBytes"], 2048);
+        assert_eq!(scan_json["recycleBinByDrive"][0]["itemCount"], 4);
         let item_json = &scan_json["items"][0];
         assert_eq!(item_json["defaultChecked"], true);
         assert_eq!(item_json["riskNote"], "note");
@@ -1418,7 +1697,7 @@ mod tests {
         assert!(item_json.get("available_on_drive").is_none());
 
         let run_json = serde_json::to_value(super::BasicCleanupRunResult {
-            drive: r"C:\".to_string(),
+            recycle_bin_drive: Some(r"D:\".to_string()),
             freed_bytes: 1024,
             deleted_files: 3,
             skipped_files: 1,
@@ -1432,9 +1711,11 @@ mod tests {
             }],
         })
         .unwrap();
+        assert_eq!(run_json["recycleBinDrive"], r"D:\");
         assert_eq!(run_json["freedBytes"], 1024);
         assert_eq!(run_json["deletedFiles"], 3);
         assert_eq!(run_json["skippedFiles"], 1);
+        assert!(run_json.get("recycle_bin_drive").is_none());
         assert!(run_json.get("freed_bytes").is_none());
         let run_item_json = &run_json["items"][0];
         assert_eq!(run_item_json["freedBytes"], 1024);
@@ -1471,26 +1752,23 @@ mod tests {
         let drive = extract_drive_root(&linked_local).expect("temp dir should have Windows drive");
 
         let env = BasicCleanupEnv {
+            fixed_drives: vec![drive],
             temp_dir: Some(linked_temp),
             local_app_data: Some(linked_local),
             now,
             running_browsers: Vec::new(),
             temp_drive_override: None,
             local_app_data_drive_override: None,
-            recycle_bin_override: Some(mock_recycle_bin_empty()),
+            recycle_bin_by_drive_override: Some(mock_recycle_bin_empty()),
         };
 
-        let scan = scan_with_env(&drive, &env);
+        let scan = scan_with_env(&env);
         let temp_item = scan.items.iter().find(|i| i.id == ITEM_TEMP).unwrap();
         let dx_item = scan.items.iter().find(|i| i.id == ITEM_DX_SHADER).unwrap();
         assert_eq!(temp_item.bytes, 0);
         assert_eq!(dx_item.bytes, 0);
 
-        let run = run_with_env(
-            &drive,
-            &[ITEM_TEMP.to_string(), ITEM_DX_SHADER.to_string()],
-            &env,
-        );
+        let run = run_with_env(&[ITEM_TEMP.to_string(), ITEM_DX_SHADER.to_string()], None, &env);
         assert_eq!(run.freed_bytes, 0);
         assert_eq!(run.deleted_files, 0);
         assert!(real_file.exists());

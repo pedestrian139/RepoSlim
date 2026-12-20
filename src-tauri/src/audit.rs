@@ -133,7 +133,21 @@ fn load_existing_lenient(target_fs: &Path) -> Vec<AuditLogEntry> {
     }
 }
 
-fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Atomically writes `bytes` to `target_fs` via a same-directory temp file + `sync_all` + rename,
+/// retrying transient rename failures (e.g. antivirus/indexer locks) when `retries > 1`.
+pub(crate) fn atomic_write_bytes_with_retry(
+    target_fs: &Path,
+    bytes: &[u8],
+    fallback_name: &str,
+    retries: usize,
+    retry_delay_ms: u64,
+) -> std::io::Result<()> {
+    if let Some(parent) = target_fs.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
     let parent = target_fs
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -141,7 +155,7 @@ fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = target_fs
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(AUDIT_LOG_FILENAME);
+        .unwrap_or(fallback_name);
 
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
@@ -155,15 +169,30 @@ fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), String> {
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temporary audit log file: {err}"));
+        return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, target_fs) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to replace audit log file atomically: {err}"));
+    let attempts = retries.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match fs::rename(&tmp_path, target_fs) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < attempts && retry_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(retry_delay_ms));
+                }
+            }
+        }
     }
 
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+fn atomic_write_bytes(target_fs: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_bytes_with_retry(target_fs, bytes, AUDIT_LOG_FILENAME, 1, 0)
+        .map_err(|err| format!("failed to replace audit log file atomically: {err}"))
 }
 
 #[cfg(test)]
