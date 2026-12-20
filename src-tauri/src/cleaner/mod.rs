@@ -363,7 +363,7 @@ mod tests {
         let real = tmp.path().join("real/node_modules");
         write_bytes(&real.join("../package.json"), b"{}");
         let link = tmp.path().join("link-proj/node_modules");
-        write_bytes(&link.join("../package.json"), b"{}");
+        write_bytes(&tmp.path().join("link-proj/package.json"), b"{}");
         create_dir_link(&real, &link);
 
         for bad in [
