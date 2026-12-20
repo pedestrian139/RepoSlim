@@ -247,18 +247,19 @@ fn normalize_target_input(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn is_dir_metadata(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_dir() {
-        return true;
-    }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        if meta.file_type().is_dir() {
             return true;
         }
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_dir()
+    }
 }
 
 fn display_node_name(path: &Path) -> String {
