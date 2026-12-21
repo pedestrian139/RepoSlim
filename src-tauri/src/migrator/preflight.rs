@@ -431,6 +431,7 @@ pub(crate) fn run_preflight_with_elevation_state(
 
 /// Scans `root_fs` iteratively without following symlinks/junctions, counting regular files & bytes
 /// and reporting nested reparse points or Windows cloud placeholders.
+#[cfg(windows)]
 pub(crate) fn scan_source_tree_readonly(
     root_fs: &Path,
     issues: &mut Vec<PreflightIssue>,

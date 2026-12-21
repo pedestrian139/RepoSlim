@@ -925,7 +925,7 @@ pub(crate) fn extract_windows_drive_letter(path: &str) -> Option<String> {
 }
 
 /// Returns the current Windows system drive letter (defaults to `"C"`).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn system_drive_letter() -> String {
     std::env::var("SystemDrive")
         .ok()
