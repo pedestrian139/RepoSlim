@@ -183,15 +183,40 @@ export interface DirBrowseResult {
 
 export type MigrationCategory = 'social' | 'userApp' | 'devCache' | 'systemApp' | 'custom';
 
-export type MigrationRiskLevel = 'safe' | 'caution' | 'blocked';
+export type MigrationSource =
+  | 'registryHklm64'
+  | 'registryHklm32'
+  | 'registryHkcu'
+  | 'uwpPackage'
+  | 'devCacheSeed'
+  | 'manual';
+
+export type MigrationStatus =
+  | 'ready'
+  | 'otherDrive'
+  | 'linked'
+  | 'externalLink'
+  | 'unlocated'
+  | 'uwpReadOnly'
+  | 'hardBlocked';
+
+export type MigrationRiskLevel = 'safe' | 'caution' | 'highRisk';
 
 export interface MigrationCandidate {
   id: string;
   name: string;
   category: MigrationCategory;
+  source: MigrationSource;
+  status: MigrationStatus;
   sourcePath: string;
   sizeBytes: number;
+  estimatedSizeBytes: number;
   riskLevel: MigrationRiskLevel;
+  riskReason: string | null;
+  publisher: string | null;
+  displayVersion: string | null;
+  driveLetter: string | null;
+  isSystemComponent: boolean;
   requiresAdmin: boolean;
   alreadyMigrated: boolean;
   blockReason: string | null;
@@ -244,6 +269,7 @@ export interface MigrationRequest {
   sourcePath: string;
   targetPath: string;
   requiresAdmin?: boolean;
+  allowHighRisk?: boolean;
   category?: MigrationCategory;
 }
 

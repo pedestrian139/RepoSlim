@@ -161,7 +161,7 @@ where
 
     let preflight = run_preflight(request);
     if !preflight.passed {
-        return Err(MigratorError::PreflightFailed(preflight));
+        return Err(MigratorError::PreflightFailed(Box::new(preflight)));
     }
 
     #[cfg(not(windows))]
@@ -359,7 +359,7 @@ where
         }
         return Err(MigratorError::SwapFailed {
             stage: "rename_source_to_backup".to_string(),
-            reason: format!("source directory is locked or busy: {err}"),
+            reason: format!("源目录正被其他程序占用，请先关闭相关软件后重试：{err}"),
             rolled_back: true,
             rollback_error: None,
         });
@@ -569,7 +569,7 @@ fn ensure_temp_path_absent(
 ) -> Result<(), MigratorError> {
     let display = clean_display_path(temp_path);
     match fs::symlink_metadata(to_fs_path(temp_path)) {
-        Ok(_) => Err(MigratorError::PreflightFailed(PreflightReport {
+        Ok(_) => Err(MigratorError::PreflightFailed(Box::new(PreflightReport {
             passed: false,
             source_path: clean_display_path(source),
             target_path: clean_display_path(target),
@@ -577,14 +577,16 @@ fn ensure_temp_path_absent(
             source_files: 0,
             target_free_bytes: None,
             required_free_bytes: 0,
+            needs_elevation: false,
+            restricted_path: None,
             issues: vec![PreflightIssue {
                 code: PreflightErrorCode::TargetAlreadyExists,
                 path: Some(display.clone()),
                 message: format!(
-                    "{label} path already exists and will not be overwritten or deleted: {display}"
+                    "检测到上次迁移残留的临时目录（{label}），请先确认或清理后再重试：{display}"
                 ),
             }],
-        })),
+        }))),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(MigratorError::Io {
             context: format!("failed to inspect {label} path {display}"),
@@ -757,7 +759,7 @@ where
     let mut scan_issues: Vec<PreflightIssue> = Vec::new();
     let (target_files, target_bytes) = scan_source_tree_readonly(&target_fs, &mut scan_issues);
     if !scan_issues.is_empty() {
-        return Err(MigratorError::PreflightFailed(PreflightReport {
+        return Err(MigratorError::PreflightFailed(Box::new(PreflightReport {
             passed: false,
             source_path: record.target_path.clone(),
             target_path: record.source_path.clone(),
@@ -765,8 +767,10 @@ where
             source_files: target_files,
             target_free_bytes: None,
             required_free_bytes: request.options.required_free_bytes(target_bytes),
+            needs_elevation: false,
+            restricted_path: None,
             issues: scan_issues,
-        }));
+        })));
     }
 
     let required_bytes = request.options.required_free_bytes(target_bytes);
@@ -782,7 +786,7 @@ where
 
     if let Some(avail) = source_free {
         if avail < required_bytes {
-            return Err(MigratorError::PreflightFailed(PreflightReport {
+            return Err(MigratorError::PreflightFailed(Box::new(PreflightReport {
                 passed: false,
                 source_path: record.target_path.clone(),
                 target_path: record.source_path.clone(),
@@ -790,14 +794,16 @@ where
                 source_files: target_files,
                 target_free_bytes: Some(avail),
                 required_free_bytes: required_bytes,
+                needs_elevation: false,
+                restricted_path: None,
                 issues: vec![PreflightIssue {
                     code: PreflightErrorCode::InsufficientDiskSpace,
                     path: Some(record.source_path.clone()),
                     message: format!(
-                        "insufficient free space on source volume for restore: available {avail} bytes, required {required_bytes} bytes"
+                        "源分区可用空间不足，无法回迁：当前可用 {avail} 字节，至少需要 {required_bytes} 字节"
                     ),
                 }],
-            }));
+            })));
         }
     }
 
@@ -1399,6 +1405,7 @@ mod tests {
             target_path: target,
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: MigrationOptions {
                 allow_same_volume_for_test: true,
                 extra_free_space_margin_bytes: 1024,
@@ -1433,6 +1440,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1540,6 +1548,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1595,6 +1604,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1637,6 +1647,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1693,6 +1704,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1737,6 +1749,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: true,
+            allow_high_risk: false,
             options: opts,
         };
 
@@ -1774,6 +1787,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1836,6 +1850,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
 
@@ -1874,6 +1889,7 @@ mod tests {
             target_path: target.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
         let record =

@@ -254,6 +254,8 @@ pub mod migrator_ipc {
         #[serde(default)]
         pub requires_admin: bool,
         #[serde(default)]
+        pub allow_high_risk: bool,
+        #[serde(default)]
         pub category: Option<MigrationCategory>,
     }
 
@@ -358,16 +360,57 @@ pub mod migrator_ipc {
             let target_path = PathBuf::from(req.target_path.trim());
             let needs_admin = req.requires_admin || elevated::path_requires_admin(&source_path);
             let harden_acl = elevated::is_program_files_path(&source_path);
+            let app_name = req.app_name;
+            let raw_source = req.source_path.trim().to_string();
+            let raw_target = req.target_path.trim().to_string();
 
-            if needs_admin && !elevated::is_current_process_elevated() {
+            let run_elevated = || -> Result<MigrationRecord, String> {
+                // Fast pre-elevation hard-invariant and high-risk gate (avoids pointless UAC prompts).
+                if migrator::preflight::is_protected_system_path(&source_path)
+                    || migrator::preflight::is_common_container_path(&source_path)
+                    || migrator::preflight::is_protected_system_path(&target_path)
+                    || migrator::preflight::is_common_container_path(&target_path)
+                {
+                    return Err("目标或源路径命中系统硬保护红线，禁止迁移".to_string());
+                }
+                if migrator::preflight::has_reparse_ancestor(&source_path)
+                    || migrator::preflight::has_reparse_ancestor(&target_path)
+                {
+                    return Err("源路径或目标路径祖先目录包含符号链接或联接点，禁止迁移".to_string());
+                }
+                if !req.allow_high_risk {
+                    #[cfg(windows)]
+                    let has_service = migrator::scanner::has_service_binary_inside(
+                        &source_path,
+                        &migrator::scanner::read_windows_service_image_paths_for_preflight(),
+                    );
+                    #[cfg(not(windows))]
+                    let has_service = false;
+                    let (risk_level, risk_reason) = migrator::scanner::classify_migration_risk(
+                        &app_name,
+                        None,
+                        &source_path,
+                        has_service,
+                        false,
+                    );
+                    if risk_level == migrator::MigrationRiskLevel::HighRisk {
+                        let detail = risk_reason
+                            .unwrap_or_else(|| "检测到高风险软件/驱动/运行库组件".to_string());
+                        return Err(format!(
+                            "HIGH_RISK_CONFIRMATION_REQUIRED: {detail}，请先勾选高风险免责声明确认强制迁移"
+                        ));
+                    }
+                }
+
                 let result = elevated::run_elevated_job(
                     &dir,
                     ElevatedAction::Migrate {
-                        source_path: req.source_path.trim().to_string(),
-                        target_path: req.target_path.trim().to_string(),
-                        name: req.app_name,
+                        source_path: raw_source.clone(),
+                        target_path: raw_target.clone(),
+                        name: app_name.clone(),
                         category: req.category,
                         harden_acl,
+                        allow_high_risk: req.allow_high_risk,
                     },
                     &elevated_slot,
                     |p| {
@@ -376,7 +419,7 @@ pub mod migrator_ipc {
                 )
                 .map_err(|e| e.to_string())?;
 
-                return match result {
+                match result {
                     ElevatedJobResult::Migrated { mut record } => {
                         record.requires_admin = true;
                         migrator::journal::upsert_migration_record(&dir, record.clone())
@@ -385,16 +428,21 @@ pub mod migrator_ipc {
                         Ok(record)
                     }
                     _ => Err("提权 Worker 返回了意外的迁移结果类型".to_string()),
-                };
+                }
+            };
+
+            if needs_admin && !elevated::is_current_process_elevated() {
+                return run_elevated();
             }
 
-            migrator::migrate_directory(
+            let res = migrator::migrate_directory(
                 &MigrationRequest {
-                    app_name: req.app_name,
-                    source_path,
-                    target_path,
-                    app_data_dir: dir,
+                    app_name: app_name.clone(),
+                    source_path: source_path.clone(),
+                    target_path: target_path.clone(),
+                    app_data_dir: dir.clone(),
                     requires_admin: needs_admin,
+                    allow_high_risk: req.allow_high_risk,
                     options: MigrationOptions {
                         harden_program_files_acl: harden_acl
                             && elevated::is_current_process_elevated(),
@@ -405,8 +453,20 @@ pub mod migrator_ipc {
                 |p| {
                     let _ = app_handle.emit(MIGRATION_PROGRESS_EVENT, &p);
                 },
-            )
-            .map_err(|e| e.to_string())
+            );
+
+            match res {
+                Ok(record) => Ok(record),
+                Err(migrator::MigratorError::PreflightFailed(report))
+                    if cfg!(windows)
+                        && !elevated::is_current_process_elevated()
+                        && report.needs_elevation
+                        && report.issues.is_empty() =>
+                {
+                    run_elevated()
+                }
+                Err(err) => Err(err.to_string()),
+            }
         })
         .await
     }
@@ -765,6 +825,80 @@ pub mod space_analyzer_ipc {
             space_analyzer::trash_item(&shared, path)
         })
         .await
+    }
+}
+
+/// CLI command download & cache path management ("软件搬家 → 命令路径") IPC handlers.
+pub mod cli_paths_ipc {
+    use super::{app_data_dir, spawn_cmd};
+    use crate::cli_paths::{
+        self, env_win, CliPathApplyReport, CliPathChangeRequest, CliPathPreviewResult,
+        CliPathRollbackResult, CliPathsScanResult, CliSizeMeasureRequest, CliSizeMeasureResult,
+    };
+
+    /// Fast metadata-only scan of the 12 supported CLI tools (no recursive size traversal).
+    #[tauri::command]
+    pub async fn scan_cli_paths(app: tauri::AppHandle) -> Result<CliPathsScanResult, String> {
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("CLI paths scan task", move || cli_paths::scan_cli_paths(&dir)).await
+    }
+
+    /// Asynchronously measures directory sizes without following symlinks or reparse points.
+    #[tauri::command]
+    pub async fn measure_cli_path_sizes(
+        requests: Vec<CliSizeMeasureRequest>,
+    ) -> Result<Vec<CliSizeMeasureResult>, String> {
+        spawn_cmd("CLI path size measure task", move || {
+            cli_paths::measure_cli_path_sizes(requests)
+        })
+        .await
+    }
+
+    /// Validates all requested path changes and builds a transparent Diff preview.
+    #[tauri::command]
+    pub async fn preview_cli_path_changes(
+        request: CliPathChangeRequest,
+        app: tauri::AppHandle,
+    ) -> Result<CliPathPreviewResult, String> {
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("CLI path preview task", move || {
+            cli_paths::preview_cli_path_changes(request, &dir)
+        })
+        .await
+    }
+
+    /// Applies validated CLI path changes and broadcasts `WM_SETTINGCHANGE` once asynchronously.
+    #[tauri::command]
+    pub async fn apply_cli_path_changes(
+        request: CliPathChangeRequest,
+        app: tauri::AppHandle,
+    ) -> Result<CliPathApplyReport, String> {
+        let dir = app_data_dir(&app)?;
+        let report = spawn_cmd("CLI path apply task", move || {
+            cli_paths::apply_cli_path_changes(request, &dir)
+        })
+        .await?;
+        if report.broadcasted_env_change {
+            let _ = tauri::async_runtime::spawn_blocking(env_win::broadcast_environment_change).await;
+        }
+        Ok(report)
+    }
+
+    /// Rolls back a single RepoSlim-managed CLI tool and broadcasts `WM_SETTINGCHANGE` once if needed.
+    #[tauri::command]
+    pub async fn rollback_cli_path(
+        tool_id: String,
+        app: tauri::AppHandle,
+    ) -> Result<CliPathRollbackResult, String> {
+        let dir = app_data_dir(&app)?;
+        let result = spawn_cmd("CLI path rollback task", move || {
+            cli_paths::rollback_cli_path(&tool_id, &dir)
+        })
+        .await?;
+        if result.broadcasted_env_change {
+            let _ = tauri::async_runtime::spawn_blocking(env_win::broadcast_environment_change).await;
+        }
+        Ok(result)
     }
 }
 

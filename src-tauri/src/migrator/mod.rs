@@ -43,9 +43,9 @@ pub use process_lock::{
     CloseProcessReport, LockingProcess,
 };
 pub use scanner::{
-    inspect_custom_migration_target, list_available_target_drives,
-    scan_advanced_migration_targets, scan_common_migration_targets, DriveInfo, MigrationCandidate,
-    MigrationCategory, MigrationRiskLevel,
+    inspect_custom_migration_target, list_available_target_drives, scan_advanced_migration_targets,
+    scan_all_migration_targets, scan_common_migration_targets, DriveInfo, MigrationCandidate,
+    MigrationCategory, MigrationRiskLevel, MigrationSource, MigrationStatus,
 };
 
 /// Tauri-managed state coordinating migration cancellation and single-flight execution.
@@ -263,6 +263,10 @@ pub struct MigrationRequest {
     /// Whether this migration requires elevated administrator privileges.
     #[serde(default)]
     pub requires_admin: bool,
+    /// Explicit user acknowledgement allowing forced migration of `HighRisk` entries.
+    /// Hard-blocked invariants (C1-C7) can NEVER be bypassed by this flag.
+    #[serde(default)]
+    pub allow_high_risk: bool,
     /// Tuning & test options.
     #[serde(default)]
     pub options: MigrationOptions,
@@ -288,7 +292,7 @@ pub struct MigrationRecord {
 pub enum MigratorError {
     UnsupportedPlatform(String),
     Busy,
-    PreflightFailed(PreflightReport),
+    PreflightFailed(Box<PreflightReport>),
     Cancelled,
     UserCancelledUac,
     SourceModifiedDuringCopy {
@@ -321,25 +325,35 @@ pub enum MigratorError {
 impl fmt::Display for MigratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedPlatform(msg) => write!(f, "unsupported platform: {msg}"),
-            Self::Busy => write!(f, "another migration or restore transaction is already running"),
+            Self::UnsupportedPlatform(msg) => write!(f, "当前系统不支持此操作：{msg}"),
+            Self::Busy => write!(f, "已有正在进行的搬家或还原任务，请等待其完成"),
             Self::PreflightFailed(report) => {
-                let summary = report
-                    .issues
-                    .iter()
-                    .map(|issue| issue.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                write!(f, "preflight validation failed: {summary}")
+                if report.issues.is_empty() && report.needs_elevation {
+                    match report.restricted_path.as_deref() {
+                        Some(path) => write!(
+                            f,
+                            "检测到受权限保护的子目录（{path}），需要管理员权限才能继续迁移"
+                        ),
+                        None => write!(f, "检测到受权限保护的子目录，需要管理员权限才能继续迁移"),
+                    }
+                } else {
+                    let summary = report
+                        .issues
+                        .iter()
+                        .map(|issue| issue.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    write!(f, "迁移前检查未通过：{summary}")
+                }
             }
-            Self::Cancelled => write!(f, "migration transaction was cancelled"),
+            Self::Cancelled => write!(f, "已取消本次迁移操作"),
             Self::UserCancelledUac => write!(
                 f,
-                "{}: 已取消管理员授权",
+                "{}: 已取消管理员授权，原目录未做任何改动",
                 elevated::USER_CANCELLED_UAC_CODE
             ),
             Self::SourceModifiedDuringCopy { path } => {
-                write!(f, "source directory was modified during copy: {path}")
+                write!(f, "拷贝过程中检测到源目录内容发生变化，已自动中止以防数据不一致：{path}")
             }
             Self::VerificationFailed {
                 expected_files,
@@ -348,7 +362,7 @@ impl fmt::Display for MigratorError {
                 actual_bytes,
             } => write!(
                 f,
-                "verification mismatch: expected {expected_files} files ({expected_bytes} bytes), got {actual_files} files ({actual_bytes} bytes)"
+                "完整性校验不一致：预期 {expected_files} 个文件（{expected_bytes} 字节），实际 {actual_files} 个文件（{actual_bytes} 字节）"
             ),
             Self::SwapFailed {
                 stage,
@@ -358,19 +372,19 @@ impl fmt::Display for MigratorError {
             } => match rollback_error {
                 Some(rb) => write!(
                     f,
-                    "atomic swap failed at {stage}: {reason} (rolled_back={rolled_back}, rollback_error={rb})"
+                    "原子切换失败（{stage}）：{reason}（已回滚={rolled_back}，回滚异常={rb}）"
                 ),
                 None => write!(
                     f,
-                    "atomic swap failed at {stage}: {reason} (rolled_back={rolled_back})"
+                    "原子切换失败（{stage}）：{reason}（已回滚={rolled_back}）"
                 ),
             },
             Self::RestoreFailed { stage, reason } => {
-                write!(f, "restore failed at {stage}: {reason}")
+                write!(f, "回迁失败（{stage}）：{reason}")
             }
-            Self::RecordNotFound(id) => write!(f, "migration record not found: {id}"),
-            Self::JournalError(msg) => write!(f, "migration journal error: {msg}"),
-            Self::Io { context, message } => write!(f, "{context}: {message}"),
+            Self::RecordNotFound(id) => write!(f, "未找到对应的迁移记录：{id}"),
+            Self::JournalError(msg) => write!(f, "迁移事务日志异常：{msg}"),
+            Self::Io { context, message } => write!(f, "{context}：{message}"),
         }
     }
 }

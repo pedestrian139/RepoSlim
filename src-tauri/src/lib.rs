@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod cleaner;
+pub mod cli_paths;
 pub mod commands;
 pub mod fs_browser;
 pub mod ignored;
@@ -69,6 +70,11 @@ pub fn run() {
             commands::space_analyzer_ipc::get_space_children,
             commands::space_analyzer_ipc::get_space_top_files,
             commands::space_analyzer_ipc::trash_space_item,
+            commands::cli_paths_ipc::scan_cli_paths,
+            commands::cli_paths_ipc::measure_cli_path_sizes,
+            commands::cli_paths_ipc::preview_cli_path_changes,
+            commands::cli_paths_ipc::apply_cli_path_changes,
+            commands::cli_paths_ipc::rollback_cli_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

@@ -187,6 +187,7 @@ proptest! {
             target_path: PathBuf::from(r"D:\Safe\App"),
             app_data_dir: PathBuf::from(r"C:\Temp\RepoSlimAppData"),
             requires_admin: false,
+            allow_high_risk: false,
             options: MigrationOptions::default(),
         });
         prop_assert!(!pre.passed);

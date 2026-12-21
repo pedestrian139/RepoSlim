@@ -80,6 +80,8 @@ export const USER_CANCELLED_UAC_CODE = 'USER_CANCELLED_UAC';
 export const isUserCancelledUacError = (message: string) => message.includes(USER_CANCELLED_UAC_CODE);
 
 export const listMigrationDrives = () => tauriOr<DriveInfo[]>([], 'list_migration_drives');
+export const scanAllMigrationTargets = () =>
+  tauriOr<MigrationCandidate[]>([], 'scan_common_migration_targets');
 export const scanCommonMigrationTargets = () =>
   tauriOr<MigrationCandidate[]>([], 'scan_common_migration_targets');
 export const scanAdvancedMigrationTargets = () =>
@@ -707,4 +709,353 @@ export function getParentDirPath(path: string): string {
   if (idx <= 0) return isWindows ? display : '/';
   const parent = display.slice(0, idx);
   return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
+// ---------------------------------------------------------------------------
+// CLI Command Download & Cache Paths ("软件搬家 → 命令路径") IPC & Pure Helpers
+// ---------------------------------------------------------------------------
+
+export type CliToolGroup = 'safeCache' | 'advancedStateful';
+export type CliToolStatus =
+  | 'onSystemDrive'
+  | 'redirectedOffSystemDrive'
+  | 'junctionMigrated'
+  | 'notDetected';
+export type CliCarrierKind = 'envVar' | 'iniFile' | 'jsoncFile';
+export type CliValueSource = 'hkcu' | 'hklm' | 'configFile' | 'default';
+export type CliEffectiveTiming = 'immediateConfigFile' | 'restartTerminal' | 'restartAppService';
+
+export interface CliKeyCurrentState {
+  keyId: string;
+  label: string;
+  displayKey: string;
+  effectiveValue: string | null;
+  defaultValue: string | null;
+  source: CliValueSource;
+  targetSubdir: string;
+  optionalFlag: string | null;
+  isJunctionMigrated: boolean;
+}
+
+export interface CliToolStatusItem {
+  id: string;
+  name: string;
+  group: CliToolGroup;
+  status: CliToolStatus;
+  carrierKind: CliCarrierKind;
+  carrierPath: string | null;
+  effectiveTiming: CliEffectiveTiming;
+  detected: boolean;
+  primaryEffectivePath: string | null;
+  primarySource: CliValueSource;
+  oldDefaultPath: string | null;
+  oldDefaultExists: boolean;
+  canRollback: boolean;
+  hasExistingToolchains: boolean;
+  updatesPathEnv: boolean;
+  keys: CliKeyCurrentState[];
+  notes: string[];
+  riskNote: string | null;
+  warnings: string[];
+}
+
+export interface CliPathsScanResult {
+  systemDrive: string;
+  suggestedTargetRoot: string;
+  tools: CliToolStatusItem[];
+}
+
+export interface CliSizeMeasureRequest {
+  toolId: string;
+  path: string;
+  role: 'current' | 'oldDefault';
+}
+
+export interface CliSizeMeasureResult {
+  toolId: string;
+  path: string;
+  role: string;
+  sizeBytes: number;
+  fileCount: number;
+  exists: boolean;
+}
+
+export interface CliToolChangeInput {
+  toolId: string;
+  customTargetPath?: string | null;
+  includeInstallRoot?: boolean;
+}
+
+export interface CliPathChangeRequest {
+  targetRoot: string;
+  items: CliToolChangeInput[];
+}
+
+export interface CliKeyDiff {
+  keyId: string;
+  displayKey: string;
+  oldValue: string | null;
+  oldSource: CliValueSource;
+  newValue: string;
+}
+
+export interface CliPathEnvDiff {
+  action: 'append' | 'alreadyPresent' | string;
+  entry: string;
+  alreadyPresent: boolean;
+}
+
+export interface CliToolDiffPreview {
+  toolId: string;
+  toolName: string;
+  carrierKind: CliCarrierKind;
+  carrierLabel: string;
+  effectiveTiming: CliEffectiveTiming;
+  keyDiffs: CliKeyDiff[];
+  pathEnvDiff: CliPathEnvDiff | null;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface CliPathPreviewResult {
+  valid: boolean;
+  normalizedTargetRoot: string;
+  diffs: CliToolDiffPreview[];
+  globalErrors: string[];
+  globalWarnings: string[];
+}
+
+export interface CliToolApplyItemResult {
+  toolId: string;
+  toolName: string;
+  success: boolean;
+  effectiveTiming: CliEffectiveTiming;
+  message: string;
+  appliedTargets: string[];
+}
+
+export interface CliPathApplyReport {
+  succeededCount: number;
+  failedCount: number;
+  broadcastedEnvChange: boolean;
+  items: CliToolApplyItemResult[];
+}
+
+export interface CliPathRollbackResult {
+  toolId: string;
+  toolName: string;
+  success: boolean;
+  broadcastedEnvChange: boolean;
+  message: string;
+}
+
+export const CLI_PATHS_LAST_ROOT_STORAGE_KEY = 'reposlim:cliPaths:lastTargetRoot';
+
+export const scanCliPaths = () =>
+  tauriOr<CliPathsScanResult>(
+    { systemDrive: 'C', suggestedTargetRoot: 'D:\\DevCache', tools: [] },
+    'scan_cli_paths',
+  );
+
+export const measureCliPathSizes = (requests: CliSizeMeasureRequest[]) =>
+  tauriOr<CliSizeMeasureResult[]>([], 'measure_cli_path_sizes', { requests });
+
+export const previewCliPathChanges = (request: CliPathChangeRequest) =>
+  tauriStrict<CliPathPreviewResult>(
+    '当前为浏览器预览模式，无法校验命令路径变更',
+    'preview_cli_path_changes',
+    { request },
+  );
+
+export const applyCliPathChanges = (request: CliPathChangeRequest) =>
+  tauriStrict<CliPathApplyReport>(
+    '当前为浏览器预览模式，无法修改命令路径',
+    'apply_cli_path_changes',
+    { request },
+  );
+
+export const rollbackCliPath = (toolId: string) =>
+  tauriStrict<CliPathRollbackResult>(
+    '当前为浏览器预览模式，无法还原命令路径',
+    'rollback_cli_path',
+    { toolId },
+  );
+
+export function loadLastCliTargetRoot(
+  storage?: Pick<Storage, 'getItem'> | null,
+): string | null {
+  const store =
+    storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
+  if (!store) return null;
+  try {
+    const raw = store.getItem(CLI_PATHS_LAST_ROOT_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastCliTargetRoot(
+  targetRoot: string,
+  storage?: Pick<Storage, 'setItem'> | null,
+): string | null {
+  const trimmed = targetRoot.trim();
+  if (!trimmed) return null;
+  const store =
+    storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
+  if (!store) return trimmed;
+  try {
+    store.setItem(CLI_PATHS_LAST_ROOT_STORAGE_KEY, trimmed);
+  } catch {
+    /* ignore storage quota or privacy-mode errors */
+  }
+  return trimmed;
+}
+
+/** Only detected safe-cache tools still residing on the system drive are checked by default. */
+export function getDefaultCheckedCliToolIds(items: ReadonlyArray<CliToolStatusItem>): string[] {
+  return items
+    .filter(
+      (item) =>
+        item.detected && item.group === 'safeCache' && item.status === 'onSystemDrive',
+    )
+    .map((item) => item.id);
+}
+
+/** Soft client-side hints for the batch target root input. */
+export function analyzeCliTargetRootHints(
+  targetRoot: string,
+  systemDrive = 'C',
+): {
+  isBareRoot: boolean;
+  hasSpaceOrNonAscii: boolean;
+  isSystemDrive: boolean;
+  warnings: string[];
+} {
+  const trimmed = targetRoot.trim().replace(/\//g, '\\');
+  const isBareRoot = /^[A-Za-z]:\\?$/.test(trimmed);
+  const hasSpaceOrNonAscii = /[\s]|[^\x20-\x7E]/.test(trimmed);
+  const driveMatch = /^([A-Za-z]):/.exec(trimmed);
+  const sysLetter = (systemDrive.trim()[0] || 'C').toUpperCase();
+  const isSystemDrive = Boolean(driveMatch && driveMatch[1].toUpperCase() === sysLetter);
+
+  const warnings: string[] = [];
+  if (isBareRoot && !isSystemDrive && driveMatch) {
+    const drive = driveMatch[1].toUpperCase();
+    warnings.push(`当前选择的是裸盘符根目录（${drive}:\\），建议新建如 ${drive}:\\DevCache 的子文件夹。`);
+  }
+  if (hasSpaceOrNonAscii) {
+    warnings.push('目标路径含空格或非 ASCII（中文等）字符，部分原生构建工具（node-gyp / pip / cmake）易报错，建议纯英文无空格路径。');
+  }
+  if (isSystemDrive) {
+    warnings.push(`目标盘仍位于系统盘 ${sysLetter}:\\，改道后无法释放系统盘空间。`);
+  }
+  return { isBareRoot, hasSpaceOrNonAscii, isSystemDrive, warnings };
+}
+
+export function getCliToolStatusMeta(status: CliToolStatus): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case 'onSystemDrive':
+      return { label: '仍在 C 盘', className: 'bg-warn/15 text-warn' };
+    case 'redirectedOffSystemDrive':
+      return { label: '已改道非系统盘', className: 'bg-success/15 text-success' };
+    case 'junctionMigrated':
+      return { label: '已通过联接迁出', className: 'bg-accent/15 text-accent' };
+    case 'notDetected':
+      return { label: '未检测到', className: 'bg-hover text-muted' };
+  }
+}
+
+export function getCliSourceLabel(source: CliValueSource): string {
+  switch (source) {
+    case 'hkcu':
+      return '用户环境变量';
+    case 'hklm':
+      return '系统环境变量（只读）';
+    case 'configFile':
+      return '配置文件';
+    case 'default':
+      return '默认路径';
+  }
+}
+
+export function getCliTimingHint(timing: CliEffectiveTiming): string {
+  switch (timing) {
+    case 'immediateConfigFile':
+      return '配置文件立即生效';
+    case 'restartTerminal':
+      return '环境变量需重启已打开的终端 / VS Code';
+    case 'restartAppService':
+      return '环境变量需重启 Ollama 后台托盘服务';
+  }
+}
+
+export function partitionCliTools(items: ReadonlyArray<CliToolStatusItem>): {
+  detectedSafeCache: CliToolStatusItem[];
+  detectedAdvanced: CliToolStatusItem[];
+  undetected: CliToolStatusItem[];
+} {
+  const detectedSafeCache: CliToolStatusItem[] = [];
+  const detectedAdvanced: CliToolStatusItem[] = [];
+  const undetected: CliToolStatusItem[] = [];
+  for (const item of items) {
+    if (!item.detected) {
+      undetected.push(item);
+    } else if (item.group === 'safeCache') {
+      detectedSafeCache.push(item);
+    } else {
+      detectedAdvanced.push(item);
+    }
+  }
+  return { detectedSafeCache, detectedAdvanced, undetected };
+}
+
+export function summarizeCliPreview(preview: CliPathPreviewResult): {
+  toolCount: number;
+  keyChangeCount: number;
+  touchesPathEnv: boolean;
+  canApply: boolean;
+  blockingErrors: string[];
+  allWarnings: string[];
+} {
+  const blockingErrors = [...preview.globalErrors];
+  const warningSet = new Set<string>(preview.globalWarnings);
+  let keyChangeCount = 0;
+  let touchesPathEnv = false;
+
+  for (const d of preview.diffs) {
+    keyChangeCount += d.keyDiffs.length;
+    if (d.pathEnvDiff && !d.pathEnvDiff.alreadyPresent) {
+      touchesPathEnv = true;
+    }
+    for (const e of d.errors) {
+      blockingErrors.push(`${d.toolName}：${e}`);
+    }
+    for (const w of d.warnings) {
+      warningSet.add(`${d.toolName}：${w}`);
+    }
+  }
+
+  return {
+    toolCount: preview.diffs.length,
+    keyChangeCount,
+    touchesPathEnv,
+    canApply: preview.valid && preview.diffs.length > 0 && blockingErrors.length === 0,
+    blockingErrors,
+    allWarnings: Array.from(warningSet),
+  };
+}
+
+/** Updates local tool status cleanly after a successful rollback response. */
+export function markCliToolRolledBack(
+  items: ReadonlyArray<CliToolStatusItem>,
+  result: CliPathRollbackResult,
+): CliToolStatusItem[] {
+  if (!result.success) return [...items];
+  return items.map((item) =>
+    item.id === result.toolId ? { ...item, canRollback: false } : item,
+  );
 }

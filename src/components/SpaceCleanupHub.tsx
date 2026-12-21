@@ -21,6 +21,7 @@ type Props = {
   onOpenIgnoredManager: () => void;
   onOpenMigrator: () => void;
   onRequestMigrate: (sourcePath: string) => void;
+  requestedSubTab?: { tab: SpaceCleanupSubTab; seq: number } | null;
   onNotify: (input: ToastInput) => void;
 };
 
@@ -37,6 +38,7 @@ export function SpaceCleanupHub({
   onOpenIgnoredManager,
   onOpenMigrator,
   onRequestMigrate,
+  requestedSubTab,
   onNotify,
 }: Props) {
   const isWindows = os === 'windows';
@@ -45,6 +47,16 @@ export function SpaceCleanupHub({
   const [devCacheMounted, setDevCacheMounted] = useState(() => !isWindows);
   const [analyzerMounted, setAnalyzerMounted] = useState(false);
   const userSelectedRef = useRef(false);
+
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    if (!isWindows && requestedSubTab.tab === 'basic') return;
+    userSelectedRef.current = true;
+    setSubTab(requestedSubTab.tab);
+    if (requestedSubTab.tab === 'basic') setBasicMounted(true);
+    else if (requestedSubTab.tab === 'devCache') setDevCacheMounted(true);
+    else if (requestedSubTab.tab === 'analyzer') setAnalyzerMounted(true);
+  }, [requestedSubTab, isWindows]);
 
   // Sync default tab if OS resolves asynchronously before the user manually switches tabs,
   // and guard against staying on Windows-only 'basic' tab on macOS/Linux.

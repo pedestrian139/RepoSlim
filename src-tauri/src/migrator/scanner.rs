@@ -16,15 +16,14 @@ use std::path::Path;
 #[cfg(any(windows, test))]
 use std::path::PathBuf;
 
-#[cfg(any(windows, test))]
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::journal::load_migrations;
 #[cfg(any(windows, test))]
 use crate::migrator::normalize_comparable_path;
 use crate::migrator::preflight::{
-    is_common_container_path, is_protected_system_path, scan_source_tree_readonly,
+    format_io_error_cn, is_common_container_path, is_protected_system_path,
+    scan_source_tree_readonly_with_elevation,
 };
 use crate::migrator::{
     clean_display_path, path_is_same_or_descendant, paths_equal, strip_nt_and_verbatim_prefix,
@@ -32,7 +31,8 @@ use crate::migrator::{
 };
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
-/// Minimum directory size (10 MiB) for non-migrated candidates returned by automatic scanners.
+/// Minimum directory size (10 MiB) kept as a legacy constant for callers referencing it.
+#[allow(dead_code)]
 pub const MIN_SCAN_CANDIDATE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// High-level audience / source classification for a migration candidate.
@@ -46,25 +46,62 @@ pub enum MigrationCategory {
     Custom,
 }
 
+/// Orthogonal origin source of a discovered migration candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MigrationSource {
+    RegistryHklm64,
+    RegistryHklm32,
+    RegistryHkcu,
+    UwpPackage,
+    DevCacheSeed,
+    Manual,
+}
+
+/// Orthogonal migration lifecycle / eligibility status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MigrationStatus {
+    Ready,
+    OtherDrive,
+    Linked,
+    ExternalLink,
+    Unlocated,
+    UwpReadOnly,
+    HardBlocked,
+}
+
+const EXTERNAL_LINK_BLOCK_REASON: &str = "该目录已是外部符号链接或 NTFS Junction，禁止重复迁移";
+#[cfg(any(windows, test))]
+const REGULAR_FILE_BLOCK_REASON: &str = "注册表指向普通文件，非有效软件目录";
+
 /// Risk grading assigned by static security rules and filesystem inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MigrationRiskLevel {
     Safe,
     Caution,
-    Blocked,
+    HighRisk,
 }
 
-/// Candidate directory returned by common, advanced, or custom migration scans.
+/// Candidate directory returned by unified or custom migration scans.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationCandidate {
     pub id: String,
     pub name: String,
     pub category: MigrationCategory,
+    pub source: MigrationSource,
+    pub status: MigrationStatus,
     pub source_path: String,
     pub size_bytes: u64,
+    pub estimated_size_bytes: u64,
     pub risk_level: MigrationRiskLevel,
+    pub risk_reason: Option<String>,
+    pub publisher: Option<String>,
+    pub display_version: Option<String>,
+    pub drive_letter: Option<String>,
+    pub is_system_component: bool,
     pub requires_admin: bool,
     pub already_migrated: bool,
     pub block_reason: Option<String>,
@@ -88,12 +125,53 @@ pub struct DriveInfo {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawUninstallEntry {
+    pub source: MigrationSource,
     pub display_name: String,
+    pub display_version: Option<String>,
     pub publisher: Option<String>,
     pub install_location: Option<String>,
     pub display_icon: Option<String>,
     pub uninstall_string: Option<String>,
+    pub estimated_size_bytes: u64,
     pub system_component: bool,
+    pub parent_key_name: Option<String>,
+    pub release_type: Option<String>,
+}
+
+/// Raw UWP/MSIX package entry read from `HKCU\...\AppModel\Repository\Packages`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawUwpEntry {
+    pub package_full_name: String,
+    pub display_name: Option<String>,
+    pub publisher: Option<String>,
+    pub package_root_folder: Option<String>,
+}
+
+/// Non-following filesystem probe outcome for candidate path validation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathProbeKind {
+    Directory,
+    ReparsePoint,
+    RegularFile,
+    Missing,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn probe_path_kind_no_follow(path: &Path) -> PathProbeKind {
+    match fs::symlink_metadata(to_fs_path(path)) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                PathProbeKind::ReparsePoint
+            } else if meta.is_dir() {
+                PathProbeKind::Directory
+            } else {
+                PathProbeKind::RegularFile
+            }
+        }
+        Err(_) => PathProbeKind::Missing,
+    }
 }
 
 /// Outcome of resolving a registry entry's installation root directory.
@@ -103,19 +181,30 @@ pub(crate) enum ResolvedInstallDir {
     /// Clean, trusted root directory.
     Clean(PathBuf),
     /// Derived from `DisplayIcon` / `UninstallString` into an ambiguous helper subdirectory
-    /// (`bin`, `uninst`, `resources`, etc.) — must NOT be guessed or migrated partially.
+    /// (`bin`, `uninst`, `resources`, etc.) — flagged as `HighRisk` or `Unlocated` rather than dropped.
     AmbiguousSubdir(PathBuf),
-    /// Could not resolve any usable directory, or points to a blocked common container.
-    Discarded,
+    /// Package resides inside `WindowsApps` (UWP/MSIX read-only).
+    WindowsApps(PathBuf),
+    /// Resolved path points to a regular non-directory file (never eligible for migration).
+    NotADirectory,
+    /// Could not resolve any valid existing standalone directory (never silently dropped).
+    Unlocated,
 }
 
 /// Pure evaluated metadata for a Win32 registry Uninstall entry (before live disk size probing).
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvaluatedUninstallCandidate {
+    pub source: MigrationSource,
     pub name: String,
-    pub source_path: PathBuf,
+    pub publisher: Option<String>,
+    pub display_version: Option<String>,
+    pub source_path: Option<PathBuf>,
+    pub estimated_size_bytes: u64,
+    pub status: MigrationStatus,
     pub risk_level: MigrationRiskLevel,
+    pub risk_reason: Option<String>,
+    pub is_system_component: bool,
     pub requires_admin: bool,
     pub already_migrated: bool,
     pub block_reason: Option<String>,
@@ -177,7 +266,9 @@ const ANTIVIRUS_KEYWORDS: &[&str] = &[
     "360safe",
     "360安全",
     "360杀毒",
+    "360卫士",
     "360sd",
+    "360",
     "qihoo",
     "奇虎",
     "qqpcmgr",
@@ -226,12 +317,13 @@ const DRIVER_KEYWORDS: &[&str] = &[
     "usb driver",
     "chipset",
     "realtek",
-    "nvidia graphics",
-    "nvidia physx",
-    "nvidia frameview",
+    "nvidia",
+    "geforce",
     "amd software",
     "amd chipset",
+    "radeon",
     "intel(r) graphics",
+    "intel graphics",
     "intel(r) wireless",
     "intel(r) management engine",
     "vmware tools",
@@ -240,6 +332,60 @@ const DRIVER_KEYWORDS: &[&str] = &[
     "tap-windows",
     "npcap",
     "winpcap",
+    "驱动",
+];
+
+const SHARED_RUNTIME_KEYWORDS: &[&str] = &[
+    "microsoft .net",
+    ".net runtime",
+    ".net sdk",
+    ".net framework",
+    ".net desktop",
+    ".net targeting",
+    ".net host",
+    "dotnet",
+    "windowsdesktop",
+    "visual c++",
+    "vc++",
+    "c++ redistributable",
+    "epic online services",
+    "windows sdk",
+    "windows software development kit",
+    "windows kits",
+    "windows app sdk",
+    "webview2",
+    "vulkan runtime",
+    "directx",
+];
+
+const HARDWARE_CONTROL_KEYWORDS: &[&str] = &[
+    "control panel",
+    "控制面板",
+    "控制台",
+    "armoury crate",
+    "razer synapse",
+    "icue",
+    "msi center",
+    "lenovo vantage",
+];
+
+const CAUTION_KEYWORDS: &[&str] = &[
+    "steamapps",
+    "epic games",
+    "git for windows",
+    "node.js",
+    "nodejs",
+    "conda",
+    "anaconda",
+    "miniconda",
+    "docker",
+    "android sdk",
+    "ollama",
+    "jetbrains",
+    "updater",
+    "rustup",
+    "jdk",
+    "go programming",
 ];
 
 /// Lists all local fixed NTFS drives (`DRIVE_FIXED`) available on the current machine.
@@ -254,24 +400,204 @@ pub fn list_available_target_drives() -> Result<Vec<DriveInfo>, String> {
     }
 }
 
-/// Scans common user-facing migration targets (Page 1: Social apps, `%LOCALAPPDATA%\Programs`,
-/// and Steam/Epic game libraries), prioritizing non-UAC user directories.
-pub fn scan_common_migration_targets(
-    app_data_dir: &Path,
-) -> Result<Vec<MigrationCandidate>, String> {
+/// Returns registered Windows Service executable image paths for preflight risk checks.
+#[cfg(windows)]
+pub(crate) fn read_windows_service_image_paths_for_preflight() -> Vec<PathBuf> {
+    windows_platform::read_windows_service_image_paths()
+}
+
+/// Unified native software scanner combining:
+/// 1. `HKLM\...\Uninstall` (64-bit view)
+/// 2. `HKLM\...\Uninstall` (32-bit view / WOW6432Node)
+/// 3. `HKCU\...\Uninstall`
+/// 4. `HKCU\Software\Classes\Local Settings\...\AppModel\Repository\Packages` (UWP read-only)
+/// 5. Common social/user/game & dev-cache seeds
+///
+/// Metadata-only and fast: NEVER performs recursive directory size crawling in the main loop.
+pub fn scan_all_migration_targets(app_data_dir: &Path) -> Result<Vec<MigrationCandidate>, String> {
     let ledger = load_migrations(app_data_dir).unwrap_or_default();
 
     #[cfg(windows)]
     {
         let service_paths = windows_platform::read_windows_service_image_paths();
-        let seeds = windows_platform::collect_common_seeds();
-        Ok(materialize_seeds(
-            seeds,
-            &ledger,
+        let sys_drive = system_drive_letter();
+        let mut all_candidates = Vec::new();
+
+        // 1-3. Win32 Uninstall registry entries (HKLM64, HKLM32, HKCU).
+        let raw_entries = windows_platform::read_uninstall_registry_entries();
+        let evaluated = evaluate_uninstall_entries_with_probe(
+            raw_entries,
             &service_paths,
-            app_data_dir,
-            MIN_SCAN_CANDIDATE_BYTES,
-        ))
+            &ledger,
+            &sys_drive,
+            probe_path_kind_no_follow,
+        );
+        for item in evaluated {
+            if let Some(ref src_path) = item.source_path {
+                if is_self_or_appdata_overlap(src_path, app_data_dir) {
+                    continue;
+                }
+                let fs_path = to_fs_path(src_path);
+                let meta_opt = fs::symlink_metadata(&fs_path).ok();
+                let is_reparse = meta_opt.as_ref().is_some_and(is_symlink_or_reparse);
+                let is_regular_file = meta_opt
+                    .as_ref()
+                    .is_some_and(|m| !is_symlink_or_reparse(m) && !m.is_dir());
+                let ledger_record = find_exact_source_record(src_path, &ledger);
+                let display_path = clean_display_path(src_path);
+                let drive_letter = extract_windows_drive_letter(&display_path);
+
+                let (status, final_source_path, size_bytes, block_reason, risk_level, risk_reason) =
+                    if item.already_migrated {
+                        (
+                            MigrationStatus::Linked,
+                            display_path.clone(),
+                            ledger_record
+                                .map(|r| r.total_bytes)
+                                .unwrap_or(item.estimated_size_bytes),
+                            None,
+                            item.risk_level,
+                            item.risk_reason,
+                        )
+                    } else if is_regular_file {
+                        (
+                            MigrationStatus::Unlocated,
+                            String::new(),
+                            item.estimated_size_bytes,
+                            Some(REGULAR_FILE_BLOCK_REASON.to_string()),
+                            MigrationRiskLevel::Safe,
+                            None,
+                        )
+                    } else if item.status == MigrationStatus::UwpReadOnly {
+                        (
+                            MigrationStatus::UwpReadOnly,
+                            display_path.clone(),
+                            item.estimated_size_bytes,
+                            item.block_reason,
+                            item.risk_level,
+                            item.risk_reason,
+                        )
+                    } else if item.status == MigrationStatus::HardBlocked {
+                        (
+                            MigrationStatus::HardBlocked,
+                            display_path.clone(),
+                            item.estimated_size_bytes,
+                            item.block_reason,
+                            item.risk_level,
+                            item.risk_reason,
+                        )
+                    } else if item.status == MigrationStatus::ExternalLink || is_reparse {
+                        (
+                            MigrationStatus::ExternalLink,
+                            display_path.clone(),
+                            0,
+                            item.block_reason
+                                .or_else(|| Some(EXTERNAL_LINK_BLOCK_REASON.to_string())),
+                            MigrationRiskLevel::Safe,
+                            None,
+                        )
+                    } else {
+                        (
+                            item.status,
+                            display_path.clone(),
+                            item.estimated_size_bytes,
+                            item.block_reason,
+                            item.risk_level,
+                            item.risk_reason,
+                        )
+                    };
+
+                let category = if item.requires_admin {
+                    MigrationCategory::SystemApp
+                } else {
+                    MigrationCategory::UserApp
+                };
+                let id_key = if item.is_system_component {
+                    format!("syscomp:{display_path}")
+                } else {
+                    display_path
+                };
+
+                all_candidates.push(MigrationCandidate {
+                    id: build_candidate_id(category, &id_key),
+                    name: item.name.clone(),
+                    category,
+                    source: item.source,
+                    status,
+                    source_path: final_source_path,
+                    size_bytes,
+                    estimated_size_bytes: item.estimated_size_bytes,
+                    risk_level,
+                    risk_reason,
+                    publisher: item.publisher,
+                    display_version: item.display_version,
+                    drive_letter: if status == MigrationStatus::Unlocated {
+                        None
+                    } else {
+                        drive_letter
+                    },
+                    is_system_component: item.is_system_component,
+                    requires_admin: if status == MigrationStatus::Unlocated {
+                        false
+                    } else {
+                        item.requires_admin
+                    },
+                    already_migrated: item.already_migrated,
+                    block_reason,
+                    warning_note: item.warning_note,
+                    suggested_target_subpath: build_suggested_subpath(&item.name, src_path),
+                });
+            } else {
+                // Unlocated entry: keep visible instead of silently dropping!
+                let id_key = format!(
+                    "unlocated:{}|{}",
+                    item.name.to_ascii_lowercase(),
+                    item.display_version.as_deref().unwrap_or_default()
+                );
+                all_candidates.push(MigrationCandidate {
+                    id: build_candidate_id(MigrationCategory::UserApp, &id_key),
+                    name: item.name.clone(),
+                    category: MigrationCategory::UserApp,
+                    source: item.source,
+                    status: MigrationStatus::Unlocated,
+                    source_path: String::new(),
+                    size_bytes: item.estimated_size_bytes,
+                    estimated_size_bytes: item.estimated_size_bytes,
+                    risk_level: item.risk_level,
+                    risk_reason: item.risk_reason,
+                    publisher: item.publisher,
+                    display_version: item.display_version,
+                    drive_letter: None,
+                    is_system_component: item.is_system_component,
+                    requires_admin: false,
+                    already_migrated: false,
+                    block_reason: item
+                        .block_reason
+                        .or_else(|| Some("注册表未提供有效的独立安装目录".to_string())),
+                    warning_note: item.warning_note,
+                    suggested_target_subpath: build_suggested_subpath(
+                        &item.name,
+                        Path::new(&item.name),
+                    ),
+                });
+            }
+        }
+
+        // 4. UWP / Microsoft Store packages (read-only via HKCU AppModel Repository).
+        for raw_uwp in windows_platform::read_uwp_repository_entries() {
+            all_candidates.push(parse_uwp_package_entry(&raw_uwp));
+        }
+
+        // 5. Common social/user/game seeds & developer cache seeds (metadata-only, no recursive crawl).
+        let mut seeds = windows_platform::collect_common_seeds();
+        seeds.extend(windows_platform::collect_dev_cache_seeds());
+        let seed_candidates =
+            materialize_seeds_fast(seeds, &ledger, &service_paths, app_data_dir, &sys_drive);
+        all_candidates.extend(seed_candidates);
+
+        let mut merged = merge_and_dedup_candidates(all_candidates);
+        sort_candidates(&mut merged);
+        Ok(merged)
     }
     #[cfg(not(windows))]
     {
@@ -280,119 +606,18 @@ pub fn scan_common_migration_targets(
     }
 }
 
-/// Scans advanced migration targets (Page 2: Developer C-drive caches/toolchains + installed
-/// Win32 programs from registry with strict path & security filtering).
+/// Scans common migration targets (delegates to unified [`scan_all_migration_targets`]).
+pub fn scan_common_migration_targets(
+    app_data_dir: &Path,
+) -> Result<Vec<MigrationCandidate>, String> {
+    scan_all_migration_targets(app_data_dir)
+}
+
+/// Scans advanced migration targets (delegates to unified [`scan_all_migration_targets`]).
 pub fn scan_advanced_migration_targets(
     app_data_dir: &Path,
 ) -> Result<Vec<MigrationCandidate>, String> {
-    let ledger = load_migrations(app_data_dir).unwrap_or_default();
-
-    #[cfg(windows)]
-    {
-        let mut results = Vec::new();
-        let mut seen_paths: HashSet<String> = HashSet::new();
-
-        // Read Windows Service ImagePaths once and apply across BOTH dev seeds and Win32 registry apps.
-        let service_paths = windows_platform::read_windows_service_image_paths();
-
-        // Part A: Developer C-drive caches/toolchains (non-UAC).
-        let dev_seeds = windows_platform::collect_dev_cache_seeds();
-        let dev_candidates = materialize_seeds(
-            dev_seeds,
-            &ledger,
-            &service_paths,
-            app_data_dir,
-            MIN_SCAN_CANDIDATE_BYTES,
-        );
-        for cand in dev_candidates {
-            seen_paths.insert(normalize_comparable_path(Path::new(&cand.source_path)));
-            results.push(cand);
-        }
-
-        // Part B: Installed Win32 programs from registry + Windows Services cross-check.
-        let raw_entries = windows_platform::read_uninstall_registry_entries();
-        let evaluated = evaluate_uninstall_entries(raw_entries, &service_paths, &ledger);
-
-        let win32_candidates: Vec<MigrationCandidate> = evaluated
-            .into_par_iter()
-            .filter_map(|item| {
-                let norm_key = normalize_comparable_path(&item.source_path);
-                if seen_paths.contains(&norm_key) {
-                    return None;
-                }
-                if is_self_or_appdata_overlap(&item.source_path, app_data_dir) {
-                    return None;
-                }
-
-                let fs_path = to_fs_path(&item.source_path);
-                let meta = fs::symlink_metadata(&fs_path).ok()?;
-                if !meta.is_dir() && !is_symlink_or_reparse(&meta) {
-                    return None;
-                }
-
-                let ledger_record = find_exact_source_record(&item.source_path, &ledger);
-                let is_reparse = is_symlink_or_reparse(&meta);
-
-                let (size_bytes, risk_level, block_reason) = if item.already_migrated {
-                    let bytes = ledger_record.map(|r| r.total_bytes).unwrap_or(0);
-                    (bytes, item.risk_level, item.block_reason)
-                } else if is_reparse {
-                    (
-                        0,
-                        MigrationRiskLevel::Blocked,
-                        Some("该目录已是符号链接或 NTFS Junction，禁止重复迁移".to_string()),
-                    )
-                } else if item.risk_level == MigrationRiskLevel::Blocked {
-                    // Avoid deep crawling protected/system/WindowsApps trees.
-                    let size = if path_contains_windowsapps(&item.source_path) {
-                        0
-                    } else {
-                        compute_dir_size_readonly(&fs_path)
-                    };
-                    (size, MigrationRiskLevel::Blocked, item.block_reason)
-                } else {
-                    let size = compute_dir_size_readonly(&fs_path);
-                    if size < MIN_SCAN_CANDIDATE_BYTES {
-                        return None;
-                    }
-                    (size, item.risk_level, item.block_reason)
-                };
-
-                let display_path = clean_display_path(&item.source_path);
-                let category = if item.requires_admin {
-                    MigrationCategory::SystemApp
-                } else {
-                    MigrationCategory::UserApp
-                };
-
-                Some(MigrationCandidate {
-                    id: build_candidate_id(category, &display_path),
-                    name: item.name.clone(),
-                    category,
-                    source_path: display_path,
-                    size_bytes,
-                    risk_level,
-                    requires_admin: item.requires_admin,
-                    already_migrated: item.already_migrated,
-                    block_reason,
-                    warning_note: item.warning_note,
-                    suggested_target_subpath: build_suggested_subpath(
-                        &item.name,
-                        &item.source_path,
-                    ),
-                })
-            })
-            .collect();
-
-        results.extend(win32_candidates);
-        sort_candidates(&mut results);
-        Ok(results)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = ledger;
-        Ok(Vec::new())
-    }
+    scan_all_migration_targets(app_data_dir)
 }
 
 /// Inspects an arbitrary user-selected local directory (portable / green software) and returns
@@ -416,27 +641,41 @@ pub fn inspect_custom_migration_target(
 
     let suggested_target_subpath = build_suggested_subpath(&name, &clean_path);
     let requires_admin = path_requires_admin(&clean_path);
+    let drive_letter = extract_windows_drive_letter(&display_path);
     let ledger = load_migrations(app_data_dir).unwrap_or_default();
 
     let id = build_candidate_id(MigrationCategory::Custom, &display_path);
 
     // 1. Hard system & common container red lines (never crawl these).
     if path_contains_windowsapps(&clean_path) {
-        return Ok(blocked_custom_candidate(
+        return Ok(MigrationCandidate {
             id,
             name,
-            display_path,
-            0,
+            category: MigrationCategory::Custom,
+            source: MigrationSource::Manual,
+            status: MigrationStatus::UwpReadOnly,
+            source_path: display_path,
+            size_bytes: 0,
+            estimated_size_bytes: 0,
+            risk_level: MigrationRiskLevel::HighRisk,
+            risk_reason: Some("UWP / MSIX 应用商店目录（WindowsApps）".to_string()),
+            publisher: None,
+            display_version: None,
+            drive_letter,
+            is_system_component: false,
             requires_admin,
+            already_migrated: false,
+            block_reason: Some("UWP / MSIX 应用商店目录（WindowsApps），禁止迁移".to_string()),
+            warning_note: Some("请在 Windows「设置 → 应用 → 已安装的应用」中移动此商店应用".to_string()),
             suggested_target_subpath,
-            "UWP / MSIX 应用商店目录（WindowsApps），禁止迁移".to_string(),
-        ));
+        });
     }
     if is_protected_system_path(&clean_path) {
         return Ok(blocked_custom_candidate(
             id,
             name,
             display_path,
+            drive_letter,
             0,
             requires_admin,
             suggested_target_subpath,
@@ -448,6 +687,7 @@ pub fn inspect_custom_migration_target(
             id,
             name,
             display_path,
+            drive_letter,
             0,
             requires_admin,
             suggested_target_subpath,
@@ -459,6 +699,7 @@ pub fn inspect_custom_migration_target(
             id,
             name,
             display_path,
+            drive_letter,
             0,
             requires_admin,
             suggested_target_subpath,
@@ -476,9 +717,17 @@ pub fn inspect_custom_migration_target(
             id,
             name,
             category: MigrationCategory::Custom,
+            source: MigrationSource::Manual,
+            status: MigrationStatus::Linked,
             source_path: display_path,
             size_bytes: recorded_size,
+            estimated_size_bytes: recorded_size,
             risk_level: MigrationRiskLevel::Safe,
+            risk_reason: None,
+            publisher: None,
+            display_version: None,
+            drive_letter,
+            is_system_component: false,
             requires_admin,
             already_migrated: true,
             block_reason: None,
@@ -490,18 +739,30 @@ pub fn inspect_custom_migration_target(
     // 3. Inspect filesystem existence, directory type, and top-level reparse point.
     let fs_path = to_fs_path(&clean_path);
     let meta = fs::symlink_metadata(&fs_path)
-        .map_err(|err| format!("无法访问所选目录 {display_path}: {err}"))?;
+        .map_err(|err| format!("无法访问所选目录 {display_path}：{}", format_io_error_cn(&err)))?;
 
     if is_symlink_or_reparse(&meta) {
-        return Ok(blocked_custom_candidate(
+        return Ok(MigrationCandidate {
             id,
             name,
-            display_path,
-            0,
+            category: MigrationCategory::Custom,
+            source: MigrationSource::Manual,
+            status: MigrationStatus::ExternalLink,
+            source_path: display_path,
+            size_bytes: 0,
+            estimated_size_bytes: 0,
+            risk_level: MigrationRiskLevel::Safe,
+            risk_reason: None,
+            publisher: None,
+            display_version: None,
+            drive_letter,
+            is_system_component: false,
             requires_admin,
+            already_migrated: false,
+            block_reason: Some(EXTERNAL_LINK_BLOCK_REASON.to_string()),
+            warning_note: None,
             suggested_target_subpath,
-            "源目录本身已是符号链接或 NTFS Junction，禁止重复迁移".to_string(),
-        ));
+        });
     }
     if !meta.is_dir() {
         return Err(format!("所选路径不是有效文件夹：{display_path}"));
@@ -513,6 +774,7 @@ pub fn inspect_custom_migration_target(
             id,
             name,
             display_path,
+            drive_letter,
             size_bytes,
             requires_admin,
             suggested_target_subpath,
@@ -520,47 +782,18 @@ pub fn inspect_custom_migration_target(
         ));
     }
 
-    // 4. High-risk security name/path checks (AV, anti-cheat).
-    if let Some(reason) = match_high_risk_security_reason(&name, None, &clean_path) {
-        let size_bytes = compute_dir_size_readonly(&fs_path);
-        return Ok(blocked_custom_candidate(
-            id,
-            name,
-            display_path,
-            size_bytes,
-            requires_admin,
-            suggested_target_subpath,
-            reason,
-        ));
-    }
-
-    // 5. Windows Service binary collision check.
-    #[cfg(windows)]
-    {
-        let service_paths = windows_platform::read_windows_service_image_paths();
-        if has_service_binary_inside(&clean_path, &service_paths) {
-            let size_bytes = compute_dir_size_readonly(&fs_path);
-            return Ok(blocked_custom_candidate(
-                id,
-                name,
-                display_path,
-                size_bytes,
-                requires_admin,
-                suggested_target_subpath,
-                "包含常驻系统服务，禁止迁移".to_string(),
-            ));
-        }
-    }
-
-    // 6. Full read-only tree scan (size + nested reparse points + cloud placeholders + sparse/VHDX).
+    // 4. Full read-only tree scan (size + nested reparse points + cloud placeholders + sparse/VHDX).
+    let defer_elevation = cfg!(windows) && !crate::migrator::elevated::is_current_process_elevated();
     let mut preflight_issues = Vec::new();
-    let (_file_count, size_bytes) = scan_source_tree_readonly(&fs_path, &mut preflight_issues);
+    let (_file_count, size_bytes, restricted_path) =
+        scan_source_tree_readonly_with_elevation(&fs_path, defer_elevation, &mut preflight_issues);
 
     if let Some(first_issue) = preflight_issues.first() {
         return Ok(blocked_custom_candidate(
             id,
             name,
             display_path,
+            drive_letter,
             size_bytes,
             requires_admin,
             suggested_target_subpath,
@@ -568,23 +801,55 @@ pub fn inspect_custom_migration_target(
         ));
     }
 
-    let warning_note = if requires_admin {
+    let requires_admin = requires_admin || restricted_path.is_some();
+
+    // 5. Orthogonal risk grading (HighRisk remains user-overridable with explicit confirmation).
+    #[cfg(windows)]
+    let has_service = {
+        let service_paths = windows_platform::read_windows_service_image_paths();
+        has_service_binary_inside(&clean_path, &service_paths)
+    };
+    #[cfg(not(windows))]
+    let has_service = false;
+
+    let (mut risk_level, mut risk_reason) =
+        classify_migration_risk(&name, None, &clean_path, has_service, false);
+
+    let warning_note = if let Some(ref restricted) = restricted_path {
+        if risk_level == MigrationRiskLevel::Safe {
+            risk_level = MigrationRiskLevel::Caution;
+            risk_reason = Some(format!(
+                "检测到受权限保护的子目录（{restricted}），迁移时将自动请求管理员权限并重新执行完整安全校验"
+            ));
+        }
+        Some(format!(
+            "检测到受权限保护的子目录（{restricted}），迁移时将自动请求管理员权限并重新执行完整安全校验"
+        ))
+    } else if requires_admin {
+        if risk_level == MigrationRiskLevel::Safe {
+            risk_level = MigrationRiskLevel::Caution;
+            risk_reason = Some("目录位于系统程序目录，迁移需要管理员权限".to_string());
+        }
         Some("目录位于系统程序目录，迁移可能需要管理员权限".to_string())
     } else {
-        None
+        risk_reason.clone()
     };
 
     Ok(MigrationCandidate {
         id,
         name,
         category: MigrationCategory::Custom,
+        source: MigrationSource::Manual,
+        status: MigrationStatus::Ready,
         source_path: display_path,
         size_bytes,
-        risk_level: if requires_admin {
-            MigrationRiskLevel::Caution
-        } else {
-            MigrationRiskLevel::Safe
-        },
+        estimated_size_bytes: size_bytes,
+        risk_level,
+        risk_reason,
+        publisher: None,
+        display_version: None,
+        drive_letter,
+        is_system_component: false,
         requires_admin,
         already_migrated: false,
         block_reason: None,
@@ -593,10 +858,12 @@ pub fn inspect_custom_migration_target(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blocked_custom_candidate(
     id: String,
     name: String,
     source_path: String,
+    drive_letter: Option<String>,
     size_bytes: u64,
     requires_admin: bool,
     suggested_target_subpath: String,
@@ -606,9 +873,17 @@ fn blocked_custom_candidate(
         id,
         name,
         category: MigrationCategory::Custom,
+        source: MigrationSource::Manual,
+        status: MigrationStatus::HardBlocked,
         source_path,
         size_bytes,
-        risk_level: MigrationRiskLevel::Blocked,
+        estimated_size_bytes: size_bytes,
+        risk_level: MigrationRiskLevel::HighRisk,
+        risk_reason: Some(reason.clone()),
+        publisher: None,
+        display_version: None,
+        drive_letter,
+        is_system_component: false,
         requires_admin,
         already_migrated: false,
         block_reason: Some(reason),
@@ -617,65 +892,194 @@ fn blocked_custom_candidate(
     }
 }
 
-/// Pure Win32 registry evaluation pipeline:
-/// - Resolves `InstallLocation` first, else conservatively derives parent of `DisplayIcon` /
-///   `UninstallString` while rejecting ambiguous helper subdirectories (`bin`, `uninst`, etc.).
-/// - Discards common container / OS root paths.
-/// - Flags multi-app shared directories as `Blocked`.
-/// - Cross-checks Windows Service `ImagePath` prefixes and flags matches as `Blocked`.
-/// - Hard-blocks UWP/MSIX (`WindowsApps`), `SystemComponent == 1`, drivers, antivirus, and
-///   kernel anti-cheat directories.
-/// - Links against `migrations.json` ledger (exact match -> `already_migrated`, parent/child -> `Blocked`).
+/// Checks whether a Win32 Uninstall entry represents an OS component, patch, or update.
 #[cfg(any(windows, test))]
+pub(crate) fn is_entry_system_component(entry: &RawUninstallEntry) -> bool {
+    if entry.system_component {
+        return true;
+    }
+    if entry
+        .parent_key_name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    entry.release_type.as_deref().is_some_and(|rt| {
+        matches!(
+            rt.trim().to_ascii_lowercase().as_str(),
+            "update" | "hotfix" | "security update"
+        )
+    })
+}
+
+/// Extracts uppercase Windows drive letter (e.g. `"C"`) from a path string.
+pub(crate) fn extract_windows_drive_letter(path: &str) -> Option<String> {
+    let stripped = crate::rules::strip_verbatim_prefix_str(path.trim());
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase().to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns the current Windows system drive letter (defaults to `"C"`).
+#[cfg(any(windows, test))]
+pub(crate) fn system_drive_letter() -> String {
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| extract_windows_drive_letter(&s))
+        .unwrap_or_else(|| "C".to_string())
+}
+
+/// Returns `true` when `dir` is a drive root, protected OS folder, or broad shared container.
+#[cfg(any(windows, test))]
+pub(crate) fn is_broad_or_protected_dir(dir: &Path) -> bool {
+    is_common_container_path(dir) || is_protected_system_path(dir)
+}
+
+/// Pure Win32 registry evaluation pipeline returning BOTH located and `Unlocated` entries
+/// (never silently discarding entries whose install directory cannot be resolved).
+#[cfg(test)]
 pub(crate) fn evaluate_uninstall_entries(
     entries: Vec<RawUninstallEntry>,
     service_image_paths: &[PathBuf],
     ledger_records: &[MigrationRecord],
 ) -> Vec<EvaluatedUninstallCandidate> {
+    evaluate_uninstall_entries_with_probe(entries, service_image_paths, ledger_records, "C", |_| {
+        PathProbeKind::Directory
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn evaluate_uninstall_entries_with_probe<F>(
+    entries: Vec<RawUninstallEntry>,
+    service_image_paths: &[PathBuf],
+    ledger_records: &[MigrationRecord],
+    sys_drive: &str,
+    path_probe: F,
+) -> Vec<EvaluatedUninstallCandidate>
+where
+    F: Fn(&Path) -> PathProbeKind,
+{
     struct Intermediate {
         entry: RawUninstallEntry,
         dir: PathBuf,
         norm_key: String,
+        is_sys: bool,
+        is_reparse: bool,
         ambiguous_subdir: bool,
+        is_windows_apps: bool,
     }
 
     let mut intermediates = Vec::new();
+    let mut unlocated = Vec::new();
+
     for entry in entries {
         if entry.display_name.trim().is_empty() {
             continue;
         }
-        match resolve_uninstall_install_dir(
+        match resolve_uninstall_install_dir_with_probe(
             entry.install_location.as_deref(),
             entry.display_icon.as_deref(),
             entry.uninstall_string.as_deref(),
+            &path_probe,
         ) {
             ResolvedInstallDir::Clean(dir) => {
                 let norm_key = normalize_comparable_path(&dir);
+                let is_sys = is_entry_system_component(&entry);
+                let is_reparse = path_probe(&dir) == PathProbeKind::ReparsePoint;
                 intermediates.push(Intermediate {
                     entry,
                     dir,
                     norm_key,
+                    is_sys,
+                    is_reparse,
                     ambiguous_subdir: false,
+                    is_windows_apps: false,
                 });
             }
             ResolvedInstallDir::AmbiguousSubdir(dir) => {
                 let norm_key = normalize_comparable_path(&dir);
+                let is_sys = is_entry_system_component(&entry);
+                let is_reparse = path_probe(&dir) == PathProbeKind::ReparsePoint;
                 intermediates.push(Intermediate {
                     entry,
                     dir,
                     norm_key,
+                    is_sys,
+                    is_reparse,
                     ambiguous_subdir: true,
+                    is_windows_apps: false,
                 });
             }
-            ResolvedInstallDir::Discarded => {}
+            ResolvedInstallDir::WindowsApps(dir) => {
+                let norm_key = normalize_comparable_path(&dir);
+                let is_sys = is_entry_system_component(&entry);
+                intermediates.push(Intermediate {
+                    entry,
+                    dir,
+                    norm_key,
+                    is_sys,
+                    is_reparse: false,
+                    ambiguous_subdir: false,
+                    is_windows_apps: true,
+                });
+            }
+            ResolvedInstallDir::NotADirectory => {
+                let is_sys = is_entry_system_component(&entry);
+                unlocated.push(EvaluatedUninstallCandidate {
+                    source: entry.source,
+                    name: entry.display_name.trim().to_string(),
+                    publisher: entry.publisher,
+                    display_version: entry.display_version,
+                    source_path: None,
+                    estimated_size_bytes: entry.estimated_size_bytes,
+                    status: MigrationStatus::Unlocated,
+                    risk_level: MigrationRiskLevel::Safe,
+                    risk_reason: None,
+                    is_system_component: is_sys,
+                    requires_admin: false,
+                    already_migrated: false,
+                    block_reason: Some(REGULAR_FILE_BLOCK_REASON.to_string()),
+                    warning_note: None,
+                });
+            }
+            ResolvedInstallDir::Unlocated => {
+                let is_sys = is_entry_system_component(&entry);
+                let (risk_level, risk_reason) = classify_migration_risk(
+                    &entry.display_name,
+                    entry.publisher.as_deref(),
+                    Path::new(""),
+                    false,
+                    false,
+                );
+                unlocated.push(EvaluatedUninstallCandidate {
+                    source: entry.source,
+                    name: entry.display_name.trim().to_string(),
+                    publisher: entry.publisher,
+                    display_version: entry.display_version,
+                    source_path: None,
+                    estimated_size_bytes: entry.estimated_size_bytes,
+                    status: MigrationStatus::Unlocated,
+                    risk_level,
+                    risk_reason,
+                    is_system_component: is_sys,
+                    requires_admin: false,
+                    already_migrated: false,
+                    block_reason: Some("注册表未提供有效的独立安装目录".to_string()),
+                    warning_note: None,
+                });
+            }
         }
     }
 
-    // Group by normalized directory path to detect multi-app shared directory collisions.
-    let mut grouped_map: HashMap<String, Vec<Intermediate>> = HashMap::new();
+    // Group by (is_system_component, normalized_path) so patches/hotfixes NEVER merge into normal apps.
+    let mut grouped_map: HashMap<(bool, String), Vec<Intermediate>> = HashMap::new();
     for item in intermediates {
         grouped_map
-            .entry(item.norm_key.clone())
+            .entry((item.is_sys, item.norm_key.clone()))
             .or_default()
             .push(item);
     }
@@ -685,11 +1089,18 @@ pub(crate) fn evaluate_uninstall_entries(
         group.sort_by(|a, b| a.entry.display_name.cmp(&b.entry.display_name));
     }
 
-    // Detect parent-child path containment across distinct app groups (e.g. `VendorSuite` vs
-    // `VendorSuite\OtherApp`), marking both sides as shared-directory conflicts.
+    let group_is_sys: Vec<bool> = groups.iter().map(|g| g[0].is_sys).collect();
+
+    // Detect parent-child path containment across distinct NORMAL app groups (ignore system components).
     let mut parent_child_conflicts = vec![false; groups.len()];
     for i in 0..groups.len() {
+        if group_is_sys[i] {
+            continue;
+        }
         for j in (i + 1)..groups.len() {
+            if group_is_sys[j] {
+                continue;
+            }
             let dir_i = &groups[i][0].dir;
             let dir_j = &groups[j][0].dir;
             if path_is_same_or_descendant(dir_i, dir_j) || path_is_same_or_descendant(dir_j, dir_i)
@@ -707,56 +1118,113 @@ pub(crate) fn evaluate_uninstall_entries(
         }
     }
 
-    let mut evaluated = Vec::with_capacity(groups.len());
+    let mut evaluated = Vec::with_capacity(groups.len() + unlocated.len());
     for (idx, group) in groups.into_iter().enumerate() {
         let same_dir_shared =
             has_distinct_shared_apps(&group.iter().map(|g| &g.entry).collect::<Vec<_>>());
         let shared_conflict = same_dir_shared || parent_child_conflicts[idx];
-        let any_system_component = group.iter().any(|g| g.entry.system_component);
+        let all_system_component = group_is_sys[idx];
         let any_ambiguous = group.iter().any(|g| g.ambiguous_subdir);
+        let any_reparse = group.iter().any(|g| g.is_reparse);
+        let any_windows_apps =
+            group.iter().any(|g| g.is_windows_apps) || path_contains_windowsapps(&group[0].dir);
         let rep = &group[0];
 
-        let mut block_reason: Option<String> = None;
+        let publisher = group
+            .iter()
+            .find_map(|g| g.entry.publisher.clone().filter(|s| !s.trim().is_empty()));
+        let display_version = group
+            .iter()
+            .find_map(|g| g.entry.display_version.clone().filter(|s| !s.trim().is_empty()));
+        let estimated_size_bytes = group
+            .iter()
+            .map(|g| g.entry.estimated_size_bytes)
+            .max()
+            .unwrap_or(0);
+        let best_source = group
+            .iter()
+            .map(|g| g.entry.source)
+            .min_by_key(|s| source_priority(*s))
+            .unwrap_or(rep.entry.source);
 
-        if path_contains_windowsapps(&rep.dir) {
-            block_reason = Some("UWP / MSIX 应用商店目录（WindowsApps），禁止迁移".to_string());
-        } else if any_system_component {
-            block_reason = Some("Windows 系统组件（SystemComponent），禁止迁移".to_string());
-        } else if shared_conflict {
-            block_reason = Some("多软件共享目录，禁止整体迁移".to_string());
-        } else if has_service_binary_inside(&rep.dir, service_image_paths) {
-            block_reason = Some("包含常驻系统服务，禁止迁移".to_string());
-        } else {
-            for item in &group {
-                if let Some(sec_reason) = match_high_risk_security_reason(
-                    &item.entry.display_name,
-                    item.entry.publisher.as_deref(),
-                    &item.dir,
-                ) {
-                    block_reason = Some(sec_reason);
-                    break;
-                }
+        let has_service = has_service_binary_inside(&rep.dir, service_image_paths);
+        let mut risk_level = MigrationRiskLevel::Safe;
+        let mut risk_reason: Option<String> = None;
+
+        for item in &group {
+            let (cand_risk, cand_reason) = classify_migration_risk(
+                &item.entry.display_name,
+                item.entry.publisher.as_deref(),
+                &item.dir,
+                has_service,
+                shared_conflict,
+            );
+            if risk_rank(cand_risk) > risk_rank(risk_level) {
+                risk_level = cand_risk;
+                risk_reason = cand_reason;
+            } else if risk_reason.is_none() && cand_reason.is_some() {
+                risk_reason = cand_reason;
             }
-            if block_reason.is_none() && any_ambiguous {
-                block_reason = Some("目录结构不明确，暂不支持自动迁移".to_string());
-            }
+        }
+
+        if any_ambiguous
+            && !is_steam_common_game_dir(&rep.dir)
+            && risk_rank(risk_level) < risk_rank(MigrationRiskLevel::HighRisk)
+        {
+            risk_level = MigrationRiskLevel::HighRisk;
+            risk_reason = Some("目录结构不明确（来自子目录或版本号路径），迁移存在风险".to_string());
         }
 
         let (already_migrated, ledger_block) = check_ledger_conflict(&rep.dir, ledger_records);
-        if !already_migrated && block_reason.is_none() {
-            block_reason = ledger_block;
-        }
-
         let requires_admin = path_requires_admin(&rep.dir);
-        let (risk_level, warning_note) = if block_reason.is_some() {
-            (MigrationRiskLevel::Blocked, None)
-        } else if requires_admin {
+        let dir_display = clean_display_path(&rep.dir);
+        let drive_letter = extract_windows_drive_letter(&dir_display);
+        let is_other_drive = drive_letter
+            .as_deref()
+            .is_some_and(|d| !d.eq_ignore_ascii_case(sys_drive));
+
+        let (status, block_reason, warning_note) = if already_migrated {
+            (MigrationStatus::Linked, None, None)
+        } else if any_windows_apps {
             (
-                MigrationRiskLevel::Caution,
+                MigrationStatus::UwpReadOnly,
+                Some("商店应用（仅查看），不支持通过目录联接迁移".to_string()),
+                Some("请在 Windows「设置 → 应用 → 已安装的应用」中移动此商店应用".to_string()),
+            )
+        } else if is_protected_system_path(&rep.dir) || is_common_container_path(&rep.dir) {
+            (
+                MigrationStatus::HardBlocked,
+                Some("受保护的系统根目录或公共容器目录，禁止迁移".to_string()),
+                None,
+            )
+        } else if any_reparse {
+            risk_level = MigrationRiskLevel::Safe;
+            risk_reason = None;
+            (
+                MigrationStatus::ExternalLink,
+                Some(EXTERNAL_LINK_BLOCK_REASON.to_string()),
+                None,
+            )
+        } else if let Some(lb) = ledger_block {
+            (MigrationStatus::HardBlocked, Some(lb), None)
+        } else if is_other_drive {
+            (
+                MigrationStatus::OtherDrive,
+                None,
+                risk_reason.clone(),
+            )
+        } else if requires_admin {
+            if risk_level == MigrationRiskLevel::Safe {
+                risk_level = MigrationRiskLevel::Caution;
+                risk_reason = Some("位于系统程序目录，迁移需要管理员权限".to_string());
+            }
+            (
+                MigrationStatus::Ready,
+                None,
                 Some("位于系统程序目录，迁移需要管理员权限".to_string()),
             )
         } else {
-            (MigrationRiskLevel::Safe, None)
+            (MigrationStatus::Ready, None, risk_reason.clone())
         };
 
         let display_name = if shared_conflict && group.len() > 1 {
@@ -771,9 +1239,16 @@ pub(crate) fn evaluate_uninstall_entries(
         };
 
         evaluated.push(EvaluatedUninstallCandidate {
+            source: best_source,
             name: display_name,
-            source_path: rep.dir.clone(),
+            publisher,
+            display_version,
+            source_path: Some(rep.dir.clone()),
+            estimated_size_bytes,
+            status,
             risk_level,
+            risk_reason,
+            is_system_component: all_system_component,
             requires_admin,
             already_migrated,
             block_reason,
@@ -781,25 +1256,61 @@ pub(crate) fn evaluate_uninstall_entries(
         });
     }
 
+    evaluated.extend(unlocated);
     evaluated.sort_by(|a, b| a.name.cmp(&b.name));
     evaluated
 }
 
 /// Resolves a clean installation directory from Win32 Uninstall registry values.
-#[cfg(any(windows, test))]
+/// Pure helper defaulting `path_probe` to `PathProbeKind::Directory` for cross-platform unit tests.
+#[cfg(test)]
 pub(crate) fn resolve_uninstall_install_dir(
     install_location: Option<&str>,
     display_icon: Option<&str>,
     uninstall_string: Option<&str>,
 ) -> ResolvedInstallDir {
+    resolve_uninstall_install_dir_with_probe(
+        install_location,
+        display_icon,
+        uninstall_string,
+        |_| PathProbeKind::Directory,
+    )
+}
+
+/// Resolves an installation directory in order:
+/// 1. `InstallLocation`
+/// 2. `DisplayIcon` (stripping quotes and `,0` / `,-1` icon index)
+/// 3. `UninstallString` (stripping quotes and CLI switches)
+///
+/// Validates non-broad-root/protected and non-following path type via `path_probe`.
+/// Never drops the caller's entry: returns [`ResolvedInstallDir::NotADirectory`] when pointing to
+/// a regular file, or [`ResolvedInstallDir::Unlocated`] when unresolved.
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_uninstall_install_dir_with_probe<F>(
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+    uninstall_string: Option<&str>,
+    path_probe: F,
+) -> ResolvedInstallDir
+where
+    F: Fn(&Path) -> PathProbeKind,
+{
+    let mut saw_regular_file = false;
+
     // Priority 1: Explicit InstallLocation.
     if let Some(raw_loc) = install_location {
         if let Some(dir) = clean_directory_value(raw_loc) {
-            return classify_resolved_dir(dir, false);
+            match classify_resolved_dir(dir, &path_probe) {
+                ResolvedInstallDir::NotADirectory => {
+                    saw_regular_file = true;
+                }
+                ResolvedInstallDir::Unlocated => {}
+                found => return found,
+            }
         }
     }
 
-    // Priority 2: Conservative parent derivation from DisplayIcon or UninstallString.
+    // Priority 2: Parent derivation from DisplayIcon, then UninstallString.
     for raw_exe in [display_icon, uninstall_string].into_iter().flatten() {
         let Some(exe_path) = extract_executable_path(raw_exe) else {
             continue;
@@ -810,10 +1321,21 @@ pub(crate) fn resolve_uninstall_install_dir(
         if SYSTEM_HELPER_EXECUTABLES.contains(&exe_name.as_str()) {
             continue;
         }
-        return classify_resolved_dir(parent, true);
+        match classify_resolved_dir(parent, &path_probe) {
+            ResolvedInstallDir::NotADirectory => {
+                saw_regular_file = true;
+                continue;
+            }
+            ResolvedInstallDir::Unlocated => continue,
+            found => return found,
+        }
     }
 
-    ResolvedInstallDir::Discarded
+    if saw_regular_file {
+        ResolvedInstallDir::NotADirectory
+    } else {
+        ResolvedInstallDir::Unlocated
+    }
 }
 
 /// Splits an executable path into `(parent_dir, lowercase_file_name)` using both `\` and `/`
@@ -832,25 +1354,47 @@ fn split_executable_parent_and_name(exe_path: &Path) -> Option<(PathBuf, String)
 }
 
 #[cfg(any(windows, test))]
-fn classify_resolved_dir(dir: PathBuf, _derived_from_exe: bool) -> ResolvedInstallDir {
-    // Preserve WindowsApps paths so they are explicitly surfaced as Blocked (UWP/MSIX) rather than silently dropped.
+fn classify_resolved_dir<F>(dir: PathBuf, path_probe: &F) -> ResolvedInstallDir
+where
+    F: Fn(&Path) -> PathProbeKind,
+{
     if path_contains_windowsapps(&dir) {
-        return ResolvedInstallDir::Clean(dir);
+        return ResolvedInstallDir::WindowsApps(dir);
     }
-    if is_common_container_path(&dir) || is_protected_system_path(&dir) {
-        return ResolvedInstallDir::Discarded;
+    if is_broad_or_protected_dir(&dir) {
+        return ResolvedInstallDir::Unlocated;
     }
-
-    // Check trailing helper/version subdirectories on BOTH InstallLocation and exe-derived paths.
+    match path_probe(&dir) {
+        PathProbeKind::Missing => return ResolvedInstallDir::Unlocated,
+        PathProbeKind::RegularFile => return ResolvedInstallDir::NotADirectory,
+        PathProbeKind::Directory | PathProbeKind::ReparsePoint => {}
+    }
     if has_ambiguous_trailing_subdirs(&dir) {
         return ResolvedInstallDir::AmbiguousSubdir(dir);
     }
-
     ResolvedInstallDir::Clean(dir)
+}
+
+/// Returns `true` for a single-level Steam game directory matching `...\steamapps\common\<Game>`,
+/// excluding `steamapps`, `steamapps\common`, and deeper subdirectories.
+pub(crate) fn is_steam_common_game_dir(path: &Path) -> bool {
+    let raw = strip_nt_and_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('/', r"\");
+    let segs: Vec<&str> = raw.split('\\').filter(|s| !s.trim().is_empty()).collect();
+    if segs.len() < 3 {
+        return false;
+    }
+    segs[segs.len() - 3].eq_ignore_ascii_case("steamapps")
+        && segs[segs.len() - 2].eq_ignore_ascii_case("common")
+        && !segs[segs.len() - 1].trim().is_empty()
 }
 
 #[cfg(any(windows, test))]
 fn has_ambiguous_trailing_subdirs(dir: &Path) -> bool {
+    if is_steam_common_game_dir(dir) {
+        return false;
+    }
     let raw = strip_nt_and_verbatim_prefix(dir)
         .to_string_lossy()
         .replace('/', r"\");
@@ -1171,13 +1715,84 @@ fn find_exact_source_record<'a>(
         .find(|rec| paths_equal(candidate, Path::new(&rec.source_path)))
 }
 
+/// Classifies a software directory or entry into orthogonal [`MigrationRiskLevel`] + reason.
+pub(crate) fn classify_migration_risk(
+    name: &str,
+    publisher: Option<&str>,
+    path: &Path,
+    has_service_binary: bool,
+    is_shared_dir: bool,
+) -> (MigrationRiskLevel, Option<String>) {
+    if let Some(reason) = match_high_risk_security_reason(name, publisher, path) {
+        return (MigrationRiskLevel::HighRisk, Some(reason));
+    }
+    if has_service_binary {
+        return (
+            MigrationRiskLevel::HighRisk,
+            Some("包含常驻 Windows 系统服务，强行迁移可能导致服务无法启动".to_string()),
+        );
+    }
+    if is_shared_dir {
+        return (
+            MigrationRiskLevel::HighRisk,
+            Some("多软件共享目录，整体迁移可能影响同目录下的其他程序".to_string()),
+        );
+    }
+
+    let name_l = name.to_ascii_lowercase();
+    let pub_l = publisher.unwrap_or_default().to_ascii_lowercase();
+    let path_l = strip_nt_and_verbatim_prefix(path)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let haystack = format!("{name_l} {pub_l} {path_l}");
+
+    if SHARED_RUNTIME_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
+        return (
+            MigrationRiskLevel::HighRisk,
+            Some("共享运行库或系统 SDK 组件，强行迁移可能导致依赖程序崩溃或无法更新".to_string()),
+        );
+    }
+    if contains_ascii_word(&name_l, "service")
+        || contains_ascii_word(&name_l, "services")
+        || HARDWARE_CONTROL_KEYWORDS
+            .iter()
+            .any(|kw| haystack.contains(kw))
+    {
+        return (
+            MigrationRiskLevel::HighRisk,
+            Some("硬件控制服务或控制台组件，强行迁移可能导致异常".to_string()),
+        );
+    }
+
+    if is_steam_common_game_dir(path) || path_l.contains("steamapps") || name_l.contains("steamapps") {
+        return (
+            MigrationRiskLevel::Caution,
+            Some("Steam 游戏建议优先使用 Steam 客户端自带的「移动安装文件夹」功能".to_string()),
+        );
+    }
+    if path_l.contains("epic games") || name_l.contains("epic games") {
+        return (
+            MigrationRiskLevel::Caution,
+            Some("Epic 游戏建议优先使用 Epic Games 启动器自带迁移方式".to_string()),
+        );
+    }
+    if CAUTION_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
+        return (
+            MigrationRiskLevel::Caution,
+            Some("包含命令行环境工具或后台更新器，迁移前请先退出相关进程".to_string()),
+        );
+    }
+
+    (MigrationRiskLevel::Safe, None)
+}
+
 fn match_high_risk_security_reason(
     name: &str,
     publisher: Option<&str>,
     path: &Path,
 ) -> Option<String> {
     if path_contains_windowsapps(path) {
-        return Some("UWP / MSIX 应用商店目录（WindowsApps），禁止迁移".to_string());
+        return Some("UWP / MSIX 应用商店目录（WindowsApps）".to_string());
     }
 
     let haystack = format!(
@@ -1194,13 +1809,15 @@ fn match_high_risk_security_reason(
             .iter()
             .any(|kw| contains_ascii_word(&haystack, kw))
     {
-        return Some("安全防护或杀毒软件目录，禁止迁移".to_string());
+        return Some("安全防护或杀毒软件具备自保护机制，强行迁移可能失效或引发蓝屏".to_string());
     }
     if ANTICHEAT_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
-        return Some("内核级反作弊组件目录，禁止迁移".to_string());
+        return Some("内核级反作弊组件，强行迁移可能导致游戏异常或系统故障".to_string());
     }
-    if DRIVER_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
-        return Some("系统硬件驱动或虚拟化组件，禁止迁移".to_string());
+    if DRIVER_KEYWORDS.iter().any(|kw| haystack.contains(kw))
+        || contains_ascii_word(&haystack, "driver")
+    {
+        return Some("显卡或硬件驱动组件，强行迁移可能导致驱动失效、花屏或蓝屏".to_string());
     }
     if is_sandboxed_chromium_browser(name, publisher, path) {
         return Some("浏览器本体依赖严格沙盒权限与自动更新，不建议直接迁移".to_string());
@@ -1370,24 +1987,283 @@ fn build_suggested_subpath(name: &str, source_path: &Path) -> String {
     } else {
         final_leaf
     };
-    format!(r"RepoSlim_Migrated\{folder}")
+    folder.to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn build_migration_target_path(
+    target_parent: &Path,
+    source_path: &Path,
+    fallback_name: &str,
+) -> PathBuf {
+    let leaf = build_suggested_subpath(fallback_name, source_path);
+    join_preserving_path_style(target_parent, &leaf)
+}
+
+#[cfg(any(windows, test))]
+fn risk_rank(level: MigrationRiskLevel) -> u8 {
+    match level {
+        MigrationRiskLevel::Safe => 0,
+        MigrationRiskLevel::Caution => 1,
+        MigrationRiskLevel::HighRisk => 2,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn source_priority(source: MigrationSource) -> u8 {
+    match source {
+        MigrationSource::RegistryHklm64 => 0,
+        MigrationSource::RegistryHklm32 => 1,
+        MigrationSource::RegistryHkcu => 2,
+        MigrationSource::UwpPackage => 3,
+        MigrationSource::Manual => 4,
+        MigrationSource::DevCacheSeed => 5,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn status_merge_priority(status: MigrationStatus) -> u8 {
+    match status {
+        MigrationStatus::Linked => 0,
+        MigrationStatus::HardBlocked => 1,
+        MigrationStatus::ExternalLink => 2,
+        MigrationStatus::UwpReadOnly => 3,
+        MigrationStatus::OtherDrive => 4,
+        MigrationStatus::Ready => 5,
+        MigrationStatus::Unlocated => 6,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn status_sort_rank(c: &MigrationCandidate) -> u8 {
+    match (c.status, c.risk_level) {
+        (MigrationStatus::Ready, MigrationRiskLevel::Safe) => 0,
+        (MigrationStatus::Ready, MigrationRiskLevel::Caution) => 1,
+        (MigrationStatus::Ready, MigrationRiskLevel::HighRisk) => 2,
+        (MigrationStatus::Linked, _) => 3,
+        (MigrationStatus::OtherDrive, _) => 4,
+        (MigrationStatus::ExternalLink, _) => 5,
+        (MigrationStatus::UwpReadOnly, _) => 6,
+        (MigrationStatus::Unlocated, _) => 7,
+        (MigrationStatus::HardBlocked, _) => 8,
+    }
 }
 
 #[cfg(any(windows, test))]
 fn sort_candidates(items: &mut [MigrationCandidate]) {
     items.sort_by(|a, b| {
-        let rank = |c: &MigrationCandidate| -> u8 {
-            match c.risk_level {
-                MigrationRiskLevel::Safe => 0,
-                MigrationRiskLevel::Caution => 1,
-                MigrationRiskLevel::Blocked => 2,
-            }
-        };
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-            .then_with(|| a.name.cmp(&b.name))
+        let size_a = a.size_bytes.max(a.estimated_size_bytes);
+        let size_b = b.size_bytes.max(b.estimated_size_bytes);
+        status_sort_rank(a)
+            .cmp(&status_sort_rank(b))
+            .then_with(|| size_b.cmp(&size_a))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
+}
+
+/// Parses a raw UWP/MSIX package entry into a read-only [`MigrationCandidate`].
+#[cfg(any(windows, test))]
+pub(crate) fn parse_uwp_package_entry(raw: &RawUwpEntry) -> MigrationCandidate {
+    let parts: Vec<&str> = raw.package_full_name.split('_').collect();
+    let pkg_name = parts.first().copied().unwrap_or(&raw.package_full_name);
+    let display_version = parts
+        .get(1)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| (*v).to_string());
+
+    let raw_display = raw.display_name.as_deref().map(str::trim).unwrap_or("");
+    let is_resource_ref = raw_display.is_empty()
+        || raw_display.starts_with("@{")
+        || raw_display.to_ascii_lowercase().contains("ms-resource:");
+
+    let name = if is_resource_ref {
+        clean_uwp_package_name(pkg_name)
+    } else {
+        raw_display.to_string()
+    };
+
+    let pkg_lower = pkg_name.to_ascii_lowercase();
+    let is_framework = [
+        "microsoft.vclibs",
+        "microsoft.net.native",
+        "microsoft.ui.xaml",
+        "microsoft.windowsappruntime",
+        "microsoft.services.store",
+        "microsoft.directx",
+        "microsoft.advertising",
+        "microsoft.winjs",
+    ]
+    .iter()
+    .any(|prefix| pkg_lower.starts_with(prefix))
+        || pkg_lower.ends_with(".framework");
+
+    let display_path = raw
+        .package_root_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clean_display_path(Path::new(s)))
+        .unwrap_or_default();
+    let drive_letter = if display_path.is_empty() {
+        None
+    } else {
+        extract_windows_drive_letter(&display_path)
+    };
+    let id_key = if display_path.is_empty() {
+        format!("uwp:{}", raw.package_full_name.to_ascii_lowercase())
+    } else {
+        display_path.clone()
+    };
+
+    MigrationCandidate {
+        id: build_candidate_id(MigrationCategory::UserApp, &id_key),
+        name,
+        category: MigrationCategory::UserApp,
+        source: MigrationSource::UwpPackage,
+        status: MigrationStatus::UwpReadOnly,
+        source_path: display_path,
+        size_bytes: 0,
+        estimated_size_bytes: 0,
+        risk_level: MigrationRiskLevel::Safe,
+        risk_reason: None,
+        publisher: raw
+            .publisher
+            .clone()
+            .filter(|s| !s.trim().is_empty() && !s.starts_with("CN=")),
+        display_version,
+        drive_letter,
+        is_system_component: is_framework,
+        requires_admin: false,
+        already_migrated: false,
+        block_reason: Some("商店应用（仅查看），不支持通过目录联接迁移".to_string()),
+        warning_note: Some("请在 Windows「设置 → 应用 → 已安装的应用」中移动此商店应用".to_string()),
+        suggested_target_subpath: build_suggested_subpath(pkg_name, Path::new(pkg_name)),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn clean_uwp_package_name(pkg_name: &str) -> String {
+    let trimmed = pkg_name.trim();
+    for prefix in [
+        "Microsoft.Windows.",
+        "Microsoft.",
+        "CanonicalGroupLimited.",
+        "AppleInc.",
+    ] {
+        if let Some(rest) = trimmed
+            .len()
+            .checked_sub(prefix.len())
+            .and_then(|_| trimmed.get(..prefix.len()))
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &trimmed[prefix.len()..])
+        {
+            if !rest.is_empty() {
+                return rest.replace('.', " ");
+            }
+        }
+    }
+    trimmed.replace('.', " ")
+}
+
+/// Deduplicates and merges candidates from registry hives, UWP packages, and seed lists.
+/// System components / patches (`is_system_component == true`) are strictly isolated from normal
+/// software entries so a hotfix sharing the same install path never hijacks a normal app's name.
+#[cfg(any(windows, test))]
+pub(crate) fn merge_and_dedup_candidates(
+    candidates: Vec<MigrationCandidate>,
+) -> Vec<MigrationCandidate> {
+    let mut by_path: HashMap<(bool, String), MigrationCandidate> = HashMap::new();
+    let mut by_unlocated_key: HashMap<(bool, String), MigrationCandidate> = HashMap::new();
+
+    for cand in candidates {
+        let trimmed_path = cand.source_path.trim();
+        if trimmed_path.is_empty() {
+            let key = (
+                cand.is_system_component,
+                format!(
+                    "{}|{}",
+                    normalize_app_token(&cand.name),
+                    cand.display_version
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                ),
+            );
+            by_unlocated_key
+                .entry(key)
+                .and_modify(|existing| merge_candidate_into(existing, &cand))
+                .or_insert(cand);
+        } else {
+            let key = (
+                cand.is_system_component,
+                normalize_comparable_path(Path::new(trimmed_path)),
+            );
+            by_path
+                .entry(key)
+                .and_modify(|existing| merge_candidate_into(existing, &cand))
+                .or_insert(cand);
+        }
+    }
+
+    let mut out: Vec<MigrationCandidate> = by_path
+        .into_values()
+        .chain(by_unlocated_key.into_values())
+        .collect();
+    sort_candidates(&mut out);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn merge_candidate_into(dst: &mut MigrationCandidate, src: &MigrationCandidate) {
+    // Prefer Registry source over seed for metadata completeness.
+    let src_is_better_source = source_priority(src.source) < source_priority(dst.source);
+    if src_is_better_source {
+        dst.source = src.source;
+        if !src.name.trim().is_empty() {
+            dst.name = src.name.clone();
+        }
+    } else if dst.name.trim().is_empty() && !src.name.trim().is_empty() {
+        dst.name = src.name.clone();
+    } else if dst.name.contains(" (") && !src.name.contains(" (") && !src.name.trim().is_empty() {
+        // Keep clean registry name over verbose seed label if both exist.
+        dst.name = src.name.clone();
+    }
+
+    if dst.publisher.is_none() && src.publisher.is_some() {
+        dst.publisher = src.publisher.clone();
+    }
+    if dst.display_version.is_none() && src.display_version.is_some() {
+        dst.display_version = src.display_version.clone();
+    }
+    if dst.drive_letter.is_none() && src.drive_letter.is_some() {
+        dst.drive_letter = src.drive_letter.clone();
+    }
+    if dst.warning_note.is_none() && src.warning_note.is_some() {
+        dst.warning_note = src.warning_note.clone();
+    }
+
+    dst.estimated_size_bytes = dst.estimated_size_bytes.max(src.estimated_size_bytes);
+    dst.size_bytes = dst.size_bytes.max(src.size_bytes);
+    dst.requires_admin = dst.requires_admin || src.requires_admin;
+    dst.already_migrated = dst.already_migrated || src.already_migrated;
+    dst.is_system_component = dst.is_system_component && src.is_system_component;
+
+    if risk_rank(src.risk_level) > risk_rank(dst.risk_level) {
+        dst.risk_level = src.risk_level;
+        dst.risk_reason = src.risk_reason.clone();
+    } else if dst.risk_reason.is_none() && src.risk_reason.is_some() {
+        dst.risk_reason = src.risk_reason.clone();
+    }
+
+    if status_merge_priority(src.status) < status_merge_priority(dst.status) {
+        dst.status = src.status;
+        if src.block_reason.is_some() {
+            dst.block_reason = src.block_reason.clone();
+        }
+    } else if dst.block_reason.is_none() && src.block_reason.is_some() {
+        dst.block_reason = src.block_reason.clone();
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1399,7 +2275,103 @@ struct CandidateSeed {
     warning_note: Option<String>,
 }
 
-#[cfg(any(windows, test))]
+/// Fast metadata-only seed materialization (no recursive directory size crawl).
+#[cfg(windows)]
+fn materialize_seeds_fast(
+    seeds: Vec<CandidateSeed>,
+    ledger: &[MigrationRecord],
+    service_paths: &[PathBuf],
+    app_data_dir: &Path,
+    sys_drive: &str,
+) -> Vec<MigrationCandidate> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for seed in seeds {
+        if is_common_container_path(&seed.path)
+            || is_protected_system_path(&seed.path)
+            || is_self_or_appdata_overlap(&seed.path, app_data_dir)
+        {
+            continue;
+        }
+        let key = normalize_comparable_path(&seed.path);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        let fs_path = to_fs_path(&seed.path);
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            continue;
+        };
+        let is_reparse = is_symlink_or_reparse(&meta);
+        if !meta.is_dir() && !is_reparse {
+            continue;
+        }
+
+        let (already_migrated, ledger_block) = check_ledger_conflict(&seed.path, ledger);
+        let requires_admin = path_requires_admin(&seed.path);
+        let display_path = clean_display_path(&seed.path);
+        let drive_letter = extract_windows_drive_letter(&display_path);
+        let is_other_drive = drive_letter
+            .as_deref()
+            .is_some_and(|d| !d.eq_ignore_ascii_case(sys_drive));
+
+        let has_service = has_service_binary_inside(&seed.path, service_paths);
+        let (mut risk_level, mut risk_reason) =
+            classify_migration_risk(&seed.name, None, &seed.path, has_service, false);
+        if risk_rank(seed.default_risk) > risk_rank(risk_level) {
+            risk_level = seed.default_risk;
+            if risk_reason.is_none() {
+                risk_reason = seed.warning_note.clone();
+            }
+        }
+
+        let (status, size_bytes, block_reason) = if already_migrated {
+            let bytes = find_exact_source_record(&seed.path, ledger)
+                .map(|r| r.total_bytes)
+                .unwrap_or(0);
+            (MigrationStatus::Linked, bytes, None)
+        } else if is_reparse {
+            (
+                MigrationStatus::ExternalLink,
+                0,
+                Some(EXTERNAL_LINK_BLOCK_REASON.to_string()),
+            )
+        } else if let Some(reason) = ledger_block {
+            (MigrationStatus::HardBlocked, 0, Some(reason))
+        } else if is_other_drive {
+            (MigrationStatus::OtherDrive, 0, None)
+        } else {
+            (MigrationStatus::Ready, 0, None)
+        };
+
+        out.push(MigrationCandidate {
+            id: build_candidate_id(seed.category, &display_path),
+            name: seed.name.clone(),
+            category: seed.category,
+            source: MigrationSource::DevCacheSeed,
+            status,
+            source_path: display_path,
+            size_bytes,
+            estimated_size_bytes: size_bytes,
+            risk_level,
+            risk_reason,
+            publisher: None,
+            display_version: None,
+            drive_letter,
+            is_system_component: false,
+            requires_admin,
+            already_migrated,
+            block_reason,
+            warning_note: seed.warning_note,
+            suggested_target_subpath: build_suggested_subpath(&seed.name, &seed.path),
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
 fn materialize_seeds(
     seeds: Vec<CandidateSeed>,
     ledger: &[MigrationRecord],
@@ -1423,7 +2395,7 @@ fn materialize_seeds(
     }
 
     let mut out: Vec<MigrationCandidate> = deduped
-        .into_par_iter()
+        .into_iter()
         .filter_map(|seed| {
             let fs_path = to_fs_path(&seed.path);
             let meta = fs::symlink_metadata(&fs_path).ok()?;
@@ -1435,17 +2407,26 @@ fn materialize_seeds(
             let (already_migrated, ledger_block) = check_ledger_conflict(&seed.path, ledger);
             let requires_admin = path_requires_admin(&seed.path);
             let display_path = clean_display_path(&seed.path);
+            let drive_letter = extract_windows_drive_letter(&display_path);
 
-            let (size_bytes, risk_level, block_reason) = if already_migrated {
+            let (size_bytes, status, risk_level, risk_reason, block_reason) = if already_migrated {
                 let bytes = find_exact_source_record(&seed.path, ledger)
                     .map(|r| r.total_bytes)
                     .unwrap_or(0);
-                (bytes, MigrationRiskLevel::Safe, None)
+                (
+                    bytes,
+                    MigrationStatus::Linked,
+                    MigrationRiskLevel::Safe,
+                    None,
+                    None,
+                )
             } else if is_reparse {
                 (
                     0,
-                    MigrationRiskLevel::Blocked,
-                    Some("该目录已是符号链接或 NTFS Junction，禁止重复迁移".to_string()),
+                    MigrationStatus::ExternalLink,
+                    MigrationRiskLevel::Safe,
+                    None,
+                    Some(EXTERNAL_LINK_BLOCK_REASON.to_string()),
                 )
             } else {
                 let size = compute_dir_size_readonly(&fs_path);
@@ -1453,19 +2434,24 @@ fn materialize_seeds(
                     return None;
                 }
                 if let Some(reason) = ledger_block {
-                    (size, MigrationRiskLevel::Blocked, Some(reason))
-                } else if has_service_binary_inside(&seed.path, service_paths) {
                     (
                         size,
-                        MigrationRiskLevel::Blocked,
-                        Some("包含常驻系统服务，禁止迁移".to_string()),
+                        MigrationStatus::HardBlocked,
+                        MigrationRiskLevel::HighRisk,
+                        Some(reason.clone()),
+                        Some(reason),
                     )
-                } else if let Some(sec_reason) =
-                    match_high_risk_security_reason(&seed.name, None, &seed.path)
-                {
-                    (size, MigrationRiskLevel::Blocked, Some(sec_reason))
                 } else {
-                    (size, seed.default_risk, None)
+                    let has_service = has_service_binary_inside(&seed.path, service_paths);
+                    let (mut risk, mut reason) =
+                        classify_migration_risk(&seed.name, None, &seed.path, has_service, false);
+                    if risk_rank(seed.default_risk) > risk_rank(risk) {
+                        risk = seed.default_risk;
+                        if reason.is_none() {
+                            reason = seed.warning_note.clone();
+                        }
+                    }
+                    (size, MigrationStatus::Ready, risk, reason, None)
                 }
             };
 
@@ -1473,9 +2459,17 @@ fn materialize_seeds(
                 id: build_candidate_id(seed.category, &display_path),
                 name: seed.name.clone(),
                 category: seed.category,
+                source: MigrationSource::DevCacheSeed,
+                status,
                 source_path: display_path,
                 size_bytes,
+                estimated_size_bytes: size_bytes,
                 risk_level,
+                risk_reason,
+                publisher: None,
+                display_version: None,
+                drive_letter,
+                is_system_component: false,
                 requires_admin,
                 already_migrated,
                 block_reason,
@@ -1553,7 +2547,7 @@ mod windows_platform {
 
     use super::{
         expand_wechat_save_path, extract_executable_path, CandidateSeed, DriveInfo,
-        MigrationCategory, MigrationRiskLevel, RawUninstallEntry,
+        MigrationCategory, MigrationRiskLevel, MigrationSource, RawUninstallEntry, RawUwpEntry,
     };
 
     const DRIVE_FIXED: u32 = 3;
@@ -2074,51 +3068,99 @@ mod windows_platform {
     }
 
     pub(super) fn read_uninstall_registry_entries() -> Vec<RawUninstallEntry> {
-        let hives: &[(HKEY, &str, u32)] = &[
+        let hives: &[(HKEY, &str, u32, MigrationSource)] = &[
             (
                 HKEY_LOCAL_MACHINE,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
                 KEY_READ | KEY_WOW64_64KEY,
+                MigrationSource::RegistryHklm64,
             ),
             (
                 HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
                 KEY_READ | KEY_WOW64_32KEY,
+                MigrationSource::RegistryHklm32,
             ),
             (
                 HKEY_CURRENT_USER,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
                 KEY_READ,
+                MigrationSource::RegistryHkcu,
             ),
         ];
 
         let mut entries = Vec::new();
-        for &(root, subkey, access) in hives {
+        let mut _skipped_subkeys = 0usize;
+        for &(root, subkey, access, source) in hives {
             let Some(parent_key) = open_reg_key(root, subkey, access) else {
+                _skipped_subkeys = _skipped_subkeys.saturating_add(1);
                 continue;
             };
             for child_name in enum_subkey_names(parent_key.0) {
                 let Some(child_key) = open_reg_key(parent_key.0, &child_name, access) else {
+                    _skipped_subkeys = _skipped_subkeys.saturating_add(1);
                     continue;
                 };
                 let Some(display_name) = query_reg_string(child_key.0, "DisplayName") else {
                     continue;
                 };
+                let display_version = query_reg_string(child_key.0, "DisplayVersion");
                 let publisher = query_reg_string(child_key.0, "Publisher");
                 let install_location = query_reg_string(child_key.0, "InstallLocation");
                 let display_icon = query_reg_string(child_key.0, "DisplayIcon");
                 let uninstall_string = query_reg_string(child_key.0, "UninstallString");
+                let estimated_size_bytes = query_reg_dword(child_key.0, "EstimatedSize")
+                    .map(|kb| (kb as u64).saturating_mul(1024))
+                    .unwrap_or(0);
                 let system_component = query_reg_dword(child_key.0, "SystemComponent") == Some(1);
+                let parent_key_name = query_reg_string(child_key.0, "ParentKeyName");
+                let release_type = query_reg_string(child_key.0, "ReleaseType");
 
                 entries.push(RawUninstallEntry {
+                    source,
                     display_name,
+                    display_version,
                     publisher,
                     install_location,
                     display_icon,
                     uninstall_string,
+                    estimated_size_bytes,
                     system_component,
+                    parent_key_name,
+                    release_type,
                 });
             }
+        }
+
+        entries
+    }
+
+    pub(super) fn read_uwp_repository_entries() -> Vec<RawUwpEntry> {
+        let mut entries = Vec::new();
+        let mut _skipped_subkeys = 0usize;
+        let Some(packages_key) = open_reg_key(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+            KEY_READ,
+        ) else {
+            return entries;
+        };
+
+        for package_full_name in enum_subkey_names(packages_key.0) {
+            let Some(pkg_key) = open_reg_key(packages_key.0, &package_full_name, KEY_READ) else {
+                _skipped_subkeys = _skipped_subkeys.saturating_add(1);
+                continue;
+            };
+            let display_name = query_reg_string(pkg_key.0, "DisplayName");
+            let package_root_folder = query_reg_string(pkg_key.0, "PackageRootFolder");
+            let publisher = query_reg_string(pkg_key.0, "Publisher");
+
+            entries.push(RawUwpEntry {
+                package_full_name,
+                display_name,
+                publisher,
+                package_root_folder,
+            });
         }
 
         entries
@@ -2167,6 +3209,29 @@ mod tests {
         }
     }
 
+    fn make_entry(
+        display_name: &str,
+        publisher: Option<&str>,
+        install_location: Option<&str>,
+        display_icon: Option<&str>,
+        uninstall_string: Option<&str>,
+        system_component: bool,
+    ) -> RawUninstallEntry {
+        RawUninstallEntry {
+            source: MigrationSource::RegistryHklm64,
+            display_name: display_name.to_string(),
+            display_version: None,
+            publisher: publisher.map(str::to_string),
+            install_location: install_location.map(str::to_string),
+            display_icon: display_icon.map(str::to_string),
+            uninstall_string: uninstall_string.map(str::to_string),
+            estimated_size_bytes: 0,
+            system_component,
+            parent_key_name: None,
+            release_type: None,
+        }
+    }
+
     #[test]
     fn rejects_ambiguous_subdirs_derived_from_display_icon_or_uninstall_string() {
         let bin_res = resolve_uninstall_install_dir(
@@ -2190,145 +3255,151 @@ mod tests {
         );
 
         let evaluated = evaluate_uninstall_entries(
-            vec![RawUninstallEntry {
-                display_name: "AmbiguousTool".to_string(),
-                publisher: Some("Acme".to_string()),
-                install_location: None,
-                display_icon: Some(r"C:\Program Files\AmbiguousTool\bin\tool.exe,0".to_string()),
-                uninstall_string: None,
-                system_component: false,
-            }],
+            vec![make_entry(
+                "AmbiguousTool",
+                Some("Acme"),
+                None,
+                Some(r"C:\Program Files\AmbiguousTool\bin\tool.exe,0"),
+                None,
+                false,
+            )],
             &[],
             &[],
         );
         assert_eq!(evaluated.len(), 1);
-        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::HighRisk);
         assert!(
             evaluated[0]
-                .block_reason
+                .risk_reason
                 .as_deref()
                 .unwrap_or_default()
                 .contains("目录结构不明确"),
             "unexpected reason: {:?}",
-            evaluated[0].block_reason
+            evaluated[0].risk_reason
         );
 
-        // Common container path must be discarded completely.
+        // Common container path must become Unlocated (never silently dropped).
         let container_res = resolve_uninstall_install_dir(Some(r"C:\Program Files"), None, None);
-        assert_eq!(container_res, ResolvedInstallDir::Discarded);
+        assert_eq!(container_res, ResolvedInstallDir::Unlocated);
     }
 
     #[test]
     fn blocks_multi_app_shared_directory_collision() {
         let entries = vec![
-            RawUninstallEntry {
-                display_name: "Alpha Studio".to_string(),
-                publisher: Some("Alpha Corp".to_string()),
-                install_location: Some(r"C:\Program Files\SharedSuite".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Beta Toolkit".to_string(),
-                publisher: Some("Beta LLC".to_string()),
-                install_location: Some(r"C:\Program Files\SharedSuite\".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
+            make_entry(
+                "Alpha Studio",
+                Some("Alpha Corp"),
+                Some(r"C:\Program Files\SharedSuite"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Beta Toolkit",
+                Some("Beta LLC"),
+                Some(r"C:\Program Files\SharedSuite\"),
+                None,
+                None,
+                false,
+            ),
         ];
 
         let evaluated = evaluate_uninstall_entries(entries, &[], &[]);
         assert_eq!(evaluated.len(), 1);
-        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::HighRisk);
         assert!(
             evaluated[0]
-                .block_reason
+                .risk_reason
                 .as_deref()
                 .unwrap_or_default()
                 .contains("多软件共享目录"),
             "expected shared directory conflict reason, got {:?}",
-            evaluated[0].block_reason
+            evaluated[0].risk_reason
         );
     }
 
     #[test]
     fn blocks_apps_containing_registered_windows_service_binaries() {
-        let entries = vec![RawUninstallEntry {
-            display_name: "MyDbServer".to_string(),
-            publisher: Some("DbVendor".to_string()),
-            install_location: Some(r"C:\Program Files\MyDbServer".to_string()),
-            display_icon: None,
-            uninstall_string: None,
-            system_component: false,
-        }];
+        let entries = vec![make_entry(
+            "MyDbServer",
+            Some("DbVendor"),
+            Some(r"C:\Program Files\MyDbServer"),
+            None,
+            None,
+            false,
+        )];
         let service_paths = vec![PathBuf::from(
             r"C:\Program Files\MyDbServer\bin\dbservice.exe",
         )];
 
         let evaluated = evaluate_uninstall_entries(entries, &service_paths, &[]);
         assert_eq!(evaluated.len(), 1);
-        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::HighRisk);
         assert!(
             evaluated[0]
-                .block_reason
+                .risk_reason
                 .as_deref()
                 .unwrap_or_default()
-                .contains("常驻系统服务"),
-            "expected service block reason, got {:?}",
-            evaluated[0].block_reason
+                .contains("常驻 Windows 系统服务"),
+            "expected service risk reason, got {:?}",
+            evaluated[0].risk_reason
         );
     }
 
     #[test]
     fn blocks_uwp_system_components_antivirus_and_anticheat() {
         let entries = vec![
-            RawUninstallEntry {
-                display_name: "Store App".to_string(),
-                publisher: Some("Microsoft".to_string()),
-                install_location: Some(r"C:\Program Files\WindowsApps\Contoso.App_1.0".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Core Component".to_string(),
-                publisher: Some("Microsoft".to_string()),
-                install_location: Some(r"C:\Program Files\CoreComponent".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: true,
-            },
-            RawUninstallEntry {
-                display_name: "Huorong Internet Security".to_string(),
-                publisher: Some("Huorong".to_string()),
-                install_location: Some(r"C:\Program Files\Huorong\Sysdiag".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Riot Vanguard".to_string(),
-                publisher: Some("Riot Games".to_string()),
-                install_location: Some(r"C:\Program Files\Riot Vanguard".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
+            make_entry(
+                "Store App",
+                Some("Microsoft"),
+                Some(r"C:\Program Files\WindowsApps\Contoso.App_1.0"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Core Component",
+                Some("Microsoft"),
+                Some(r"C:\Program Files\CoreComponent"),
+                None,
+                None,
+                true,
+            ),
+            make_entry(
+                "Huorong Internet Security",
+                Some("Huorong"),
+                Some(r"C:\Program Files\Huorong\Sysdiag"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Riot Vanguard",
+                Some("Riot Games"),
+                Some(r"C:\Program Files\Riot Vanguard"),
+                None,
+                None,
+                false,
+            ),
         ];
 
         let evaluated = evaluate_uninstall_entries(entries, &[], &[]);
         assert_eq!(evaluated.len(), 4);
-        for item in &evaluated {
-            assert_eq!(
-                item.risk_level,
-                MigrationRiskLevel::Blocked,
-                "expected {} to be Blocked",
-                item.name
-            );
-            assert!(item.block_reason.is_some());
-        }
+
+        let store = evaluated.iter().find(|i| i.name == "Store App").unwrap();
+        assert_eq!(store.status, MigrationStatus::UwpReadOnly);
+
+        let sys_comp = evaluated.iter().find(|i| i.name == "Core Component").unwrap();
+        assert!(sys_comp.is_system_component);
+
+        let huorong = evaluated
+            .iter()
+            .find(|i| i.name == "Huorong Internet Security")
+            .unwrap();
+        assert_eq!(huorong.risk_level, MigrationRiskLevel::HighRisk);
+
+        let vanguard = evaluated.iter().find(|i| i.name == "Riot Vanguard").unwrap();
+        assert_eq!(vanguard.risk_level, MigrationRiskLevel::HighRisk);
     }
 
     #[test]
@@ -2395,42 +3466,38 @@ mod tests {
     #[test]
     fn blocks_sandboxed_chromium_browsers_chrome_and_edge() {
         let entries = vec![
-            RawUninstallEntry {
-                display_name: "Google Chrome".to_string(),
-                publisher: Some("Google LLC".to_string()),
-                install_location: Some(r"C:\Program Files\Google\Chrome\Application".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Microsoft Edge".to_string(),
-                publisher: Some("Microsoft Corporation".to_string()),
-                install_location: Some(
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application".to_string(),
-                ),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Brave".to_string(),
-                publisher: Some("Brave Software Inc".to_string()),
-                install_location: Some(
-                    r"C:\Program Files\BraveSoftware\Brave-Browser\Application".to_string(),
-                ),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Opera Stable 112.0".to_string(),
-                publisher: Some("Opera Software".to_string()),
-                install_location: Some(r"C:\Program Files\Opera".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
+            make_entry(
+                "Google Chrome",
+                Some("Google LLC"),
+                Some(r"C:\Program Files\Google\Chrome\Application"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Microsoft Edge",
+                Some("Microsoft Corporation"),
+                Some(r"C:\Program Files (x86)\Microsoft\Edge\Application"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Brave",
+                Some("Brave Software Inc"),
+                Some(r"C:\Program Files\BraveSoftware\Brave-Browser\Application"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Opera Stable 112.0",
+                Some("Opera Software"),
+                Some(r"C:\Program Files\Opera"),
+                None,
+                None,
+                false,
+            ),
         ];
 
         let evaluated = evaluate_uninstall_entries(entries, &[], &[]);
@@ -2438,18 +3505,18 @@ mod tests {
         for item in &evaluated {
             assert_eq!(
                 item.risk_level,
-                MigrationRiskLevel::Blocked,
-                "expected browser {} to be Blocked",
+                MigrationRiskLevel::HighRisk,
+                "expected browser {} to be HighRisk",
                 item.name
             );
             assert!(
-                item.block_reason
+                item.risk_reason
                     .as_deref()
                     .unwrap_or_default()
                     .contains("浏览器本体依赖严格沙盒权限与自动更新"),
-                "unexpected block reason for {}: {:?}",
+                "unexpected risk reason for {}: {:?}",
                 item.name,
-                item.block_reason
+                item.risk_reason
             );
         }
     }
@@ -2548,20 +3615,20 @@ mod tests {
             .iter()
             .find(|c| c.name == "MyServiceApp")
             .expect("service app candidate expected");
-        assert_eq!(svc_cand.risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(svc_cand.risk_level, MigrationRiskLevel::HighRisk);
         assert!(svc_cand
-            .block_reason
+            .risk_reason
             .as_deref()
             .unwrap_or_default()
-            .contains("常驻系统服务"));
+            .contains("常驻 Windows 系统服务"));
 
         let av_cand = results
             .iter()
             .find(|c| c.name == "ESET Security")
             .expect("AV candidate expected");
-        assert_eq!(av_cand.risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(av_cand.risk_level, MigrationRiskLevel::HighRisk);
         assert!(av_cand
-            .block_reason
+            .risk_reason
             .as_deref()
             .unwrap_or_default()
             .contains("杀毒软件"));
@@ -2569,59 +3636,59 @@ mod tests {
 
     #[test]
     fn evaluates_mixed_ambiguous_group_parent_child_shared_conflict_and_exe_parsing() {
-        // 1. Mixed group (one Clean via InstallLocation + one Ambiguous via DisplayIcon) -> Blocked.
+        // 1. Mixed group (one Clean via InstallLocation + one Ambiguous via DisplayIcon) -> HighRisk.
         let mixed = vec![
-            RawUninstallEntry {
-                display_name: "SameApp".to_string(),
-                publisher: Some("Vendor".to_string()),
-                install_location: Some(r"C:\Program Files\SameApp\bin".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "SameApp".to_string(),
-                publisher: Some("Vendor".to_string()),
-                install_location: None,
-                display_icon: Some(r"C:\Program Files\SameApp\bin\same.exe,0".to_string()),
-                uninstall_string: None,
-                system_component: false,
-            },
+            make_entry(
+                "SameApp",
+                Some("Vendor"),
+                Some(r"C:\Program Files\SameApp\bin"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "SameApp",
+                Some("Vendor"),
+                None,
+                Some(r"C:\Program Files\SameApp\bin\same.exe,0"),
+                None,
+                false,
+            ),
         ];
         let eval_mixed = evaluate_uninstall_entries(mixed, &[], &[]);
         assert_eq!(eval_mixed.len(), 1);
-        assert_eq!(eval_mixed[0].risk_level, MigrationRiskLevel::Blocked);
+        assert_eq!(eval_mixed[0].risk_level, MigrationRiskLevel::HighRisk);
         assert!(eval_mixed[0]
-            .block_reason
+            .risk_reason
             .as_deref()
             .unwrap_or_default()
             .contains("目录结构不明确"));
 
         // 2. Parent-child distinct apps conflict (e.g. VendorSuite and VendorSuite\SubTool).
         let parent_child = vec![
-            RawUninstallEntry {
-                display_name: "Alpha Suite".to_string(),
-                publisher: Some("Alpha Corp".to_string()),
-                install_location: Some(r"C:\Program Files\SharedParent".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
-            RawUninstallEntry {
-                display_name: "Beta Plugin".to_string(),
-                publisher: Some("Beta LLC".to_string()),
-                install_location: Some(r"C:\Program Files\SharedParent\BetaPlugin".to_string()),
-                display_icon: None,
-                uninstall_string: None,
-                system_component: false,
-            },
+            make_entry(
+                "Alpha Suite",
+                Some("Alpha Corp"),
+                Some(r"C:\Program Files\SharedParent"),
+                None,
+                None,
+                false,
+            ),
+            make_entry(
+                "Beta Plugin",
+                Some("Beta LLC"),
+                Some(r"C:\Program Files\SharedParent\BetaPlugin"),
+                None,
+                None,
+                false,
+            ),
         ];
         let eval_pc = evaluate_uninstall_entries(parent_child, &[], &[]);
         assert_eq!(eval_pc.len(), 2);
         for item in &eval_pc {
-            assert_eq!(item.risk_level, MigrationRiskLevel::Blocked);
+            assert_eq!(item.risk_level, MigrationRiskLevel::HighRisk);
             assert!(item
-                .block_reason
+                .risk_reason
                 .as_deref()
                 .unwrap_or_default()
                 .contains("多软件共享目录"));
@@ -2663,5 +3730,363 @@ mod tests {
             ),
             ResolvedInstallDir::Clean(_)
         ));
+    }
+
+    #[test]
+    fn resolves_fallback_paths_and_retains_unlocated_and_system_components() {
+        // DisplayIcon with quotes and icon index ,0
+        assert_eq!(
+            resolve_uninstall_install_dir(
+                None,
+                Some(r#""C:\Tools\Motrix\Motrix.exe",0"#),
+                None
+            ),
+            ResolvedInstallDir::Clean(PathBuf::from(r"C:\Tools\Motrix"))
+        );
+        // UninstallString with CLI switches
+        assert_eq!(
+            resolve_uninstall_install_dir(
+                None,
+                None,
+                Some(r#""C:\Apps\Telegram\unins000.exe" /S /uninstall"#)
+            ),
+            ResolvedInstallDir::Clean(PathBuf::from(r"C:\Apps\Telegram"))
+        );
+        // Broad root or missing directory -> Unlocated, NOT discarded
+        let mut patch = make_entry(
+            "KB5001234",
+            Some("Microsoft"),
+            Some(r"C:\Windows\System32"),
+            None,
+            None,
+            false,
+        );
+        patch.parent_key_name = Some("Windows".to_string());
+        patch.release_type = Some("Security Update".to_string());
+        let evaluated = evaluate_uninstall_entries(vec![patch], &[], &[]);
+        assert_eq!(evaluated.len(), 1);
+        assert_eq!(evaluated[0].status, MigrationStatus::Unlocated);
+        assert!(evaluated[0].is_system_component);
+    }
+
+    #[test]
+    fn classifies_risk_levels_accurately() {
+        for (name, publisher, path) in [
+            ("NVIDIA Graphics Driver", Some("NVIDIA Corporation"), r"C:\Program Files\NVIDIA Corporation\Display"),
+            ("360安全卫士", Some("360"), r"C:\Program Files (x86)\360\360Safe"),
+            ("Microsoft .NET Runtime 8.0", Some("Microsoft"), r"C:\Program Files\dotnet"),
+            ("Epic Online Services", Some("Epic Games"), r"C:\Program Files (x86)\Epic Games\Epic Online Services"),
+        ] {
+            let (risk, reason) = classify_migration_risk(name, publisher, Path::new(path), false, false);
+            assert_eq!(risk, MigrationRiskLevel::HighRisk, "expected HighRisk for {name}");
+            assert!(reason.is_some());
+        }
+
+        let (steam_risk, steam_reason) = classify_migration_risk(
+            "Counter-Strike 2",
+            Some("Valve"),
+            Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike 2"),
+            false,
+            false,
+        );
+        assert_eq!(steam_risk, MigrationRiskLevel::Caution);
+        assert!(steam_reason.unwrap_or_default().contains("Steam"));
+
+        for (name, path) in [
+            ("微信", r"C:\Users\Alice\Documents\WeChat Files"),
+            ("Motrix", r"C:\Users\Alice\AppData\Local\Programs\Motrix"),
+        ] {
+            let (risk, reason) = classify_migration_risk(name, None, Path::new(path), false, false);
+            assert_eq!(risk, MigrationRiskLevel::Safe, "expected Safe for {name}");
+            assert!(reason.is_none());
+        }
+    }
+
+    #[test]
+    fn merges_and_deduplicates_registry_and_seed_entries() {
+        let seed = MigrationCandidate {
+            id: "seed-1".to_string(),
+            name: "Motrix (seed)".to_string(),
+            category: MigrationCategory::UserApp,
+            source: MigrationSource::DevCacheSeed,
+            status: MigrationStatus::Ready,
+            source_path: r"C:\Users\Alice\AppData\Local\Programs\Motrix".to_string(),
+            size_bytes: 0,
+            estimated_size_bytes: 0,
+            risk_level: MigrationRiskLevel::Safe,
+            risk_reason: None,
+            publisher: None,
+            display_version: None,
+            drive_letter: Some("C".to_string()),
+            is_system_component: false,
+            requires_admin: false,
+            already_migrated: false,
+            block_reason: None,
+            warning_note: Some("退出后迁移".to_string()),
+            suggested_target_subpath: r"RepoSlim_Migrated\Motrix".to_string(),
+        };
+        let reg = MigrationCandidate {
+            id: "reg-1".to_string(),
+            name: "Motrix".to_string(),
+            category: MigrationCategory::UserApp,
+            source: MigrationSource::RegistryHkcu,
+            status: MigrationStatus::Ready,
+            source_path: r"c:\users\alice\appdata\local\programs\motrix\".to_string(),
+            size_bytes: 200 * 1024 * 1024,
+            estimated_size_bytes: 200 * 1024 * 1024,
+            risk_level: MigrationRiskLevel::Safe,
+            risk_reason: None,
+            publisher: Some("agalwood".to_string()),
+            display_version: Some("1.8.19".to_string()),
+            drive_letter: Some("C".to_string()),
+            is_system_component: false,
+            requires_admin: false,
+            already_migrated: false,
+            block_reason: None,
+            warning_note: None,
+            suggested_target_subpath: r"RepoSlim_Migrated\Motrix".to_string(),
+        };
+
+        let merged = merge_and_dedup_candidates(vec![seed, reg]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, MigrationSource::RegistryHkcu);
+        assert_eq!(merged[0].name, "Motrix");
+        assert_eq!(merged[0].publisher.as_deref(), Some("agalwood"));
+        assert_eq!(merged[0].display_version.as_deref(), Some("1.8.19"));
+        assert_eq!(merged[0].estimated_size_bytes, 200 * 1024 * 1024);
+        assert_eq!(merged[0].warning_note.as_deref(), Some("退出后迁移"));
+    }
+
+    #[test]
+    fn parses_uwp_ms_resource_names_and_serializes_candidate_camel_case() {
+        let uwp = parse_uwp_package_entry(&RawUwpEntry {
+            package_full_name: "Microsoft.WindowsTerminal_1.20.11381.0_x64__8wekyb3d8bbwe"
+                .to_string(),
+            display_name: Some("@{Microsoft.WindowsTerminal_1.20.11381.0?ms-resource://AppName}".to_string()),
+            publisher: Some("CN=Microsoft Corporation".to_string()),
+            package_root_folder: Some(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.20.11381.0_x64__8wekyb3d8bbwe"
+                    .to_string(),
+            ),
+        });
+        assert_eq!(uwp.source, MigrationSource::UwpPackage);
+        assert_eq!(uwp.status, MigrationStatus::UwpReadOnly);
+        assert_eq!(uwp.name, "WindowsTerminal");
+        assert_eq!(uwp.display_version.as_deref(), Some("1.20.11381.0"));
+        assert!(!uwp.is_system_component);
+
+        let val = serde_json::to_value(&uwp).expect("MigrationCandidate should serialize");
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("source").and_then(|v| v.as_str()), Some("uwpPackage"));
+        assert_eq!(obj.get("status").and_then(|v| v.as_str()), Some("uwpReadOnly"));
+        assert!(obj.contains_key("estimatedSizeBytes"));
+        assert!(obj.contains_key("riskLevel"));
+        assert!(obj.contains_key("riskReason"));
+        assert!(obj.contains_key("displayVersion"));
+        assert!(obj.contains_key("driveLetter"));
+        assert!(obj.contains_key("isSystemComponent"));
+    }
+
+    #[test]
+    fn regular_file_install_location_becomes_unlocated_not_ready() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file_path = tmp.path().join("not_a_dir.txt");
+        fs::write(&file_path, b"not a directory").unwrap();
+
+        let entry = make_entry(
+            "Broken File Entry",
+            Some("Test"),
+            Some(&file_path.to_string_lossy()),
+            None,
+            None,
+            false,
+        );
+        let evaluated = evaluate_uninstall_entries_with_probe(
+            vec![entry],
+            &[],
+            &[],
+            "C",
+            probe_path_kind_no_follow,
+        );
+        assert_eq!(evaluated.len(), 1);
+        assert_eq!(evaluated[0].status, MigrationStatus::Unlocated);
+        assert_ne!(evaluated[0].status, MigrationStatus::Ready);
+        assert!(
+            evaluated[0]
+                .block_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("普通文件"),
+            "unexpected block_reason: {:?}",
+            evaluated[0].block_reason
+        );
+    }
+
+    #[test]
+    fn isolates_system_component_hotfix_from_normal_app_on_same_path() {
+        let normal = make_entry(
+            ".NET SDK 8.0",
+            Some("Microsoft"),
+            Some(r"C:\Program Files\dotnet"),
+            None,
+            None,
+            false,
+        );
+        let mut hotfix = make_entry(
+            "Hidden Hotfix KB999",
+            Some("Microsoft"),
+            Some(r"C:\Program Files\dotnet\"),
+            None,
+            None,
+            true,
+        );
+        hotfix.release_type = Some("Hotfix".to_string());
+
+        let evaluated = evaluate_uninstall_entries(vec![hotfix, normal], &[], &[]);
+        assert_eq!(evaluated.len(), 2, "normal app and system component must not merge");
+
+        let sdk = evaluated.iter().find(|i| !i.is_system_component).unwrap();
+        assert_eq!(sdk.name, ".NET SDK 8.0");
+        assert!(
+            !sdk.risk_reason.as_deref().unwrap_or_default().contains("多软件共享目录"),
+            "hotfix must not trigger shared-dir conflict on normal app: {:?}",
+            sdk.risk_reason
+        );
+
+        let patch = evaluated.iter().find(|i| i.is_system_component).unwrap();
+        assert_eq!(patch.name, "Hidden Hotfix KB999");
+
+        // Verify merge_and_dedup_candidates also keeps them separate.
+        let base_cand = |name: &str, is_sys: bool| MigrationCandidate {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            category: MigrationCategory::SystemApp,
+            source: MigrationSource::RegistryHklm64,
+            status: MigrationStatus::Ready,
+            source_path: r"C:\Program Files\dotnet".to_string(),
+            size_bytes: 0,
+            estimated_size_bytes: 0,
+            risk_level: MigrationRiskLevel::HighRisk,
+            risk_reason: None,
+            publisher: Some("Microsoft".to_string()),
+            display_version: None,
+            drive_letter: Some("C".to_string()),
+            is_system_component: is_sys,
+            requires_admin: true,
+            already_migrated: false,
+            block_reason: None,
+            warning_note: None,
+            suggested_target_subpath: "dotnet".to_string(),
+        };
+        let merged = merge_and_dedup_candidates(vec![
+            base_cand("Hidden Hotfix KB999", true),
+            base_cand(".NET SDK 8.0", false),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|c| !c.is_system_component && c.name == ".NET SDK 8.0"));
+        assert!(merged.iter().any(|c| c.is_system_component && c.name == "Hidden Hotfix KB999"));
+    }
+
+    #[test]
+    fn external_link_is_separated_from_hard_blocked_and_serializes_camel_case() {
+        let json = serde_json::to_value(MigrationStatus::ExternalLink).unwrap();
+        assert_eq!(json.as_str(), Some("externalLink"));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        fs::create_dir_all(&app_data).unwrap();
+
+        // System hard blacklist must remain HardBlocked.
+        let sys_cand = inspect_custom_migration_target(Path::new(r"C:\Windows"), &app_data)
+            .expect("inspect should return candidate");
+        assert_eq!(sys_cand.status, MigrationStatus::HardBlocked);
+
+        // External non-ledger link must be ExternalLink (never HardBlocked).
+        let real_dir = tmp.path().join("real_app");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("PreLinkedApp");
+        #[cfg(windows)]
+        crate::migrator::create_junction(&real_dir, &link_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let ext_cand = inspect_custom_migration_target(&link_dir, &app_data)
+            .expect("inspect should return candidate");
+        assert_eq!(ext_cand.status, MigrationStatus::ExternalLink);
+        assert_ne!(ext_cand.status, MigrationStatus::HardBlocked);
+        assert!(ext_cand
+            .block_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("外部符号链接"));
+
+        // Registry evaluation also reports ExternalLink when probe sees a reparse point.
+        let reg_entry = make_entry(
+            "PreLinkedApp",
+            None,
+            Some(r"C:\Apps\PreLinkedApp"),
+            None,
+            None,
+            false,
+        );
+        let evaluated = evaluate_uninstall_entries_with_probe(
+            vec![reg_entry],
+            &[],
+            &[],
+            "C",
+            |_| PathProbeKind::ReparsePoint,
+        );
+        assert_eq!(evaluated.len(), 1);
+        assert_eq!(evaluated[0].status, MigrationStatus::ExternalLink);
+    }
+
+    #[test]
+    fn steam_common_game_dir_prioritizes_caution_over_ambiguous_subdir_heuristic() {
+        let entry = make_entry(
+            "RepoSlim Mock Game",
+            Some("Mock Studio"),
+            Some(r"C:\Program Files (x86)\Steam\steamapps\common\RepoSlim Mock Game"),
+            None,
+            None,
+            false,
+        );
+        let evaluated = evaluate_uninstall_entries(vec![entry], &[], &[]);
+        assert_eq!(evaluated.len(), 1);
+        assert_eq!(evaluated[0].risk_level, MigrationRiskLevel::Caution);
+        assert!(
+            evaluated[0]
+                .risk_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Steam"),
+            "expected Steam caution hint, got {:?}",
+            evaluated[0].risk_reason
+        );
+
+        // `steamapps\common` itself must NOT match the single-level game rule.
+        assert!(!is_steam_common_game_dir(Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common"
+        )));
+        assert!(!is_steam_common_game_dir(Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps"
+        )));
+        assert!(is_steam_common_game_dir(Path::new(
+            r"D:\SteamLibrary\STEAMAPPS\COMMON\RepoSlim Mock Game"
+        )));
+    }
+
+    #[test]
+    fn suggested_subpath_and_target_path_omit_wrapper_directory() {
+        let sub = build_suggested_subpath("MyApp", Path::new(r"C:\Apps\MyApp"));
+        assert_eq!(sub, "MyApp");
+        assert!(!sub.contains("RepoSlim_Migrated"));
+        assert!(!sub.contains("RepoSlim-Moved"));
+
+        let target = build_migration_target_path(
+            Path::new(r"D:\Apps"),
+            Path::new(r"C:\Program Files\MyApp"),
+            "MyApp",
+        );
+        assert_eq!(target, PathBuf::from(r"D:\Apps\MyApp"));
     }
 }

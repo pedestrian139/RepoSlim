@@ -60,10 +60,14 @@ export default function App() {
   const [osResolved, setOsResolved] = useState(false);
   const [view, setView] = useState<ViewKey>('cleanup');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
-  const [migratorTab, setMigratorTab] = useState<MigratorTab>('common');
+  const [migratorTab, setMigratorTab] = useState<MigratorTab>('all');
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
+  const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
+    tab: 'basic' | 'devCache' | 'analyzer';
+    seq: number;
+  } | null>(null);
   const [migratedCount, setMigratedCount] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [pathHistory, setPathHistory] = useState<string[]>(() => loadPathHistory());
@@ -220,7 +224,7 @@ export default function App() {
 
   const openMigratorCommon = useCallback(() => {
     if (os !== 'windows') return;
-    setMigratorTab('common');
+    setMigratorTab('all');
     setMigratorMounted(true);
     setView('migrator');
   }, [os]);
@@ -237,6 +241,11 @@ export default function App() {
 
   const handleConsumePendingMigratePath = useCallback(() => {
     setPendingMigratePath(null);
+  }, []);
+
+  const openDevCacheCleaner = useCallback(() => {
+    setRequestedCleanupTab((prev) => ({ tab: 'devCache', seq: (prev?.seq ?? 0) + 1 }));
+    setView('cleanup');
   }, []);
 
   const isWindows = os === 'windows';
@@ -383,6 +392,7 @@ export default function App() {
               onOpenIgnoredManager={openIgnoredManager}
               onOpenMigrator={openMigratorCommon}
               onRequestMigrate={handleRequestMigrateFromSpace}
+              requestedSubTab={requestedCleanupTab}
               onNotify={notify}
             />
           </div>
@@ -403,6 +413,7 @@ export default function App() {
                 onMigratedCountChange={setMigratedCount}
                 pendingMigratePath={pendingMigratePath}
                 onConsumePendingMigratePath={handleConsumePendingMigratePath}
+                onOpenDevCacheCleaner={openDevCacheCleaner}
                 onNotify={notify}
               />
             </div>

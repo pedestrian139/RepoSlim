@@ -37,8 +37,6 @@ const _: () = {
     assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
 };
 
-const MAX_NESTED_ISSUES: usize = 20;
-
 /// Machine-readable classification for a pre-flight validation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +56,7 @@ pub enum PreflightErrorCode {
     TargetNotFixedDrive,
     SameVolumeNotAllowed,
     InsufficientDiskSpace,
+    HighRiskRequiresConfirmation,
     InspectionError,
 }
 
@@ -81,6 +80,10 @@ pub struct PreflightReport {
     pub source_files: u64,
     pub target_free_bytes: Option<u64>,
     pub required_free_bytes: u64,
+    #[serde(default)]
+    pub needs_elevation: bool,
+    #[serde(default)]
+    pub restricted_path: Option<String>,
     pub issues: Vec<PreflightIssue>,
 }
 
@@ -113,10 +116,79 @@ pub fn is_virtual_disk_image_path(path: &Path) -> bool {
         })
 }
 
+/// Returns `true` if `err` represents access denied (`ErrorKind::PermissionDenied` or Win32 `ERROR_ACCESS_DENIED`).
+pub(crate) fn is_permission_denied_io_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+}
+
+/// Formats an [`std::io::Error`] into a concise Chinese reason for user-facing error messages.
+pub(crate) fn format_io_error_cn(err: &std::io::Error) -> String {
+    if is_permission_denied_io_error(err) {
+        "拒绝访问（权限不足）".to_string()
+    } else if matches!(err.raw_os_error(), Some(32 | 33)) {
+        "文件正被其他程序占用".to_string()
+    } else if err.kind() == ErrorKind::NotFound {
+        "路径不存在".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+fn format_role_cn(role: &str) -> &'static str {
+    if role == "source" {
+        "源目录"
+    } else {
+        "目标目录"
+    }
+}
+
+fn format_sample_summary(samples: &[String], total: usize) -> String {
+    if total == 1 {
+        samples[0].clone()
+    } else if total <= 3 {
+        samples.join("、")
+    } else {
+        format!("如 {} 等 3 项，共 {total} 项", samples.join("、"))
+    }
+}
+
 /// Runs all Layer 1 static safety red-line checks without modifying the filesystem.
 pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
+    run_preflight_with_elevation_state(
+        request,
+        crate::migrator::elevated::is_current_process_elevated(),
+    )
+}
+
+/// Runs Layer 1 pre-flight checks with explicit elevation state so non-elevated Windows runs
+/// can defer `os error 5` access-denied paths to the UAC elevated worker (which re-runs full preflight).
+pub(crate) fn run_preflight_with_elevation_state(
+    request: &MigrationRequest,
+    is_elevated: bool,
+) -> PreflightReport {
     let source_display = clean_display_path(&request.source_path);
     let target_display = clean_display_path(&request.target_path);
+    let defer_elevation = cfg!(windows) && !is_elevated;
+    let mut restricted_path: Option<String> = None;
     let mut issues = Vec::new();
 
     // 1. System / high-risk / self / AppData path checks on both source and target.
@@ -133,6 +205,45 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
         &mut issues,
     );
 
+    // 1b. High-risk confirmation gate (only evaluated when NOT already hard-blocked by C1-C7).
+    // Hard-blocked paths can NEVER be bypassed by `allow_high_risk: true`.
+    let source_hard_blocked_early = issues.iter().any(|issue| {
+        matches!(
+            issue.code,
+            PreflightErrorCode::ProtectedSystemPath
+                | PreflightErrorCode::CommonContainerPath
+                | PreflightErrorCode::SelfOrAppDataPath
+        )
+    });
+    if !source_hard_blocked_early && !request.allow_high_risk {
+        #[cfg(windows)]
+        let has_service = crate::migrator::scanner::has_service_binary_inside(
+            &request.source_path,
+            &crate::migrator::scanner::read_windows_service_image_paths_for_preflight(),
+        );
+        #[cfg(not(windows))]
+        let has_service = false;
+
+        let (risk_level, risk_reason) = crate::migrator::scanner::classify_migration_risk(
+            &request.app_name,
+            None,
+            &request.source_path,
+            has_service,
+            false,
+        );
+        if risk_level == crate::migrator::scanner::MigrationRiskLevel::HighRisk {
+            let detail = risk_reason
+                .unwrap_or_else(|| "检测到高风险软件/驱动/运行库组件".to_string());
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::HighRiskRequiresConfirmation,
+                path: Some(source_display.clone()),
+                message: format!(
+                    "HIGH_RISK_CONFIRMATION_REQUIRED: {detail}，请先勾选高风险免责声明确认强制迁移"
+                ),
+            });
+        }
+    }
+
     // 2. Parent-child nesting prohibition.
     if path_is_same_or_descendant(&request.source_path, &request.target_path)
         || path_is_same_or_descendant(&request.target_path, &request.source_path)
@@ -141,7 +252,7 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
             code: PreflightErrorCode::NestedParentChildPath,
             path: Some(target_display.clone()),
             message: format!(
-                "source ({source_display}) and target ({target_display}) cannot be identical or parent/child paths"
+                "源目录（{source_display}）与目标目录（{target_display}）不能相同或互为父子目录"
             ),
         });
     }
@@ -157,13 +268,16 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
         Ok(_) => issues.push(PreflightIssue {
             code: PreflightErrorCode::TargetAlreadyExists,
             path: Some(target_display.clone()),
-            message: format!("target path already exists and will not be overwritten: {target_display}"),
+            message: format!("目标路径已存在，为防覆盖已有数据无法继续迁移：{target_display}"),
         }),
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => issues.push(PreflightIssue {
             code: PreflightErrorCode::InspectionError,
             path: Some(target_display.clone()),
-            message: format!("failed to inspect target path {target_display}: {err}"),
+            message: format!(
+                "无法检查目标路径（{target_display}）：{}",
+                format_io_error_cn(&err)
+            ),
         }),
     }
 
@@ -177,7 +291,7 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                 code: PreflightErrorCode::TargetAlreadyExists,
                 path: Some(staging_display.clone()),
                 message: format!(
-                    "temporary staging path already exists and will not be overwritten or deleted: {staging_display}"
+                    "检测到上次迁移残留的临时暂存目录，请先确认或清理后再重试：{staging_display}"
                 ),
             }),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -185,7 +299,8 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                 code: PreflightErrorCode::InspectionError,
                 path: Some(staging_display.clone()),
                 message: format!(
-                    "failed to inspect temporary staging path {staging_display}: {err}"
+                    "无法检查临时暂存目录（{staging_display}）：{}",
+                    format_io_error_cn(&err)
                 ),
             }),
         }
@@ -199,7 +314,7 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                 code: PreflightErrorCode::TargetAlreadyExists,
                 path: Some(backup_display.clone()),
                 message: format!(
-                    "temporary backup path already exists and will not be overwritten or deleted: {backup_display}"
+                    "检测到上次迁移残留的临时备份目录，请先确认或清理后再重试：{backup_display}"
                 ),
             }),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -207,7 +322,8 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                 code: PreflightErrorCode::InspectionError,
                 path: Some(backup_display.clone()),
                 message: format!(
-                    "failed to inspect temporary backup path {backup_display}: {err}"
+                    "无法检查临时备份目录（{backup_display}）：{}",
+                    format_io_error_cn(&err)
                 ),
             }),
         }
@@ -223,21 +339,21 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
                     code: PreflightErrorCode::SourceIsReparsePoint,
                     path: Some(source_display.clone()),
                     message: format!(
-                        "source path is already a symlink, junction, or reparse point: {source_display}"
+                        "源目录本身已是符号链接、目录联接或重解析点，禁止重复迁移：{source_display}"
                     ),
                 });
             } else if !meta.is_dir() {
                 issues.push(PreflightIssue {
                     code: PreflightErrorCode::SourceNotDirectory,
                     path: Some(source_display.clone()),
-                    message: format!("source path is not a directory: {source_display}"),
+                    message: format!("源路径不是有效文件夹：{source_display}"),
                 });
             } else if metadata_is_cloud_placeholder(&meta) {
                 issues.push(PreflightIssue {
                     code: PreflightErrorCode::CloudPlaceholderDetected,
                     path: Some(source_display.clone()),
                     message: format!(
-                        "cloud-synced placeholder directory detected (OneDrive/cloud recall attribute): {source_display}"
+                        "检测到源目录为云端按需占位目录（如 OneDrive），请先下载到本地完整保留后再迁移：{source_display}"
                     ),
                 });
             } else {
@@ -248,14 +364,20 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
             issues.push(PreflightIssue {
                 code: PreflightErrorCode::SourceNotFound,
                 path: Some(source_display.clone()),
-                message: format!("source directory does not exist: {source_display}"),
+                message: format!("源目录不存在：{source_display}"),
             });
+        }
+        Err(err) if defer_elevation && is_permission_denied_io_error(&err) => {
+            restricted_path.get_or_insert_with(|| source_display.clone());
         }
         Err(err) => {
             issues.push(PreflightIssue {
                 code: PreflightErrorCode::InspectionError,
                 path: Some(source_display.clone()),
-                message: format!("failed to inspect source directory {source_display}: {err}"),
+                message: format!(
+                    "无法检查源目录（{source_display}）：{}",
+                    format_io_error_cn(&err)
+                ),
             });
         }
     }
@@ -271,7 +393,12 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
         )
     });
     let (source_files, source_bytes) = if source_can_scan && !source_blocked_early {
-        scan_source_tree_readonly(&source_fs, &mut issues)
+        let (files, bytes, tree_restricted) =
+            scan_source_tree_readonly_with_elevation(&source_fs, defer_elevation, &mut issues);
+        if restricted_path.is_none() {
+            restricted_path = tree_restricted;
+        }
+        (files, bytes)
     } else {
         (0, 0)
     };
@@ -286,14 +413,18 @@ pub fn run_preflight(request: &MigrationRequest) -> PreflightReport {
         &mut issues,
     );
 
+    let needs_elevation = restricted_path.is_some();
+
     PreflightReport {
-        passed: issues.is_empty(),
+        passed: issues.is_empty() && !needs_elevation,
         source_path: source_display,
         target_path: target_display,
         source_bytes,
         source_files,
         target_free_bytes,
         required_free_bytes,
+        needs_elevation,
+        restricted_path,
         issues,
     }
 }
@@ -304,21 +435,44 @@ pub(crate) fn scan_source_tree_readonly(
     root_fs: &Path,
     issues: &mut Vec<PreflightIssue>,
 ) -> (u64, u64) {
+    let (files, bytes, _) = scan_source_tree_readonly_with_elevation(root_fs, false, issues);
+    (files, bytes)
+}
+
+/// Scans `root_fs` without following links; when `defer_permission_denied` is true, records the
+/// first `PermissionDenied` (`os error 5`) path instead of emitting a hard `InspectionError`.
+pub(crate) fn scan_source_tree_readonly_with_elevation(
+    root_fs: &Path,
+    defer_permission_denied: bool,
+    issues: &mut Vec<PreflightIssue>,
+) -> (u64, u64, Option<String>) {
     let mut stack = vec![root_fs.to_path_buf()];
     let mut file_count = 0u64;
     let mut total_bytes = 0u64;
-    let mut nested_issue_count = 0usize;
+    let mut first_restricted: Option<String> = None;
+
+    let mut nested_reparse_total = 0usize;
+    let mut nested_reparse_samples: Vec<String> = Vec::new();
+    let mut cloud_total = 0usize;
+    let mut cloud_samples: Vec<String> = Vec::new();
+    let mut sparse_total = 0usize;
+    let mut sparse_samples: Vec<String> = Vec::new();
 
     while let Some(dir) = stack.pop() {
+        let dir_display = clean_display_path(&dir);
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
+            Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
+                first_restricted.get_or_insert(dir_display);
+                continue;
+            }
             Err(err) => {
                 issues.push(PreflightIssue {
                     code: PreflightErrorCode::InspectionError,
-                    path: Some(clean_display_path(&dir)),
+                    path: Some(dir_display.clone()),
                     message: format!(
-                        "failed to read directory {} during preflight scan: {err}",
-                        clean_display_path(&dir)
+                        "读取目录失败（{dir_display}）：{}",
+                        format_io_error_cn(&err)
                     ),
                 });
                 continue;
@@ -328,13 +482,17 @@ pub(crate) fn scan_source_tree_readonly(
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(e) => e,
+                Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
+                    first_restricted.get_or_insert_with(|| dir_display.clone());
+                    continue;
+                }
                 Err(err) => {
                     issues.push(PreflightIssue {
                         code: PreflightErrorCode::InspectionError,
-                        path: Some(clean_display_path(&dir)),
+                        path: Some(dir_display.clone()),
                         message: format!(
-                            "failed to read directory entry in {}: {err}",
-                            clean_display_path(&dir)
+                            "读取目录项失败（{dir_display}）：{}",
+                            format_io_error_cn(&err)
                         ),
                     });
                     continue;
@@ -345,40 +503,35 @@ pub(crate) fn scan_source_tree_readonly(
             let child_display = clean_display_path(&child_fs);
             let meta = match fs::symlink_metadata(&child_fs) {
                 Ok(m) => m,
+                Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
+                    first_restricted.get_or_insert(child_display);
+                    continue;
+                }
                 Err(err) => {
                     issues.push(PreflightIssue {
                         code: PreflightErrorCode::InspectionError,
                         path: Some(child_display.clone()),
-                        message: format!("failed to inspect {child_display}: {err}"),
+                        message: format!(
+                            "检查路径失败（{child_display}）：{}",
+                            format_io_error_cn(&err)
+                        ),
                     });
                     continue;
                 }
             };
 
             if is_symlink_or_reparse(&meta) {
-                if nested_issue_count < MAX_NESTED_ISSUES {
-                    issues.push(PreflightIssue {
-                        code: PreflightErrorCode::NestedReparsePoint,
-                        path: Some(child_display.clone()),
-                        message: format!(
-                            "nested symlink, junction, or reparse point is not allowed inside source: {child_display}"
-                        ),
-                    });
-                    nested_issue_count += 1;
+                nested_reparse_total += 1;
+                if nested_reparse_samples.len() < 3 {
+                    nested_reparse_samples.push(child_display);
                 }
                 continue;
             }
 
             if metadata_is_cloud_placeholder(&meta) {
-                if nested_issue_count < MAX_NESTED_ISSUES {
-                    issues.push(PreflightIssue {
-                        code: PreflightErrorCode::CloudPlaceholderDetected,
-                        path: Some(child_display.clone()),
-                        message: format!(
-                            "cloud-synced placeholder file/directory detected (OneDrive/cloud recall attribute): {child_display}"
-                        ),
-                    });
-                    nested_issue_count += 1;
+                cloud_total += 1;
+                if cloud_samples.len() < 3 {
+                    cloud_samples.push(child_display);
                 }
                 continue;
             }
@@ -387,15 +540,9 @@ pub(crate) fn scan_source_tree_readonly(
                 stack.push(child_fs);
             } else if meta.is_file() {
                 if metadata_is_sparse_file(&meta) || is_virtual_disk_image_path(&child_fs) {
-                    if nested_issue_count < MAX_NESTED_ISSUES {
-                        issues.push(PreflightIssue {
-                            code: PreflightErrorCode::SparseOrVirtualDiskDetected,
-                            path: Some(child_display.clone()),
-                            message: format!(
-                                "检测到稀疏文件或虚拟磁盘镜像（{child_display}），直接搬家可能导致体积膨胀撑爆目标盘，请改用 WSL / Docker / 虚拟机官方迁移方式"
-                            ),
-                        });
-                        nested_issue_count += 1;
+                    sparse_total += 1;
+                    if sparse_samples.len() < 3 {
+                        sparse_samples.push(child_display);
                     }
                     continue;
                 }
@@ -405,7 +552,48 @@ pub(crate) fn scan_source_tree_readonly(
         }
     }
 
-    (file_count, total_bytes)
+    if nested_reparse_total > 0 {
+        let message = if nested_reparse_total == 1 {
+            format!(
+                "检测到源目录内部包含符号链接或目录联接（{}），为避免跨盘搬家损坏链接或波及外部目录，暂不支持直接迁移",
+                nested_reparse_samples[0]
+            )
+        } else {
+            format!(
+                "检测到源目录内部包含 {nested_reparse_total} 个符号链接或目录联接（{}），为避免跨盘搬家损坏链接或波及外部目录，暂不支持直接迁移",
+                format_sample_summary(&nested_reparse_samples, nested_reparse_total)
+            )
+        };
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::NestedReparsePoint,
+            path: nested_reparse_samples.first().cloned(),
+            message,
+        });
+    }
+
+    if cloud_total > 0 {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::CloudPlaceholderDetected,
+            path: cloud_samples.first().cloned(),
+            message: format!(
+                "检测到源目录内部包含云端按需占位文件/目录（{}），请先下载到本地完整保留后再迁移",
+                format_sample_summary(&cloud_samples, cloud_total)
+            ),
+        });
+    }
+
+    if sparse_total > 0 {
+        issues.push(PreflightIssue {
+            code: PreflightErrorCode::SparseOrVirtualDiskDetected,
+            path: sparse_samples.first().cloned(),
+            message: format!(
+                "检测到稀疏文件或虚拟磁盘镜像（{}），直接搬家可能导致体积膨胀撑爆目标盘，请改用 WSL / Docker / 虚拟机官方迁移方式",
+                format_sample_summary(&sparse_samples, sparse_total)
+            ),
+        });
+    }
+
+    (file_count, total_bytes, first_restricted)
 }
 
 fn metadata_is_cloud_placeholder(meta: &fs::Metadata) -> bool {
@@ -441,21 +629,20 @@ fn check_protected_path(
     issues: &mut Vec<PreflightIssue>,
 ) {
     let display = clean_display_path(path);
+    let role_cn = format_role_cn(role);
 
     if is_protected_system_path(path) {
         issues.push(PreflightIssue {
             code: PreflightErrorCode::ProtectedSystemPath,
             path: Some(display.clone()),
-            message: format!(
-                "{role} path points to a protected system or volume-root directory: {display}"
-            ),
+            message: format!("{role_cn}命中受保护的系统目录或盘符根目录，禁止迁移：{display}"),
         });
     } else if is_common_container_path(path) {
         issues.push(PreflightIssue {
             code: PreflightErrorCode::CommonContainerPath,
             path: Some(display.clone()),
             message: format!(
-                "{role} 目录为系统公共容器目录，禁止整体迁移（请选择其下具体软件子目录）：{display}"
+                "{role_cn}为系统公共容器目录，禁止整体迁移（请选择其下具体软件子目录）：{display}"
             ),
         });
     }
@@ -468,8 +655,7 @@ fn check_protected_path(
             code: PreflightErrorCode::SelfOrAppDataPath,
             path: Some(display.clone()),
             message: format!(
-                "{role} path overlaps with RepoSlim AppData directory ({}): {display}",
-                clean_display_path(app_data_dir)
+                "{role_cn}与 RepoSlim 数据/程序目录重叠，禁止迁移：{display}"
             ),
         });
     }
@@ -482,10 +668,9 @@ fn check_protected_path(
             {
                 issues.push(PreflightIssue {
                     code: PreflightErrorCode::SelfOrAppDataPath,
-                    path: Some(display),
+                    path: Some(display.clone()),
                     message: format!(
-                        "{role} path overlaps with current executable directory ({})",
-                        clean_display_path(exe_dir)
+                        "{role_cn}与 RepoSlim 数据/程序目录重叠，禁止迁移：{display}"
                     ),
                 });
             }
@@ -493,7 +678,12 @@ fn check_protected_path(
     }
 }
 
-fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<PreflightIssue>) {
+/// Returns `true` if any existing ancestor directory of `path` is a symlink, junction, or reparse point.
+pub(crate) fn has_reparse_ancestor(path: &Path) -> bool {
+    find_reparse_ancestor(path).is_some()
+}
+
+fn find_reparse_ancestor(path: &Path) -> Option<PathBuf> {
     let clean = strip_nt_and_verbatim_prefix(path);
     let mut current = clean.parent();
     while let Some(anc) = current {
@@ -509,23 +699,30 @@ fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<Prefl
         let anc_fs = to_fs_path(anc);
         if let Ok(meta) = fs::symlink_metadata(&anc_fs) {
             if is_symlink_or_reparse(&meta) {
-                let code = if role == "source" {
-                    PreflightErrorCode::SourceIsReparsePoint
-                } else {
-                    PreflightErrorCode::NestedReparsePoint
-                };
-                issues.push(PreflightIssue {
-                    code,
-                    path: Some(clean_display_path(anc)),
-                    message: format!(
-                        "{role} path traverses a symlink or junction ancestor directory: {}",
-                        clean_display_path(anc)
-                    ),
-                });
-                break;
+                return Some(anc.to_path_buf());
             }
         }
         current = anc.parent();
+    }
+    None
+}
+
+fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<PreflightIssue>) {
+    if let Some(anc) = find_reparse_ancestor(path) {
+        let code = if role == "source" {
+            PreflightErrorCode::SourceIsReparsePoint
+        } else {
+            PreflightErrorCode::NestedReparsePoint
+        };
+        let role_cn = format_role_cn(role);
+        issues.push(PreflightIssue {
+            code,
+            path: Some(clean_display_path(&anc)),
+            message: format!(
+                "{role_cn}的上级目录包含符号链接或目录联接，禁止跨链接迁移：{}",
+                clean_display_path(&anc)
+            ),
+        });
     }
 }
 
@@ -822,7 +1019,7 @@ pub(crate) fn query_available_free_bytes(
     {
         let existing = nearest_existing_dir(path).ok_or_else(|| {
             format!(
-                "unable to locate an existing ancestor directory for {}",
+                "无法定位目标路径所在的已存在上级目录：{}",
                 clean_display_path(path)
             )
         })?;
@@ -859,7 +1056,7 @@ fn check_volumes_and_space(
                         code: PreflightErrorCode::SourceNotNtfs,
                         path: Some(clean_display_path(source_path)),
                         message: format!(
-                            "source volume {src_root} uses {fs_name}; NTFS is required for directory junctions"
+                            "源分区 {src_root} 文件系统为 {fs_name}，NTFS 目录联接仅支持 NTFS 分区"
                         ),
                     });
                 }
@@ -867,7 +1064,7 @@ fn check_volumes_and_space(
                     issues.push(PreflightIssue {
                         code: PreflightErrorCode::InspectionError,
                         path: Some(clean_display_path(source_path)),
-                        message: format!("failed to query source volume filesystem: {err}"),
+                        message: format!("无法查询源分区文件系统信息：{err}"),
                     });
                 }
             },
@@ -875,7 +1072,7 @@ fn check_volumes_and_space(
                 issues.push(PreflightIssue {
                     code: PreflightErrorCode::InspectionError,
                     path: Some(clean_display_path(source_path)),
-                    message: format!("failed to resolve source volume root: {err}"),
+                    message: format!("无法识别源分区根目录：{err}"),
                 });
             }
         }
@@ -886,7 +1083,7 @@ fn check_volumes_and_space(
                     code: PreflightErrorCode::TargetNotFixedDrive,
                     path: Some(clean_display_path(target_path)),
                     message: format!(
-                        "target volume {dst_root} is not a local fixed drive (DRIVE_FIXED required)"
+                        "目标磁盘 {dst_root} 不是本地固定硬盘，暂不支持迁移到移动设备或网络驱动器"
                     ),
                 });
             }
@@ -895,7 +1092,7 @@ fn check_volumes_and_space(
                 code: PreflightErrorCode::TargetNotFixedDrive,
                 path: Some(clean_display_path(target_path)),
                 message: format!(
-                    "unable to determine local fixed drive for target path {}",
+                    "无法识别目标路径所在的本地固定磁盘：{}",
                     clean_display_path(target_path)
                 ),
             });
@@ -908,7 +1105,7 @@ fn check_volumes_and_space(
                         code: PreflightErrorCode::SameVolumeNotAllowed,
                         path: Some(clean_display_path(target_path)),
                         message: format!(
-                            "source and target reside on the same volume ({src_root}); cross-volume target is required"
+                            "源目录与目标目录位于同一分区（{src_root}），无法释放空间，请选择其他磁盘分区"
                         ),
                     });
                 }
@@ -942,7 +1139,9 @@ fn check_volumes_and_space(
                 code: PreflightErrorCode::InsufficientDiskSpace,
                 path: Some(clean_display_path(target_path)),
                 message: format!(
-                    "insufficient free space on target volume: available {avail} bytes, required {required_free_bytes} bytes"
+                    "目标磁盘可用空间不足：当前可用 {}，本次迁移至少需要 {}（含安全缓冲）",
+                    format_bytes_human(avail),
+                    format_bytes_human(required_free_bytes)
                 ),
             });
         }
@@ -1195,6 +1394,7 @@ mod tests {
                 target_path: dst.clone(),
                 app_data_dir: app_data.clone(),
                 requires_admin: false,
+                allow_high_risk: false,
                 options: test_options(),
             };
             let report = run_preflight(&req);
@@ -1223,6 +1423,7 @@ mod tests {
             target_path: dst.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         };
         let report_appdata = run_preflight(&req_appdata);
@@ -1240,6 +1441,7 @@ mod tests {
                     target_path: dst,
                     app_data_dir: app_data,
                     requires_admin: false,
+                    allow_high_risk: false,
                     options: test_options(),
                 };
                 let report_exe = run_preflight(&req_exe);
@@ -1269,6 +1471,7 @@ mod tests {
             target_path: existing_dst,
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_exists.passed);
@@ -1284,6 +1487,7 @@ mod tests {
             target_path: src.join("sub_target"),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_nested.passed);
@@ -1301,6 +1505,7 @@ mod tests {
             target_path: tmp.path().join("fresh_dst"),
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: tight_opts,
         });
         assert!(!report_space.passed);
@@ -1331,6 +1536,7 @@ mod tests {
             target_path: tmp.path().join("dst_1"),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_top.passed);
@@ -1351,6 +1557,7 @@ mod tests {
             target_path: tmp.path().join("dst_2"),
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_nested.passed);
@@ -1384,6 +1591,7 @@ mod tests {
             target_path: tmp.path().join("dst_1"),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(report_top
@@ -1400,6 +1608,7 @@ mod tests {
             target_path: tmp.path().join("dst_2"),
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(report_nested
@@ -1433,6 +1642,7 @@ mod tests {
                 target_path: dst.clone(),
                 app_data_dir: app_data.clone(),
                 requires_admin: false,
+                allow_high_risk: false,
                 options: test_options(),
             });
             assert!(!report.passed, "expected container {blocked} to fail preflight");
@@ -1479,6 +1689,7 @@ mod tests {
             target_path: tmp.path().join("dst"),
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report.passed);
@@ -1553,6 +1764,7 @@ mod tests {
             target_path: tmp.path().join("fresh_dst"),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_src.passed);
@@ -1568,6 +1780,7 @@ mod tests {
             target_path: linked_parent.join("NewTarget"),
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_dst.passed);
@@ -1596,6 +1809,7 @@ mod tests {
             target_path: dst.clone(),
             app_data_dir: app_data.clone(),
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_staging.passed);
@@ -1620,6 +1834,7 @@ mod tests {
             target_path: dst,
             app_data_dir: app_data,
             requires_admin: false,
+            allow_high_risk: false,
             options: test_options(),
         });
         assert!(!report_backup.passed);
@@ -1631,5 +1846,131 @@ mod tests {
             fs::read(backup.join("user_backup.txt")).unwrap(),
             b"keep-backup"
         );
+    }
+
+    #[test]
+    fn high_risk_gate_requires_flag_and_never_bypasses_hard_system_invariants() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let src = tmp.path().join("NVIDIA Graphics Driver");
+        let dst = tmp.path().join("fresh_dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("nv.bin"), b"driver-data").unwrap();
+
+        let mut opts = test_options();
+        opts.override_target_free_bytes_for_test = Some(1024 * 1024 * 1024);
+
+        // HighRisk without allow_high_risk must be rejected.
+        let blocked = run_preflight(&MigrationRequest {
+            app_name: "NVIDIA Graphics Driver".to_string(),
+            source_path: src.clone(),
+            target_path: dst.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            allow_high_risk: false,
+            options: opts.clone(),
+        });
+        assert!(!blocked.passed);
+        assert!(blocked
+            .issues
+            .iter()
+            .any(|i| i.code == PreflightErrorCode::HighRiskRequiresConfirmation));
+
+        // HighRisk WITH allow_high_risk passes preflight.
+        let allowed = run_preflight(&MigrationRequest {
+            app_name: "NVIDIA Graphics Driver".to_string(),
+            source_path: src,
+            target_path: dst.clone(),
+            app_data_dir: app_data.clone(),
+            requires_admin: false,
+            allow_high_risk: true,
+            options: opts.clone(),
+        });
+        assert!(allowed.passed, "expected allowed HighRisk preflight, got {:?}", allowed.issues);
+
+        // Hard invariants remain blocked EVEN WITH allow_high_risk = true.
+        for hard in [
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"\\.\C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Users",
+            r"C:\ProgramData",
+        ] {
+            let report = run_preflight(&MigrationRequest {
+                app_name: "AttemptBypass".to_string(),
+                source_path: PathBuf::from(hard),
+                target_path: dst.clone(),
+                app_data_dir: app_data.clone(),
+                requires_admin: true,
+                allow_high_risk: true,
+                options: opts.clone(),
+            });
+            assert!(!report.passed, "allow_high_risk must NEVER bypass {hard}");
+            assert!(
+                report.issues.iter().any(|i| matches!(
+                    i.code,
+                    PreflightErrorCode::ProtectedSystemPath
+                        | PreflightErrorCode::CommonContainerPath
+                )),
+                "expected hard-block code for {hard}, got {:?}",
+                report.issues
+            );
+        }
+
+        // Verify camelCase serialization of new enum variant.
+        let code_json = serde_json::to_value(PreflightErrorCode::HighRiskRequiresConfirmation)
+            .expect("PreflightErrorCode should serialize");
+        assert_eq!(code_json.as_str(), Some("highRiskRequiresConfirmation"));
+    }
+
+    #[test]
+    fn consolidates_multiple_nested_reparse_points_in_chinese_and_serializes_elevation_fields() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let real_target = tmp.path().join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+
+        let src = tmp.path().join("src_many_links");
+        fs::create_dir_all(&src).unwrap();
+
+        for i in 1..=4 {
+            let link = src.join(format!("link_{i}"));
+            #[cfg(windows)]
+            crate::migrator::create_junction(&real_target, &link).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real_target, &link).unwrap();
+        }
+
+        let mut opts = test_options();
+        opts.override_target_free_bytes_for_test = Some(1024 * 1024 * 1024);
+
+        let report = run_preflight(&MigrationRequest {
+            app_name: "ManyLinks".to_string(),
+            source_path: src,
+            target_path: tmp.path().join("dst_many_links"),
+            app_data_dir: app_data,
+            requires_admin: false,
+            allow_high_risk: false,
+            options: opts,
+        });
+        assert!(!report.passed);
+        let nested_issues: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == PreflightErrorCode::NestedReparsePoint)
+            .collect();
+        assert_eq!(nested_issues.len(), 1, "should consolidate into 1 issue");
+        let msg = &nested_issues[0].message;
+        assert!(msg.contains("检测到源目录内部包含 4 个符号链接或目录联接"), "got: {msg}");
+        assert!(msg.contains("等 3 项，共 4 项"), "got: {msg}");
+        assert_eq!(msg.matches("link_").count(), 3, "should list at most 3 paths: {msg}");
+
+        let val = serde_json::to_value(&report).expect("PreflightReport should serialize");
+        let obj = val.as_object().unwrap();
+        assert!(obj.contains_key("needsElevation"));
+        assert!(obj.contains_key("restrictedPath"));
     }
 }

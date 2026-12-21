@@ -16,23 +16,29 @@ import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } fro
 import {
   buildDefaultRootForDrive,
   calcRequiredMigrationBytes,
+  evaluateRiskConfirmationGate,
   extractDriveLetter,
   getMigrationPhaseLabel,
   isAtomicCriticalPhase,
+  isBareDriveRoot,
+  loadLastMigrationTargetDir,
   normalizeDriveLetter,
   normalizeWinPath,
-  pickInitialDriveAndRoot,
+  resolveInitialMigrationTarget,
   resolveTargetPath,
+  saveLastMigrationTargetDir,
 } from '../lib/migrator';
 import {
   cancelActiveMigration,
   checkMigrationLocks,
   closeMigrationLocks,
+  inspectCustomMigrationTarget,
   isUserCancelledUacError,
   listMigrationDrives,
   onMigrationProgress,
   onWindowCloseRequested,
   pickDirectory,
+  resolveExistingDir,
   restoreMigratedRecord,
   runDirectoryMigration,
 } from '../lib/tauri';
@@ -79,13 +85,14 @@ export function MigrationFlowModal({
   const sourcePath = isMigrate ? target.candidate.sourcePath : target.entry.record.sourcePath;
   const lockCheckPath = isMigrate ? target.candidate.sourcePath : target.entry.record.targetPath;
   const appName = isMigrate ? target.candidate.name : target.entry.record.appName;
-  const requiresAdmin = isMigrate
-    ? target.candidate.requiresAdmin || isAdminProtectedPath(target.candidate.sourcePath)
-    : Boolean(target.entry.record.requiresAdmin) ||
-      isAdminProtectedPath(target.entry.record.sourcePath);
   const sourceDrive = extractDriveLetter(sourcePath);
 
   const [step, setStep] = useState<Step>('target');
+  const [effectiveCandidate, setEffectiveCandidate] = useState<MigrationCandidate | null>(
+    isMigrate ? target.candidate : null,
+  );
+  const [inspectingSource, setInspectingSource] = useState(false);
+  const [riskAcknowledged, setRiskAcknowledged] = useState(false);
 
   // Step 1: Drive & Target root selection
   const [drives, setDrives] = useState<DriveInfo[]>([]);
@@ -142,7 +149,21 @@ export function MigrationFlowModal({
       const list = await listMigrationDrives();
       if (disposedRef.current) return;
       setDrives(list);
-      const initial = pickInitialDriveAndRoot(list, sourcePath, defaultMigrationRoot);
+      const initial = await resolveInitialMigrationTarget({
+        drives: list,
+        sourcePath,
+        defaultMigrationRoot,
+        rememberedTargetDir: loadLastMigrationTargetDir(),
+        dirExists: async (candidateDir) => {
+          const resolved = await resolveExistingDir(candidateDir);
+          if (!resolved) return false;
+          return (
+            normalizeWinPath(resolved).toLowerCase() ===
+            normalizeWinPath(candidateDir).toLowerCase()
+          );
+        },
+      });
+      if (disposedRef.current) return;
       setSelectedDriveLetter(
         initial.selectedDrive ? normalizeDriveLetter(initial.selectedDrive.driveLetter) : '',
       );
@@ -162,6 +183,47 @@ export function MigrationFlowModal({
     void loadDrives();
   }, [loadDrives]);
 
+  // Lazily measure real directory size & run deep non-following checks when opening from fast registry scan.
+  useEffect(() => {
+    if (!isMigrate || target.candidate.source === 'manual' || target.candidate.sizeBytes > 0) {
+      return;
+    }
+    let alive = true;
+    setInspectingSource(true);
+    inspectCustomMigrationTarget(target.candidate.sourcePath)
+      .then((inspected) => {
+        if (!alive) return;
+        setEffectiveCandidate((prev) => {
+          const base = prev ?? target.candidate;
+          const upgradedHardBlock =
+            inspected.status === 'hardBlocked' ||
+            inspected.status === 'uwpReadOnly' ||
+            inspected.status === 'externalLink';
+          const upgradedHighRisk =
+            inspected.riskLevel === 'highRisk' && base.riskLevel !== 'highRisk';
+          return {
+            ...base,
+            sizeBytes: inspected.sizeBytes,
+            estimatedSizeBytes: Math.max(base.estimatedSizeBytes, inspected.sizeBytes),
+            requiresAdmin: base.requiresAdmin || inspected.requiresAdmin,
+            status: upgradedHardBlock ? inspected.status : base.status,
+            blockReason: upgradedHardBlock ? inspected.blockReason : base.blockReason,
+            riskLevel: upgradedHighRisk ? 'highRisk' : base.riskLevel,
+            riskReason: upgradedHighRisk ? (inspected.riskReason ?? base.riskReason) : base.riskReason,
+          };
+        });
+      })
+      .catch(() => {
+        /* keep registry estimate; backend run_preflight remains authoritative */
+      })
+      .finally(() => {
+        if (alive) setInspectingSource(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isMigrate, target]);
+
   const eligibleDrives = useMemo(
     () => drives.filter((d) => normalizeDriveLetter(d.driveLetter) !== sourceDrive),
     [drives, sourceDrive],
@@ -174,14 +236,30 @@ export function MigrationFlowModal({
     [eligibleDrives, selectedDriveLetter],
   );
 
-  const requiredBytes = isMigrate ? calcRequiredMigrationBytes(target.candidate.sizeBytes) : 0;
+  const activeCandidate = isMigrate ? (effectiveCandidate ?? target.candidate) : null;
+  const requiresAdmin = isMigrate
+    ? Boolean(
+        activeCandidate?.requiresAdmin ||
+          (activeCandidate && isAdminProtectedPath(activeCandidate.sourcePath)),
+      )
+    : Boolean(target.entry.record.requiresAdmin) ||
+      isAdminProtectedPath(target.entry.record.sourcePath);
+  const requiredBytes = activeCandidate ? calcRequiredMigrationBytes(activeCandidate.sizeBytes) : 0;
+  const riskGate = activeCandidate
+    ? evaluateRiskConfirmationGate(activeCandidate, riskAcknowledged)
+    : {
+        requiresConfirmation: false,
+        isHighRiskForce: false,
+        canProceed: true,
+        allowHighRiskPayload: false,
+      };
 
   const targetRootValidation = useMemo(() => {
     if (!isMigrate) return null;
     const trimmed = targetRoot.trim();
     if (!trimmed) return '请先选择或输入目标迁移根目录';
     const rootDrive = extractDriveLetter(trimmed);
-    if (!rootDrive) return '目标目录必须是有效的 Windows 盘符路径（例如 D:\\RepoSlim-Moved）';
+    if (!rootDrive) return '目标目录必须是有效的 Windows 盘符路径（例如 D:\\Apps）';
     if (sourceDrive && rootDrive === sourceDrive) {
       return `目标路径不能与源目录位于同一盘符（${sourceDrive}:）`;
     }
@@ -199,8 +277,14 @@ export function MigrationFlowModal({
 
   const fullTargetPath = useMemo(() => {
     if (!isMigrate) return target.entry.record.targetPath;
-    return resolveTargetPath(targetRoot, target.candidate.suggestedTargetSubpath);
-  }, [isMigrate, target, targetRoot]);
+    return resolveTargetPath(
+      targetRoot,
+      (activeCandidate ?? target.candidate).suggestedTargetSubpath,
+    );
+  }, [isMigrate, target, activeCandidate, targetRoot]);
+
+  const showBareDriveWarning =
+    isMigrate && targetRootValidation === null && isBareDriveRoot(targetRoot);
 
   const canCloseModal = !running && !checkingLocks && !closingPids;
   const isCloseProtected = !canCloseModal;
@@ -280,13 +364,16 @@ export function MigrationFlowModal({
         unlistenRef.current = unlisten;
 
         if (target.mode === 'migrate') {
-          const dest = resolveTargetPath(targetRoot, target.candidate.suggestedTargetSubpath);
+          const currentCand = activeCandidate ?? target.candidate;
+          saveLastMigrationTargetDir(targetRoot);
+          const dest = resolveTargetPath(targetRoot, currentCand.suggestedTargetSubpath);
           const record = await runDirectoryMigration({
-            appName: target.candidate.name,
-            sourcePath: target.candidate.sourcePath,
+            appName: currentCand.name,
+            sourcePath: currentCand.sourcePath,
             targetPath: dest,
             requiresAdmin,
-            category: target.candidate.category,
+            allowHighRisk: riskGate.allowHighRiskPayload,
+            category: currentCand.category,
           });
           if (!disposedRef.current) {
             onSuccess(`已完成「${record.appName}」搬家至 ${stripExtendedPrefix(record.targetPath)}`);
@@ -321,12 +408,14 @@ export function MigrationFlowModal({
       }
     },
     [
+      activeCandidate,
       cleanupProgressListener,
       isMigrate,
       onClose,
       onSuccess,
       onUacCancelled,
       requiresAdmin,
+      riskGate.allowHighRiskPayload,
       target,
       targetRoot,
     ],
@@ -393,11 +482,13 @@ export function MigrationFlowModal({
   async function handleBrowseTargetRoot() {
     try {
       const picked = await pickDirectory({
-        title: '选择迁移目标根目录',
-        defaultPath: targetRoot || selectedDrive?.rootPath,
+        title: '选择迁移目标父目录',
+        defaultPath: targetRoot.trim() || loadLastMigrationTargetDir() || selectedDrive?.rootPath,
       });
       if (picked) {
-        handleTargetRootChange(normalizeWinPath(picked));
+        const normalized = normalizeWinPath(picked);
+        saveLastMigrationTargetDir(normalized);
+        handleTargetRootChange(normalized);
       }
     } catch (e) {
       setDrivesError(toErrorMessage(e));
@@ -464,12 +555,16 @@ export function MigrationFlowModal({
 
   const canStartMigrate =
     isMigrate &&
+    activeCandidate !== null &&
+    activeCandidate.status === 'ready' &&
     !drivesLoading &&
+    !inspectingSource &&
     eligibleDrives.length > 0 &&
     selectedDrive !== null &&
     targetRootValidation === null &&
     !spaceInsufficient &&
-    !checkingLocks;
+    !checkingLocks &&
+    riskGate.canProceed;
 
   const progressTotalBytes = progress?.totalBytes ?? 0;
   const progressCopiedBytes = progress?.copiedBytes ?? 0;
@@ -528,13 +623,16 @@ export function MigrationFlowModal({
         </header>
 
         <div className="flex flex-col gap-3.5 overflow-y-auto px-5 py-4">
-          {step === 'target' && isMigrate && (
+          {step === 'target' && isMigrate && activeCandidate && (
             <>
               <div className="rounded-card border border-line px-4 py-3">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs font-medium text-muted">源目录</span>
-                  <span className="text-xs font-semibold tabular-nums">
-                    {formatBytes(target.candidate.sizeBytes)}
+                  <span className="flex items-center gap-1.5 text-xs font-semibold tabular-nums">
+                    {inspectingSource && <LoaderCircle size={12} className="animate-spin text-accent" />}
+                    {inspectingSource
+                      ? '正在测算体积…'
+                      : formatBytes(activeCandidate.sizeBytes)}
                   </span>
                 </div>
                 <div
@@ -545,24 +643,62 @@ export function MigrationFlowModal({
                 </div>
               </div>
 
-              {target.candidate.riskLevel === 'caution' && target.candidate.warningNote && (
-                <div className="flex gap-2.5 rounded-card border border-warn/40 bg-warn/10 px-4 py-3 text-xs">
-                  <TriangleAlert size={16} className="mt-0.5 shrink-0 text-warn" />
-                  <div>
-                    <div className="font-semibold text-warn">迁移注意事项</div>
-                    <div className="mt-0.5 leading-relaxed text-fg">
-                      {target.candidate.warningNote}
+              {activeCandidate.status !== 'ready' && activeCandidate.blockReason && (
+                <Notice tone="danger" title="当前目录不可迁移">
+                  {activeCandidate.blockReason}
+                </Notice>
+              )}
+
+              {activeCandidate.status === 'ready' && activeCandidate.riskLevel === 'highRisk' && (
+                <div className="flex flex-col gap-3 rounded-card border border-danger/50 bg-danger/10 px-4 py-3.5 text-xs">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert size={18} className="mt-0.5 shrink-0 text-danger" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-semibold text-danger">
+                        高风险强制搬家警告（不建议迁移）
+                      </div>
+                      <div className="mt-1 font-medium text-fg">
+                        风险原因：{activeCandidate.riskReason || activeCandidate.warningNote || '涉及驱动、安全防护自保护、共享运行库或系统服务'}
+                      </div>
+                      <p className="mt-1.5 leading-relaxed text-fg/90">
+                        免责声明：强制迁移此类组件可能导致软件异常、驱动失效、无法卸载/更新或系统蓝屏风险。请务必提前做好重要数据与系统备份；强制迁移所产生的一切风险与后果由用户自行承担。
+                      </p>
                     </div>
                   </div>
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-card border border-danger/30 bg-app/60 px-3 py-2.5 text-fg">
+                    <div className="pt-0.5">
+                      <Checkbox
+                        checked={riskAcknowledged}
+                        label="确认高风险强制搬家免责声明"
+                        onChange={setRiskAcknowledged}
+                      />
+                    </div>
+                    <span className="font-medium leading-relaxed">
+                      我已阅读并理解上述风险，确认已做好备份并自行承担强制迁移后果
+                    </span>
+                  </label>
                 </div>
               )}
 
-              {requiresAdmin && (
-                <div className="flex items-start gap-2.5 rounded-card border border-line bg-hover/40 px-4 py-2.5 text-xs text-muted">
-                  <Shield size={14} className="mt-0.5 shrink-0 text-accent" />
-                  <span>
-                    该程序位于系统受保护目录，开始后将弹出一次 Windows UAC 确认框；仅用于本次操作，RepoSlim 主程序不会常驻管理员权限。
-                  </span>
+              {activeCandidate.status === 'ready' && activeCandidate.riskLevel === 'caution' && (
+                <div className="flex flex-col gap-2.5 rounded-card border border-warn/40 bg-warn/10 px-4 py-3 text-xs">
+                  <div className="flex items-start gap-2.5">
+                    <TriangleAlert size={16} className="mt-0.5 shrink-0 text-warn" />
+                    <div>
+                      <div className="font-semibold text-warn">迁移注意事项</div>
+                      <div className="mt-0.5 leading-relaxed text-fg">
+                        {activeCandidate.riskReason || activeCandidate.warningNote || '该软件可能依赖特定启动环境或更新器，请确认已完全退出相关进程。'}
+                      </div>
+                    </div>
+                  </div>
+                  <label className="flex cursor-pointer items-center gap-2.5 pt-0.5 text-fg">
+                    <Checkbox
+                      checked={riskAcknowledged}
+                      label="确认谨慎迁移注意事项"
+                      onChange={setRiskAcknowledged}
+                    />
+                    <span>我已了解迁移注意事项并已做好准备</span>
+                  </label>
                 </div>
               )}
 
@@ -653,17 +789,22 @@ export function MigrationFlowModal({
               </div>
 
               {eligibleDrives.length > 0 && (
-                <div className="flex flex-col gap-2 rounded-card border border-line px-4 py-3">
-                  <label className="text-xs font-medium text-fg" htmlFor="migration-target-root">
-                    目标根目录
-                  </label>
+                <div className="flex flex-col gap-2.5 rounded-card border border-line px-4 py-3">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <label className="font-medium text-fg" htmlFor="migration-target-root">
+                      目标父目录（直接在其下创建软件文件夹）
+                    </label>
+                    {targetRootValidation && (
+                      <span className="text-danger">路径需调整</span>
+                    )}
+                  </div>
                   <div className="flex items-center gap-2">
                     <input
                       id="migration-target-root"
                       type="text"
                       value={targetRoot}
                       onChange={(e) => handleTargetRootChange(e.target.value)}
-                      placeholder="例如 D:\RepoSlim-Moved"
+                      placeholder="例如 D:\Apps"
                       className="rs-input min-w-0 flex-1 font-mono text-xs"
                     />
                     <button
@@ -684,9 +825,26 @@ export function MigrationFlowModal({
                       {fullTargetPath || '—'}
                     </span>
                   </div>
+                  {showBareDriveWarning && (
+                    <div className="flex items-start gap-2 rounded-card border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn">
+                      <TriangleAlert size={13} className="mt-0.5 shrink-0" />
+                      <span>
+                        当前选择的是盘符根目录，迁移后将直接在此创建软件文件夹；建议选择或新建一个子目录（如{' '}
+                        {extractDriveLetter(targetRoot) ?? 'D'}:\Apps）以保持根目录整洁
+                      </span>
+                    </div>
+                  )}
                   {targetRootValidation && (
                     <div className="text-xs font-medium text-danger">{targetRootValidation}</div>
                   )}
+                  <div className="flex items-start gap-2 rounded-card border border-line bg-hover/40 px-3 py-2 text-[11px] text-muted">
+                    <Shield size={13} className="mt-0.5 shrink-0 text-accent" />
+                    <span>
+                      {requiresAdmin
+                        ? '该程序位于系统受保护目录，迁移时将弹出一次 Windows UAC 确认框并自动加固目标目录 ACL 权限；RepoSlim 主程序不会常驻管理员权限。'
+                        : '基于 NTFS 目录联接（Junction）实现原子切换，迁移期间请保持目标磁盘连接，随时可在「已迁移」页一键无损回迁。'}
+                    </span>
+                  </div>
                 </div>
               )}
 
@@ -901,12 +1059,20 @@ export function MigrationFlowModal({
                 </button>
                 <button
                   type="button"
-                  className="rs-btn rs-btn-primary min-w-28"
+                  className={`rs-btn min-w-28 ${
+                    isMigrate && riskGate.isHighRiskForce ? 'rs-btn-danger' : 'rs-btn-primary'
+                  }`}
                   disabled={isMigrate ? !canStartMigrate : checkingLocks}
                   onClick={() => void runLockCheck(true)}
                 >
                   {checkingLocks && <LoaderCircle size={14} className="animate-spin" />}
-                  {checkingLocks ? '检测占用…' : isMigrate ? '开始迁移' : '开始回迁'}
+                  {checkingLocks
+                    ? '检测占用…'
+                    : isMigrate
+                      ? riskGate.isHighRiskForce
+                        ? '我已知晓风险，强制搬家'
+                        : '开始迁移'
+                      : '开始回迁'}
                 </button>
               </div>
             </>

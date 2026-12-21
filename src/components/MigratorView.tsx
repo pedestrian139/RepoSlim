@@ -9,11 +9,21 @@ import {
   RotateCcw,
   Search,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
 import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
+import {
+  EXTERNAL_LINK_REASON,
+  filterAndSortMigrationCandidates,
+  getCandidateBadgeInfo,
+  getCandidateEffectiveSize,
+  getMigrationSourceLabel,
+  summarizeMigrationCandidates,
+  type MigrationFilterTab,
+} from '../lib/migrator';
 import type { AppSettings } from '../lib/settings';
 import {
   inspectCustomMigrationTarget,
@@ -22,22 +32,21 @@ import {
   openInFileManager,
   pickDirectory,
   removeOrphanMigrationRecord,
-  scanAdvancedMigrationTargets,
-  scanCommonMigrationTargets,
+  scanAllMigrationTargets,
 } from '../lib/tauri';
 import type {
   MigrationCandidate,
   MigrationHealthEntry,
   MigrationHealthStatus,
 } from '../types/contract';
-import { AdvancedMigrationGateModal } from './AdvancedMigrationGateModal';
 import { Checkbox } from './Checkbox';
+import { CliPathsView } from './CliPathsView';
 import type { ToastInput } from './DynamicIslandToast';
 import { MigrationFlowModal, type MigrationFlowTarget } from './MigrationFlowModal';
 import { Notice } from './Notice';
 import { Segmented } from './Segmented';
 
-export type MigratorTab = 'common' | 'advanced' | 'migrated';
+export type MigratorTab = 'all' | 'migrated' | 'cliPaths';
 
 type Props = {
   active: boolean;
@@ -49,28 +58,204 @@ type Props = {
   onMigratedCountChange: (count: number) => void;
   pendingMigratePath?: string | null;
   onConsumePendingMigratePath?: () => void;
+  onOpenDevCacheCleaner?: () => void;
   onNotify: (input: ToastInput) => void;
 };
+
+const FILTER_OPTIONS: { value: MigrationFilterTab; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'ready', label: '可迁移' },
+  { value: 'risky', label: '谨慎/高风险' },
+  { value: 'otherDrive', label: '已在其他盘' },
+  { value: 'linked', label: '已搬家' },
+  { value: 'uwpOrUnlocated', label: 'UWP / 未定位' },
+];
 
 function isAdminProtectedPath(path: string): boolean {
   const normalized = stripExtendedPrefix(path).replace(/\//g, '\\').toLowerCase();
   return /^[a-z]:\\(program files( \(x86\))?|programdata)(\\|$)/i.test(normalized);
 }
 
-function candidateStatusBadge(item: MigrationCandidate): {
-  label: string;
-  className: string;
-} {
-  if (item.alreadyMigrated) {
-    return { label: '已迁移', className: 'bg-accent/15 text-accent' };
-  }
-  if (item.riskLevel === 'blocked') {
-    return { label: '不可迁移', className: 'bg-danger/15 text-danger' };
-  }
-  if (item.riskLevel === 'caution') {
-    return { label: '注意', className: 'bg-warn/15 text-warn' };
-  }
-  return { label: '推荐迁移', className: 'bg-success/15 text-success' };
+function normalizeComparableWinPath(path: string): string {
+  return stripExtendedPrefix(path).trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+export interface MigrationCandidateRowProps {
+  item: MigrationCandidate;
+  onOpenFolder: (path: string) => void;
+  onMigrate: (item: MigrationCandidate) => void;
+  onRestore: (item: MigrationCandidate) => void;
+}
+
+export function MigrationCandidateRow({
+  item,
+  onOpenFolder,
+  onMigrate,
+  onRestore,
+}: MigrationCandidateRowProps) {
+  const hasPath = item.sourcePath.trim().length > 0;
+  const displayPath = hasPath ? stripExtendedPrefix(item.sourcePath) : '';
+  const badge = getCandidateBadgeInfo(item);
+  const effectiveSize = getCandidateEffectiveSize(item);
+  const isHighRiskReady = item.status === 'ready' && item.riskLevel === 'highRisk';
+  const isCautionReady = item.status === 'ready' && item.riskLevel === 'caution';
+  const isExternalLink = item.status === 'externalLink';
+
+  const noteText = isExternalLink
+    ? item.blockReason || EXTERNAL_LINK_REASON
+    : item.status === 'hardBlocked' || item.status === 'unlocated'
+      ? item.blockReason
+      : item.status === 'uwpReadOnly'
+        ? item.warningNote || '请在 Windows「设置 → 应用 → 已安装的应用」中移动'
+        : item.status === 'ready' && (isHighRiskReady || isCautionReady)
+          ? item.riskReason || item.warningNote
+          : item.warningNote;
+
+  return (
+    <div
+      className={`rs-project-card rs-card flex items-center gap-3 px-4 py-3 ${
+        badge.muted ? 'opacity-80' : ''
+      }`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="truncate text-sm font-medium">{item.name}</span>
+          {item.displayVersion && (
+            <span className="text-[11px] text-muted tabular-nums">v{item.displayVersion}</span>
+          )}
+          <span className={`rs-pill ${badge.className}`}>{badge.label}</span>
+          {item.status === 'ready' && item.requiresAdmin && (
+            <span className="rs-pill bg-warn/15 text-warn">
+              <Shield size={10} />
+              需管理员
+            </span>
+          )}
+          <span className="rs-pill bg-hover text-muted">
+            {getMigrationSourceLabel(item.source)}
+          </span>
+        </div>
+
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted">
+          {hasPath ? (
+            <span className="max-w-full truncate font-mono" title={displayPath}>
+              {displayPath}
+            </span>
+          ) : (
+            <span className="italic">未定位到独立安装目录</span>
+          )}
+          {item.publisher && (
+            <span className="truncate text-[11px] text-muted/80">{item.publisher}</span>
+          )}
+        </div>
+
+        {noteText && (
+          <div
+            className={`mt-1 text-xs ${
+              item.status === 'hardBlocked' || isHighRiskReady
+                ? 'text-danger'
+                : isCautionReady
+                  ? 'text-warn'
+                  : 'text-muted'
+            }`}
+          >
+            {noteText}
+          </div>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <span className="text-xs font-medium tabular-nums text-fg">
+          {effectiveSize > 0 ? formatBytes(effectiveSize) : '—'}
+        </span>
+
+        {hasPath && (
+          <button
+            type="button"
+            className="rs-icon-btn rs-card-hover-actions"
+            title="打开文件夹"
+            aria-label={`打开 ${item.name} 所在文件夹`}
+            onClick={() => onOpenFolder(item.sourcePath)}
+          >
+            <FolderOpen size={14} />
+          </button>
+        )}
+
+        {item.status === 'ready' && isHighRiskReady && (
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm rs-btn-danger"
+            title="该条目为高风险组件，需阅读并勾选免责声明后强制搬家"
+            onClick={() => onMigrate(item)}
+          >
+            <ShieldAlert size={12} />
+            强制搬家
+          </button>
+        )}
+
+        {item.status === 'ready' && !isHighRiskReady && (
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm rs-btn-primary"
+            title={
+              item.requiresAdmin
+                ? '位于系统受保护目录，迁移时将弹出一次 Windows UAC 确认框'
+                : undefined
+            }
+            onClick={() => onMigrate(item)}
+          >
+            {item.requiresAdmin && <Shield size={12} />}
+            搬家
+          </button>
+        )}
+
+        {item.status === 'linked' && (
+          <button type="button" className="rs-btn rs-btn-sm" onClick={() => onRestore(item)}>
+            <RotateCcw size={12} />
+            还原
+          </button>
+        )}
+
+        {item.status === 'otherDrive' && (
+          <span className="text-xs text-muted tabular-nums">
+            已在 {item.driveLetter ?? '?'}: 盘
+          </span>
+        )}
+
+        {item.status === 'uwpReadOnly' && (
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm"
+            disabled
+            title="请在 Windows「设置 → 应用 → 已安装的应用」中移动此商店应用"
+          >
+            仅查看
+          </button>
+        )}
+
+        {isExternalLink && (
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm"
+            disabled
+            title={item.blockReason || EXTERNAL_LINK_REASON}
+          >
+            外部链接
+          </button>
+        )}
+
+        {(item.status === 'unlocated' || item.status === 'hardBlocked') && (
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm"
+            disabled
+            title={item.blockReason || '当前不可迁移'}
+          >
+            {item.status === 'hardBlocked' ? '禁止搬家' : '未定位'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function healthStatusBadge(status: MigrationHealthStatus): {
@@ -94,45 +279,46 @@ export function MigratorView({
   activeTab,
   onTabChange,
   settings,
-  onUpdateSettings,
   migratedCount,
   onMigratedCountChange,
   pendingMigratePath,
   onConsumePendingMigratePath,
+  onOpenDevCacheCleaner,
   onNotify,
 }: Props) {
-  const [gateOpen, setGateOpen] = useState(false);
+  // Unified list state
+  const [candidates, setCandidates] = useState<MigrationCandidate[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [filterTab, setFilterTab] = useState<MigrationFilterTab>('all');
+  const [showSystemComponents, setShowSystemComponents] = useState(false);
 
-  // Tab 1: common targets
-  const [commonItems, setCommonItems] = useState<MigrationCandidate[]>([]);
-  const [commonLoaded, setCommonLoaded] = useState(false);
-  const [commonLoading, setCommonLoading] = useState(false);
-  const [commonError, setCommonError] = useState<string | null>(null);
-
-  // Tab 2: advanced targets + custom target
-  const [advancedItems, setAdvancedItems] = useState<MigrationCandidate[]>([]);
-  const [advancedLoaded, setAdvancedLoaded] = useState(false);
-  const [advancedLoading, setAdvancedLoading] = useState(false);
-  const [advancedError, setAdvancedError] = useState<string | null>(null);
-  const [advancedQuery, setAdvancedQuery] = useState('');
-  const [hideBlocked, setHideBlocked] = useState(true);
+  // Manual directory inspection modal (also opened by Space Analyzer jump)
+  const [manualModalOpen, setManualModalOpen] = useState(false);
   const [customSourcePath, setCustomSourcePath] = useState('');
   const [customCandidate, setCustomCandidate] = useState<MigrationCandidate | null>(null);
   const [inspectingCustom, setInspectingCustom] = useState(false);
+  const [customError, setCustomError] = useState<string | null>(null);
 
-  // Tab 3: migrated records
+  // Migrated ledger state
   const [migratedItems, setMigratedItems] = useState<MigrationHealthEntry[]>([]);
   const [migratedLoading, setMigratedLoading] = useState(false);
   const [migratedError, setMigratedError] = useState<string | null>(null);
 
-  // Active flow & orphan removal modal
+  // Active flow & orphan removal modals
   const [flowTarget, setFlowTarget] = useState<MigrationFlowTarget | null>(null);
   const [orphanTarget, setOrphanTarget] = useState<MigrationHealthEntry | null>(null);
   const [removeDanglingJunction, setRemoveDanglingJunction] = useState(true);
   const [removingOrphan, setRemovingOrphan] = useState(false);
 
-  const commonTriggeredRef = useRef(false);
-  const advancedTriggeredRef = useRef(false);
+  // CLI paths sub-tab state
+  const [cliOnSystemDriveCount, setCliOnSystemDriveCount] = useState<number>(0);
+  const [cliRefreshKey, setCliRefreshKey] = useState(0);
+  const [cliMounted, setCliMounted] = useState(() => activeTab === 'cliPaths');
+
+  const triggeredRef = useRef(false);
   const migratedSeqRef = useRef(0);
   const removingOrphanRef = useRef(false);
 
@@ -140,33 +326,18 @@ export function MigratorView({
     setFlowTarget((prev) => (prev !== null ? prev : next));
   }, []);
 
-  const loadCommon = useCallback(async () => {
-    commonTriggeredRef.current = true;
-    setCommonLoading(true);
-    setCommonError(null);
+  const loadCandidates = useCallback(async () => {
+    triggeredRef.current = true;
+    setLoading(true);
+    setScanError(null);
     try {
-      const items = await scanCommonMigrationTargets();
-      setCommonItems(items);
-      setCommonLoaded(true);
+      const items = await scanAllMigrationTargets();
+      setCandidates(items);
+      setLoaded(true);
     } catch (e) {
-      setCommonError(toErrorMessage(e));
+      setScanError(toErrorMessage(e));
     } finally {
-      setCommonLoading(false);
-    }
-  }, []);
-
-  const loadAdvanced = useCallback(async () => {
-    advancedTriggeredRef.current = true;
-    setAdvancedLoading(true);
-    setAdvancedError(null);
-    try {
-      const items = await scanAdvancedMigrationTargets();
-      setAdvancedItems(items);
-      setAdvancedLoaded(true);
-    } catch (e) {
-      setAdvancedError(toErrorMessage(e));
-    } finally {
-      setAdvancedLoading(false);
+      setLoading(false);
     }
   }, []);
 
@@ -189,74 +360,68 @@ export function MigratorView({
     }
   }, [onMigratedCountChange]);
 
-  // Prefill source path when jumped from Space Analyzer; never auto-start migration.
+  const inspectCustomPath = useCallback(async (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    setInspectingCustom(true);
+    setCustomError(null);
+    try {
+      const inspected = await inspectCustomMigrationTarget(trimmed);
+      setCustomCandidate(inspected);
+    } catch (e) {
+      setCustomCandidate(null);
+      setCustomError(`目录体检失败：${toErrorMessage(e)}`);
+    } finally {
+      setInspectingCustom(false);
+    }
+  }, []);
+
+  // Jump from Space Analyzer -> switch to unified view, open manual modal prefilled, inspect read-only.
   useEffect(() => {
     if (!pendingMigratePath) return;
     const cleaned = stripExtendedPrefix(pendingMigratePath).trim();
     if (cleaned) {
+      onTabChange('all');
       setCustomSourcePath(cleaned);
       setCustomCandidate(null);
-      if (settings.advancedMigrationAccepted && activeTab !== 'advanced') {
-        onTabChange('advanced');
-      }
+      setCustomError(null);
+      setManualModalOpen(true);
+      void inspectCustomPath(cleaned);
     }
     onConsumePendingMigratePath?.();
-  }, [
-    pendingMigratePath,
-    onConsumePendingMigratePath,
-    settings.advancedMigrationAccepted,
-    activeTab,
-    onTabChange,
-  ]);
+  }, [pendingMigratePath, onConsumePendingMigratePath, onTabChange, inspectCustomPath]);
 
-  // If advanced gate is relocked from Settings while on advanced tab, fall back to common.
-  useEffect(() => {
-    if (activeTab === 'advanced' && !settings.advancedMigrationAccepted) {
-      onTabChange('common');
-    }
-  }, [activeTab, settings.advancedMigrationAccepted, onTabChange]);
-
-  // Load current tab data lazily on active visit (no auto-retry loop after failure).
   useEffect(() => {
     if (!active) return;
-    if (activeTab === 'common' && !commonLoaded && !commonTriggeredRef.current) {
-      commonTriggeredRef.current = true;
-      void loadCommon();
-    } else if (
-      activeTab === 'advanced' &&
-      settings.advancedMigrationAccepted &&
-      !advancedLoaded &&
-      !advancedTriggeredRef.current
-    ) {
-      advancedTriggeredRef.current = true;
-      void loadAdvanced();
+    if (activeTab === 'cliPaths' && !cliMounted) {
+      setCliMounted(true);
+    }
+    if (!loaded && !triggeredRef.current) {
+      triggeredRef.current = true;
+      void loadCandidates();
+      void loadMigrated();
     } else if (activeTab === 'migrated') {
       void loadMigrated();
     }
-  }, [
-    active,
-    activeTab,
-    commonLoaded,
-    advancedLoaded,
-    settings.advancedMigrationAccepted,
-    loadCommon,
-    loadAdvanced,
-    loadMigrated,
-  ]);
+  }, [active, activeTab, cliMounted, loaded, loadCandidates, loadMigrated]);
 
-  function handleTabSelect(next: MigratorTab) {
-    if (next === 'advanced' && !settings.advancedMigrationAccepted) {
-      setGateOpen(true);
-      return;
-    }
-    onTabChange(next);
-  }
+  useEffect(() => {
+    if (!manualModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !inspectingCustom) {
+        setManualModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [manualModalOpen, inspectingCustom]);
 
-  function handleRefreshCurrentTab() {
-    if (activeTab === 'common') {
-      void loadCommon();
-    } else if (activeTab === 'advanced') {
-      void loadAdvanced();
+  function handleRefresh() {
+    if (activeTab === 'all') {
+      void loadCandidates();
+      void loadMigrated();
+    } else if (activeTab === 'cliPaths') {
+      setCliRefreshKey((k) => k + 1);
     } else {
       void loadMigrated();
     }
@@ -270,31 +435,19 @@ export function MigratorView({
     }
   }
 
-  async function handleInspectCustomPath(rawPath: string) {
-    const trimmed = rawPath.trim();
-    if (!trimmed || inspectingCustom) return;
-    setInspectingCustom(true);
-    try {
-      const inspected = await inspectCustomMigrationTarget(trimmed);
-      setCustomCandidate(inspected);
-    } catch (e) {
-      onNotify({ type: 'error', message: `自定义目录体检失败：${toErrorMessage(e)}` });
-    } finally {
-      setInspectingCustom(false);
-    }
-  }
-
   async function handlePickCustomTarget() {
     if (inspectingCustom) return;
     setInspectingCustom(true);
+    setCustomError(null);
     try {
       const picked = await pickDirectory({ title: '选择要搬家的本地软件目录' });
       if (!picked) return;
-      setCustomSourcePath(stripExtendedPrefix(picked));
+      const cleaned = stripExtendedPrefix(picked);
+      setCustomSourcePath(cleaned);
       const inspected = await inspectCustomMigrationTarget(picked);
       setCustomCandidate(inspected);
     } catch (e) {
-      onNotify({ type: 'error', message: `自定义目录体检失败：${toErrorMessage(e)}` });
+      setCustomError(`目录体检失败：${toErrorMessage(e)}`);
     } finally {
       setInspectingCustom(false);
     }
@@ -306,10 +459,10 @@ export function MigratorView({
     setFlowTarget(null);
     onNotify({ type: 'success', message });
     void loadMigrated();
-    if (commonLoaded) void loadCommon();
-    if (advancedLoaded && settings.advancedMigrationAccepted) void loadAdvanced();
+    void loadCandidates();
     if (completedSource && customCandidate?.sourcePath === completedSource) {
       setCustomCandidate(null);
+      setManualModalOpen(false);
     }
   }
 
@@ -337,13 +490,12 @@ export function MigratorView({
       setOrphanTarget(null);
       onNotify({ type: 'success', message: `已清理「${removedName}」的无效迁移记录` });
       await loadMigrated();
-      if (commonLoaded) void loadCommon();
-      if (advancedLoaded && settings.advancedMigrationAccepted) void loadAdvanced();
+      void loadCandidates();
     } catch (e) {
       const msg = toErrorMessage(e);
       if (isUserCancelledUacError(msg)) {
         setOrphanTarget(null);
-        onNotify({ type: 'info', message: '已取消管理员授权' });
+        onNotify({ type: 'info', message: '已取消管理员授权，原目录未做任何改动' });
       } else {
         onNotify({ type: 'error', message: `清理无效记录失败：${msg}` });
       }
@@ -353,119 +505,55 @@ export function MigratorView({
     }
   }
 
-  const commonGroups = useMemo(() => {
-    const social = commonItems.filter((i) => i.category === 'social');
-    const userApp = commonItems.filter((i) => i.category === 'userApp');
-    const others = commonItems.filter(
-      (i) => i.category !== 'social' && i.category !== 'userApp',
-    );
-    return [
-      { key: 'social', title: '社交与办公数据', items: social },
-      { key: 'userApp', title: '用户目录软件与游戏', items: userApp },
-      ...(others.length > 0 ? [{ key: 'other', title: '其他常用软件', items: others }] : []),
-    ].filter((g) => g.items.length > 0);
-  }, [commonItems]);
+  const migratedBySource = useMemo(() => {
+    const map = new Map<string, MigrationHealthEntry>();
+    for (const entry of migratedItems) {
+      map.set(normalizeComparableWinPath(entry.record.sourcePath), entry);
+    }
+    return map;
+  }, [migratedItems]);
 
-  const filteredAdvanced = useMemo(() => {
-    const q = advancedQuery.trim().toLowerCase();
-    const byQuery = q
-      ? advancedItems.filter(
-          (i) =>
-            i.name.toLowerCase().includes(q) ||
-            stripExtendedPrefix(i.sourcePath).toLowerCase().includes(q),
-        )
-      : advancedItems;
-    const blockedCount = byQuery.filter((i) => i.riskLevel === 'blocked').length;
-    const visible = hideBlocked ? byQuery.filter((i) => i.riskLevel !== 'blocked') : byQuery;
-    return {
-      devCache: visible.filter((i) => i.category === 'devCache'),
-      win32Apps: visible.filter((i) => i.category !== 'devCache'),
-      blockedCount,
-      totalMatched: byQuery.length,
-    };
-  }, [advancedItems, advancedQuery, hideBlocked]);
+  const summary = useMemo(
+    () => summarizeMigrationCandidates(candidates, showSystemComponents),
+    [candidates, showSystemComponents],
+  );
 
-  const refreshing =
-    (activeTab === 'common' && commonLoading) ||
-    (activeTab === 'advanced' && advancedLoading) ||
-    (activeTab === 'migrated' && migratedLoading);
+  const visibleItems = useMemo(
+    () =>
+      filterAndSortMigrationCandidates(candidates, {
+        filter: filterTab,
+        query,
+        showSystemComponents,
+      }),
+    [candidates, filterTab, query, showSystemComponents],
+  );
 
-  function renderCandidateCard(item: MigrationCandidate, options?: { muted?: boolean }) {
-    const displayPath = stripExtendedPrefix(item.sourcePath);
-    const badge = candidateStatusBadge(item);
-    const isBlocked = item.riskLevel === 'blocked';
-    const disabled = isBlocked || item.alreadyMigrated;
+  const refreshing = activeTab === 'all' ? loading : migratedLoading;
 
-    let actionHint: string | undefined;
-    if (item.alreadyMigrated) actionHint = '该项目已迁移，可在「已迁移」标签中管理或回迁';
-    else if (isBlocked) actionHint = item.blockReason || '当前不可迁移';
-    else if (item.requiresAdmin) actionHint = '位于系统受保护目录，迁移时将弹出一次 Windows UAC 确认框';
+  function renderCandidateRow(item: MigrationCandidate, options?: { inModal?: boolean }) {
+    const linkedEntry =
+      item.status === 'linked' && item.sourcePath.trim().length > 0
+        ? migratedBySource.get(normalizeComparableWinPath(item.sourcePath))
+        : undefined;
 
     return (
-      <div
+      <MigrationCandidateRow
         key={item.id}
-        className={`rs-project-card rs-card flex items-center gap-3 px-4 py-3 ${
-          options?.muted || isBlocked ? 'opacity-75' : ''
-        }`}
-      >
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-sm font-medium">{item.name}</span>
-            <span className={`rs-pill ${badge.className}`}>{badge.label}</span>
-            {item.requiresAdmin && !isBlocked && (
-              <span className="rs-pill bg-warn/15 text-warn">
-                <Shield size={10} />
-                需管理员权限
-              </span>
-            )}
-          </div>
-          <div className="mt-1 truncate font-mono text-xs text-muted" title={displayPath}>
-            {displayPath}
-          </div>
-          {(item.blockReason || item.warningNote) && (
-            <div
-              className={`mt-1 text-xs ${
-                isBlocked ? 'text-danger' : item.riskLevel === 'caution' ? 'text-warn' : 'text-muted'
-              }`}
-            >
-              {item.blockReason || item.warningNote}
-            </div>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="text-xs font-medium tabular-nums text-fg">
-            {formatBytes(item.sizeBytes)}
-          </span>
-          <button
-            type="button"
-            className="rs-icon-btn rs-card-hover-actions"
-            title="打开文件夹"
-            aria-label={`打开 ${item.name} 所在文件夹`}
-            onClick={() => void handleOpenFolder(item.sourcePath)}
-          >
-            <FolderOpen size={14} />
-          </button>
-          <button
-            type="button"
-            className="rs-btn rs-btn-sm rs-btn-primary"
-            disabled={disabled}
-            title={actionHint}
-            onClick={() => openFlowTarget({ mode: 'migrate', candidate: item })}
-          >
-            {item.alreadyMigrated ? (
-              '已迁移'
-            ) : item.requiresAdmin && !isBlocked ? (
-              <>
-                <Shield size={12} />
-                迁移（需管理员）
-              </>
-            ) : (
-              '迁移'
-            )}
-          </button>
-        </div>
-      </div>
+        item={item}
+        onOpenFolder={(p) => void handleOpenFolder(p)}
+        onMigrate={(target) => {
+          if (options?.inModal) setManualModalOpen(false);
+          openFlowTarget({ mode: 'migrate', candidate: target });
+        }}
+        onRestore={() => {
+          if (options?.inModal) setManualModalOpen(false);
+          if (linkedEntry && linkedEntry.status === 'healthy') {
+            openFlowTarget({ mode: 'restore', entry: linkedEntry });
+          } else {
+            onTabChange('migrated');
+          }
+        }}
+      />
     );
   }
 
@@ -475,198 +563,82 @@ export function MigratorView({
         <div>
           <h1 className="text-xl font-semibold">软件搬家</h1>
           <p className="mt-1 text-sm text-muted">
-            基于 NTFS 目录联接的无损跨盘迁移，原软件快捷方式与配置保持不变
+            原生注册表全量扫描 + NTFS 目录联接无损跨盘迁移，支持按需强制搬家与一键还原
           </p>
         </div>
-        <button
-          type="button"
-          className="rs-btn"
-          disabled={refreshing}
-          onClick={handleRefreshCurrentTab}
-        >
-          <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
-          刷新扫描
-        </button>
+        <div className="flex items-center gap-2">
+          {activeTab !== 'cliPaths' && (
+            <button
+              type="button"
+              className="rs-btn"
+              onClick={() => {
+                setCustomError(null);
+                setManualModalOpen(true);
+              }}
+            >
+              <FolderPlus size={14} />
+              手动选择目录
+            </button>
+          )}
+          <button
+            type="button"
+            className="rs-btn"
+            disabled={activeTab !== 'cliPaths' && refreshing}
+            onClick={handleRefresh}
+          >
+            <RefreshCw size={14} className={activeTab !== 'cliPaths' && refreshing ? 'animate-spin' : ''} />
+            刷新扫描
+          </button>
+        </div>
       </header>
 
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <Segmented<MigratorTab>
-          label="软件搬家分区"
+          label="软件搬家视图"
           value={activeTab}
-          onChange={handleTabSelect}
+          onChange={onTabChange}
           options={[
-            { value: 'common', label: '常用软件' },
-            { value: 'advanced', label: '高阶迁移' },
+            { value: 'all', label: '全部软件', badge: loaded ? summary.total : undefined },
             { value: 'migrated', label: '已迁移', badge: migratedCount },
+            {
+              value: 'cliPaths',
+              label: '命令路径',
+              badge: cliOnSystemDriveCount > 0 ? cliOnSystemDriveCount : undefined,
+            },
           ]}
         />
+
+        {activeTab === 'all' && loaded && (
+          <div className="text-xs text-muted tabular-nums">
+            共扫出 <span className="font-semibold text-fg">{summary.total}</span> 项（可迁移{' '}
+            <span className="text-success font-medium">{summary.readyCount}</span> · 谨慎{' '}
+            <span className="text-warn font-medium">{summary.cautionCount}</span> · 不建议{' '}
+            <span className="text-danger font-medium">{summary.highRiskCount}</span> · UWP/其他{' '}
+            <span className="text-fg font-medium">{summary.otherOrUwpCount}</span>）
+          </div>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-        {activeTab === 'common' && (
-          <div className="flex flex-col gap-5 pb-4">
-            {(customSourcePath || customCandidate) && (
-              <section className="rs-card flex flex-col gap-3 px-4 py-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-sm font-medium">来自空间分析的待搬家目录</div>
-                  <button
-                    type="button"
-                    className="rs-inline-link text-xs"
-                    onClick={() => {
-                      setCustomSourcePath('');
-                      setCustomCandidate(null);
-                    }}
-                  >
-                    清除
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={customSourcePath}
-                    onChange={(e) => setCustomSourcePath(e.target.value)}
-                    placeholder="源目录路径"
-                    aria-label="自定义源目录路径"
-                    className="rs-input min-w-[220px] flex-1 font-mono text-xs"
-                  />
-                  <button
-                    type="button"
-                    className="rs-btn rs-btn-primary shrink-0"
-                    disabled={inspectingCustom || !customSourcePath.trim()}
-                    onClick={() => void handleInspectCustomPath(customSourcePath)}
-                  >
-                    {inspectingCustom ? (
-                      <LoaderCircle size={14} className="animate-spin" />
-                    ) : (
-                      <FolderPlus size={14} />
-                    )}
-                    体检目录
-                  </button>
-                </div>
-                {customCandidate && (
-                  <div className="border-t border-line pt-3">
-                    {renderCandidateCard(customCandidate)}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {commonError && (
-              <Notice tone="danger" title="常用软件扫描失败">
-                {commonError}
-              </Notice>
-            )}
-
-            {commonLoading && !commonLoaded ? (
-              <section className="rs-card flex items-center justify-center gap-2.5 p-10 text-sm text-muted">
-                <LoaderCircle size={16} className="animate-spin" />
-                正在扫描常用软件与用户目录…
-              </section>
-            ) : commonGroups.length === 0 ? (
-              <section className="rs-card flex flex-col items-center gap-2.5 p-10 text-center">
-                <FolderSync size={28} strokeWidth={1.5} className="text-muted" />
-                <div className="text-sm font-medium">未检测到可展示的常用软件目录</div>
-                <p className="max-w-md text-xs text-muted">
-                  您可以点击右上角「刷新扫描」，或切换至「高阶迁移」自定义选择需要搬家的文件夹。
-                </p>
-              </section>
-            ) : (
-              commonGroups.map((group) => (
-                <section key={group.key} className="flex flex-col gap-2">
-                  <div className="flex items-baseline justify-between px-0.5">
-                    <h2 className="text-sm font-semibold">{group.title}</h2>
-                    <span className="text-xs text-muted tabular-nums">{group.items.length} 项</span>
-                  </div>
-                  <div className="flex flex-col gap-2">
-                    {group.items.map((item) => renderCandidateCard(item))}
-                  </div>
-                </section>
-              ))
-            )}
-          </div>
-        )}
-
-        {activeTab === 'advanced' && settings.advancedMigrationAccepted && (
-          <div className="flex flex-col gap-4 pb-4">
-            <section className="rs-card flex flex-col gap-3 px-4 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium">选择自定义目录（绿色/免安装软件）</div>
-                  <div className="mt-0.5 text-xs text-muted">
-                    任意本地文件夹均可先进行安全红线、系统禁区与权限体检，再执行无损跨盘搬家。
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="rs-btn rs-btn-primary shrink-0"
-                  disabled={inspectingCustom}
-                  onClick={() => void handlePickCustomTarget()}
-                >
-                  {inspectingCustom ? (
-                    <LoaderCircle size={14} className="animate-spin" />
-                  ) : (
-                    <FolderPlus size={14} />
-                  )}
-                  选择目录体检
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
+        {activeTab === 'all' && (
+          <div className="flex flex-col gap-3 pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex h-8 min-w-[220px] flex-1 max-w-sm items-center gap-2 rounded-ctl border border-line bg-card px-3 focus-within:border-[var(--rs-focus-border)]">
+                <Search size={13} className="shrink-0 text-muted" />
                 <input
                   type="text"
-                  value={customSourcePath}
-                  onChange={(e) => setCustomSourcePath(e.target.value)}
-                  placeholder="输入或预填要搬家的本地源目录路径…"
-                  aria-label="自定义源目录路径"
-                  className="rs-input min-w-[220px] flex-1 font-mono text-xs"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="按名称、发布者或路径筛选…"
+                  aria-label="筛选软件列表"
+                  className="min-w-0 flex-1 border-0 bg-transparent p-0 text-xs text-fg outline-none focus:ring-0 focus-visible:outline-none! placeholder:text-muted"
                 />
-                <button
-                  type="button"
-                  className="rs-btn shrink-0"
-                  disabled={inspectingCustom || !customSourcePath.trim()}
-                  onClick={() => void handleInspectCustomPath(customSourcePath)}
-                >
-                  体检目录
-                </button>
-              </div>
-
-              {customCandidate && (
-                <div className="flex flex-col gap-2 border-t border-line pt-3">
-                  <div className="flex items-center justify-between text-xs text-muted">
-                    <span>自定义目录体检结果</span>
-                    <button
-                      type="button"
-                      className="rs-inline-link"
-                      onClick={() => setCustomCandidate(null)}
-                    >
-                      清除结果
-                    </button>
-                  </div>
-                  {renderCandidateCard(customCandidate)}
-                </div>
-              )}
-            </section>
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="relative min-w-[220px] flex-1 max-w-sm">
-                <Search
-                  size={13}
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
-                />
-                <input
-                  type="text"
-                  value={advancedQuery}
-                  onChange={(e) => setAdvancedQuery(e.target.value)}
-                  placeholder="按名称或路径筛选…"
-                  aria-label="筛选高阶迁移项"
-                  className="rs-input w-full pl-8 pr-7 text-xs"
-                />
-                {advancedQuery && (
+                {query && (
                   <button
                     type="button"
                     aria-label="清空筛选"
-                    className="rs-icon-btn absolute right-1 top-1/2 -translate-y-1/2"
-                    onClick={() => setAdvancedQuery('')}
+                    className="rs-icon-btn shrink-0"
+                    onClick={() => setQuery('')}
                   >
                     <X size={12} />
                   </button>
@@ -675,70 +647,63 @@ export function MigratorView({
 
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted">
                 <Checkbox
-                  checked={hideBlocked}
-                  label="隐藏不可迁移项"
-                  onChange={setHideBlocked}
+                  checked={showSystemComponents}
+                  label="显示底层组件/补丁"
+                  onChange={setShowSystemComponents}
                 />
                 <span>
-                  隐藏不可迁移项
-                  {filteredAdvanced.blockedCount > 0 ? `（${filteredAdvanced.blockedCount}）` : ''}
+                  显示底层组件/补丁 (
+                  {showSystemComponents
+                    ? candidates.filter((c) => c.isSystemComponent).length
+                    : summary.hiddenSystemComponentCount}
+                  )
                 </span>
               </label>
             </div>
 
-            {advancedError && (
-              <Notice tone="danger" title="高阶迁移扫描失败">
-                {advancedError}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {FILTER_OPTIONS.map((opt) => {
+                const activeFilter = filterTab === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setFilterTab(opt.value)}
+                    className={`rounded-full px-3 py-1 text-xs transition-colors ${
+                      activeFilter
+                        ? 'bg-accent text-white font-medium'
+                        : 'bg-hover text-muted hover:text-fg'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {scanError && (
+              <Notice tone="danger" title="扫描失败">
+                {scanError}
               </Notice>
             )}
 
-            {advancedLoading && !advancedLoaded ? (
+            {loading && !loaded ? (
               <section className="rs-card flex items-center justify-center gap-2.5 p-10 text-sm text-muted">
                 <LoaderCircle size={16} className="animate-spin" />
-                正在扫描开发者环境与已安装程序…
+                正在原生扫描注册表、商店应用与常见缓存目录…
+              </section>
+            ) : visibleItems.length === 0 ? (
+              <section className="rs-card flex flex-col items-center gap-2.5 p-10 text-center">
+                <FolderSync size={28} strokeWidth={1.5} className="text-muted" />
+                <div className="text-sm font-medium">没有匹配的软件条目</div>
+                <p className="max-w-md text-xs text-muted">
+                  可尝试切换筛选标签、清空搜索关键字，或点击右上角「手动选择目录」体检任意本地文件夹。
+                </p>
               </section>
             ) : (
-              <>
-                <section className="flex flex-col gap-2">
-                  <div className="flex items-baseline justify-between px-0.5">
-                    <h2 className="text-sm font-semibold">开发者环境大户</h2>
-                    <span className="text-xs text-muted tabular-nums">
-                      {filteredAdvanced.devCache.length} 项
-                    </span>
-                  </div>
-                  {filteredAdvanced.devCache.length === 0 ? (
-                    <div className="rs-card px-4 py-5 text-center text-xs text-muted">
-                      暂无匹配的开发者环境大户目录
-                    </div>
-                  ) : (
-                    <div className="flex flex-col gap-2">
-                      {filteredAdvanced.devCache.map((item) =>
-                        renderCandidateCard(item, { muted: item.riskLevel === 'blocked' }),
-                      )}
-                    </div>
-                  )}
-                </section>
-
-                <section className="flex flex-col gap-2">
-                  <div className="flex items-baseline justify-between px-0.5">
-                    <h2 className="text-sm font-semibold">已安装 Win32 程序</h2>
-                    <span className="text-xs text-muted tabular-nums">
-                      {filteredAdvanced.win32Apps.length} 项
-                    </span>
-                  </div>
-                  {filteredAdvanced.win32Apps.length === 0 ? (
-                    <div className="rs-card px-4 py-5 text-center text-xs text-muted">
-                      暂无匹配的已安装 Win32 程序
-                    </div>
-                  ) : (
-                    <div className="flex flex-col gap-2">
-                      {filteredAdvanced.win32Apps.map((item) =>
-                        renderCandidateCard(item, { muted: item.riskLevel === 'blocked' }),
-                      )}
-                    </div>
-                  )}
-                </section>
-              </>
+              <div className="flex flex-col gap-2">
+                {visibleItems.map((item) => renderCandidateRow(item))}
+              </div>
             )}
           </div>
         )}
@@ -761,7 +726,7 @@ export function MigratorView({
                 <ShieldCheck size={28} strokeWidth={1.5} className="text-muted" />
                 <div className="text-sm font-medium">暂无已迁移记录</div>
                 <p className="max-w-md text-xs text-muted">
-                  通过「常用软件」或「高阶迁移」完成跨盘搬家后，记录与健康巡检状态会统一保存在这里，随时支持一键无损回迁。
+                  在「全部软件」列表或通过「手动选择目录」完成跨盘搬家后，记录与健康巡检状态会统一保存在这里，随时支持一键无损回迁。
                 </p>
               </section>
             ) : (
@@ -857,18 +822,122 @@ export function MigratorView({
             )}
           </div>
         )}
+
+        {cliMounted && (
+          <div hidden={activeTab !== 'cliPaths'}>
+            <CliPathsView
+              active={active && activeTab === 'cliPaths'}
+              refreshKey={cliRefreshKey}
+              onOnSystemDriveCountChange={setCliOnSystemDriveCount}
+              onOpenDevCacheCleaner={onOpenDevCacheCleaner}
+              onSwitchToAllSoftware={() => onTabChange('all')}
+              onNotify={onNotify}
+            />
+          </div>
+        )}
       </div>
 
-      {gateOpen && (
-        <AdvancedMigrationGateModal
-          onCancel={() => setGateOpen(false)}
-          onAccept={() => {
-            onUpdateSettings({ advancedMigrationAccepted: true });
-            setGateOpen(false);
-            onTabChange('advanced');
-            onNotify({ type: 'success', message: '已解锁高阶迁移功能' });
+      {manualModalOpen && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-6"
+          onClick={() => {
+            if (!inspectingCustom) setManualModalOpen(false);
           }}
-        />
+        >
+          <div
+            className="rs-card flex w-full max-w-2xl flex-col shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="manual-migrate-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="flex items-start gap-3 border-b border-line px-5 py-4">
+              <div className="min-w-0 flex-1">
+                <h2 id="manual-migrate-title" className="text-base font-semibold">
+                  手动选择目录搬家
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  适用于绿色/免安装软件、未注册程序或来自空间分析的大文件夹，先体检再复用统一搬家流程。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rs-btn rs-btn-ghost rs-btn-sm px-1.5"
+                aria-label="关闭"
+                disabled={inspectingCustom}
+                onClick={() => setManualModalOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            <div className="flex flex-col gap-3 px-5 py-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={customSourcePath}
+                  onChange={(e) => setCustomSourcePath(e.target.value)}
+                  placeholder="输入或浏览要搬家的本地源目录路径…"
+                  aria-label="手动源目录路径"
+                  className="rs-input min-w-[220px] flex-1 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  className="rs-btn shrink-0"
+                  disabled={inspectingCustom}
+                  onClick={() => void handlePickCustomTarget()}
+                >
+                  <FolderOpen size={14} />
+                  浏览文件夹
+                </button>
+                <button
+                  type="button"
+                  className="rs-btn rs-btn-primary shrink-0"
+                  disabled={inspectingCustom || !customSourcePath.trim()}
+                  onClick={() => void inspectCustomPath(customSourcePath)}
+                >
+                  {inspectingCustom ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : (
+                    <FolderPlus size={14} />
+                  )}
+                  开始体检
+                </button>
+              </div>
+
+              {customError && (
+                <Notice tone="danger" title="目录体检失败">
+                  {customError}
+                </Notice>
+              )}
+
+              {inspectingCustom && !customCandidate && (
+                <div className="flex items-center justify-center gap-2 rounded-card border border-line px-4 py-6 text-xs text-muted">
+                  <LoaderCircle size={14} className="animate-spin" />
+                  正在执行安全红线检测与体积测算…
+                </div>
+              )}
+
+              {customCandidate && (
+                <div className="flex flex-col gap-2">
+                  <div className="text-xs text-muted">体检结果</div>
+                  {renderCandidateRow(customCandidate, { inModal: true })}
+                </div>
+              )}
+            </div>
+
+            <footer className="flex justify-end border-t border-line px-5 py-3">
+              <button
+                type="button"
+                className="rs-btn"
+                disabled={inspectingCustom}
+                onClick={() => setManualModalOpen(false)}
+              >
+                关闭
+              </button>
+            </footer>
+          </div>
+        </div>
       )}
 
       {flowTarget && (
@@ -885,7 +954,7 @@ export function MigratorView({
           onNotify={onNotify}
           onUacCancelled={() => {
             setFlowTarget(null);
-            onNotify({ type: 'info', message: '已取消管理员授权' });
+            onNotify({ type: 'info', message: '已取消管理员授权，原目录未做任何改动' });
           }}
         />
       )}

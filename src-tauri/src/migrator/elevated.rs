@@ -43,6 +43,8 @@ pub enum ElevatedAction {
         #[serde(default)]
         category: Option<MigrationCategory>,
         harden_acl: bool,
+        #[serde(default)]
+        allow_high_risk: bool,
     },
     Restore {
         record: MigrationRecord,
@@ -805,20 +807,20 @@ mod win32 {
         match finished {
             Some((true, Some(result), _)) => Ok(result),
             Some((false, _, Some(err_msg))) => Err(MigratorError::Io {
-                context: "elevated migration worker failed".to_string(),
+                context: "管理员迁移进程执行失败".to_string(),
                 message: err_msg,
             }),
             Some((false, _, None)) => Err(MigratorError::Io {
-                context: "elevated migration worker failed".to_string(),
-                message: format!("worker exited with code {exit_code}"),
+                context: "管理员迁移进程执行失败".to_string(),
+                message: format!("子进程异常退出（退出码 {exit_code}）"),
             }),
             Some((true, None, _)) => Err(MigratorError::Io {
-                context: "elevated migration worker protocol error".to_string(),
-                message: "worker reported success without result payload".to_string(),
+                context: "管理员迁移进程协议异常".to_string(),
+                message: "子进程未返回迁移结果".to_string(),
             }),
             None => Err(MigratorError::Io {
-                context: "elevated migration worker terminated unexpectedly".to_string(),
-                message: format!("worker exited with code {exit_code} without sending result"),
+                context: "管理员迁移进程意外退出".to_string(),
+                message: format!("子进程未发送结果即已退出（退出码 {exit_code}）"),
             }),
         }
     }
@@ -959,6 +961,7 @@ mod win32 {
                 name,
                 category: _,
                 harden_acl,
+                allow_high_risk,
             } => {
                 let src = PathBuf::from(source_path);
                 let dst = PathBuf::from(target_path);
@@ -969,6 +972,7 @@ mod win32 {
                     target_path: dst,
                     app_data_dir: app_data_dir.to_path_buf(),
                     requires_admin: true,
+                    allow_high_risk: *allow_high_risk,
                     options: MigrationOptions {
                         skip_ledger_write: true,
                         harden_program_files_acl: should_harden,
@@ -1116,6 +1120,7 @@ mod tests {
                     name: "SampleApp".to_string(),
                     category: Some(MigrationCategory::SystemApp),
                     harden_acl: true,
+                    allow_high_risk: false,
                 },
             },
             ElevatedJob {
