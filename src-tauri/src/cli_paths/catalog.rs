@@ -876,9 +876,10 @@ mod tests {
         let (val_default, src_default, _) =
             read_key_state_with(pip_spec, key_spec, None, None, home, local, |_| None);
         assert_eq!(src_default, CliValueSource::Default);
+        let expected_default = local.join("pip").join("Cache");
         assert_eq!(
             val_default.as_deref(),
-            Some(r"C:\Users\dev\AppData\Local\pip\Cache")
+            Some(expected_default.to_string_lossy().as_ref())
         );
 
         let (val_hklm, src_hklm, _) =

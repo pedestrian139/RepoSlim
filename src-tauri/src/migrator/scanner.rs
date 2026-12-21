@@ -1968,10 +1968,18 @@ fn build_candidate_id(category: MigrationCategory, display_path: &str) -> String
 }
 
 fn build_suggested_subpath(name: &str, source_path: &Path) -> String {
-    let leaf = source_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
+    let raw = source_path.to_string_lossy();
+    let leaf = raw
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| {
+            let t = s.trim();
+            !t.is_empty()
+                && !(t.len() == 2
+                    && t.as_bytes()[0].is_ascii_alphabetic()
+                    && t.as_bytes()[1] == b':')
+        })
         .unwrap_or(name);
     let sanitized: String = leaf
         .trim()
