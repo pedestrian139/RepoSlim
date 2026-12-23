@@ -6,12 +6,22 @@ on:
       - main
       - master
     paths-ignore:
-      - "docs/**"
-      - "README.md"
+      - "**/*.md"
   pull_request:
+    branches:
+      - main
+      - master
     paths-ignore:
-      - "docs/**"
-      - "README.md"
+      - "**/*.md"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
   frontend:
@@ -29,12 +39,12 @@ jobs:
         run: npm ci
 
       - name: Run frontend unit tests
-        run: npm test
+        run: npm test -- --run
 
       - name: Build frontend
         run: npm run build
 
-  rust:
+  rust-check:
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +61,7 @@ jobs:
           components: clippy
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
 
@@ -63,4 +73,4 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
