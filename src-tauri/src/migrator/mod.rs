@@ -6,6 +6,7 @@
 
 pub mod elevated;
 pub mod engine;
+pub mod health;
 pub mod journal;
 pub mod preflight;
 pub mod process_lock;
@@ -27,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, strip_verbatim_prefix_str, to_fs_path};
 
 pub use engine::{migrate_directory, restore_migrated_dir, RestoreReport, RestoreRequest};
+pub use health::{
+    inspect_migrated_records_in_dir, repair_rebuild_junction_core, repair_relink_target_core,
+    repair_remove_orphan_record_core, RecordHealthDiagnostic, RecordHealthStatus,
+};
 pub use journal::{
     inspect_migration_health, load_migrations, read_journal, recover_incomplete_journal,
     remove_orphan_migration_record, JournalStage, MigrationHealthItem,

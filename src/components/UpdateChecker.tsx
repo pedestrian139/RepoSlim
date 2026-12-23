@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Update } from '@tauri-apps/plugin-updater';
 import {
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   Download,
   ExternalLink,
   LoaderCircle,
@@ -14,25 +14,30 @@ import {
   classifyUpdateError,
   downloadAndInstallUpdate,
   formatByteSize,
+  formatUpdateTargetSummary,
+  getUpdateRuntimeInfo,
   openGitHubReleases,
+  type AppUpdate,
   type ClassifiedUpdateError,
   type DownloadProgress,
+  type UpdateRuntimeInfo,
 } from '../lib/updater';
 
 type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
-  | { kind: 'up-to-date' }
-  | { kind: 'available'; update: Update }
-  | { kind: 'downloading'; update: Update; progress: DownloadProgress }
+  | { kind: 'up-to-date'; runtime: UpdateRuntimeInfo | null }
+  | { kind: 'available'; update: AppUpdate }
+  | { kind: 'downloading'; update: AppUpdate; progress: DownloadProgress }
   | { kind: 'error'; error: ClassifiedUpdateError };
 
 export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
   const [state, setState] = useState<UpdateState>({ kind: 'idle' });
+  const [showErrorDetail, setShowErrorDetail] = useState(false);
   const [panelTop, setPanelTop] = useState(46);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
-  const pendingUpdateRef = useRef<Update | null>(null);
+  const pendingUpdateRef = useRef<AppUpdate | null>(null);
 
   const releasePendingUpdate = useCallback(() => {
     const current = pendingUpdateRef.current;
@@ -61,6 +66,7 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
     if (state.kind === 'checking' || state.kind === 'downloading') return;
     measurePanelTop();
     releasePendingUpdate();
+    setShowErrorDetail(false);
     setState({ kind: 'checking' });
 
     try {
@@ -70,13 +76,16 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
         return;
       }
       if (!update) {
-        setState({ kind: 'up-to-date' });
+        const runtime = await getUpdateRuntimeInfo();
+        if (!mountedRef.current) return;
+        setState({ kind: 'up-to-date', runtime });
         return;
       }
       pendingUpdateRef.current = update;
       setState({ kind: 'available', update });
     } catch (err) {
       if (!mountedRef.current) return;
+      setShowErrorDetail(false);
       setState({ kind: 'error', error: classifyUpdateError(err) });
     }
   }, [measurePanelTop, releasePendingUpdate, state.kind]);
@@ -84,6 +93,7 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
   const handleInstall = useCallback(async () => {
     if (state.kind !== 'available') return;
     const { update } = state;
+    setShowErrorDetail(false);
     setState({
       kind: 'downloading',
       update,
@@ -101,6 +111,7 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
     } catch (err) {
       if (!mountedRef.current) return;
       releasePendingUpdate();
+      setShowErrorDetail(false);
       setState({ kind: 'error', error: classifyUpdateError(err) });
     }
   }, [releasePendingUpdate, state]);
@@ -108,6 +119,7 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
   const handleDismiss = useCallback(() => {
     if (state.kind === 'downloading') return;
     releasePendingUpdate();
+    setShowErrorDetail(false);
     setState({ kind: 'idle' });
   }, [releasePendingUpdate, state.kind]);
 
@@ -121,6 +133,13 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
   const normalizedCurrent = currentVersion.startsWith('v')
     ? currentVersion
     : `v${currentVersion}`;
+
+  const upToDateSummary =
+    state.kind === 'up-to-date' ? formatUpdateTargetSummary(state.runtime) : null;
+  const activeTargetSummary =
+    state.kind === 'available' || state.kind === 'downloading'
+      ? formatUpdateTargetSummary(state.update.runtime)
+      : null;
 
   return (
     <>
@@ -157,6 +176,11 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
               <div className="min-w-0 flex-1">
                 <p className="text-[13px] font-medium">已是最新版本</p>
                 <p className="mt-0.5 text-[12px] text-muted">当前版本 {normalizedCurrent}</p>
+                {upToDateSummary && (
+                  <p className="mt-1 break-all text-[11px] text-muted">
+                    {upToDateSummary.modeLabel}
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -194,6 +218,18 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
                 </button>
               </div>
 
+              {activeTargetSummary && (
+                <div className="space-y-1 rounded-ctl border border-line bg-hover px-2.5 py-2 text-[11px] leading-snug">
+                  <p className="font-medium text-fg">{activeTargetSummary.modeLabel}</p>
+                  <p className="select-text break-all font-mono text-muted">
+                    {activeTargetSummary.targetLabel}
+                  </p>
+                  {activeTargetSummary.writableWarning && (
+                    <p className="text-danger">{activeTargetSummary.writableWarning}</p>
+                  )}
+                </div>
+              )}
+
               {state.update.body && (
                 <div className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-ctl border border-line bg-hover px-2.5 py-2 text-[12px] leading-relaxed text-fg">
                   {state.update.body}
@@ -211,7 +247,8 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
                 <button
                   type="button"
                   onClick={handleInstall}
-                  className="inline-flex items-center gap-1.5 rounded-ctl bg-accent px-2.5 py-1 text-[12px] font-medium text-on-accent transition-opacity hover:opacity-90"
+                  disabled={Boolean(activeTargetSummary?.writableWarning)}
+                  className="inline-flex items-center gap-1.5 rounded-ctl bg-accent px-2.5 py-1 text-[12px] font-medium text-on-accent transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Download size={12} />
                   立即更新
@@ -242,6 +279,11 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
                   ? `${formatByteSize(state.progress.downloaded)} / ${formatByteSize(state.progress.total)}`
                   : `已下载 ${formatByteSize(state.progress.downloaded)}`}
               </p>
+              {activeTargetSummary && (
+                <p className="select-text break-all font-mono text-[10.5px] leading-snug text-muted">
+                  {activeTargetSummary.targetLabel}
+                </p>
+              )}
             </div>
           )}
 
@@ -258,6 +300,27 @@ export function UpdateChecker({ currentVersion }: { currentVersion: string }) {
                   <X size={14} />
                 </button>
               </div>
+              {state.error.detail && (
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={showErrorDetail}
+                    onClick={() => setShowErrorDetail((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted transition-colors hover:text-fg"
+                  >
+                    <ChevronDown
+                      size={12}
+                      className={`transition-transform ${showErrorDetail ? 'rotate-180' : ''}`}
+                    />
+                    {showErrorDetail ? '收起详情' : '查看详情'}
+                  </button>
+                  {showErrorDetail && (
+                    <pre className="max-h-28 select-text overflow-auto whitespace-pre-wrap break-all rounded-ctl border border-line bg-hover px-2 py-1.5 font-mono text-[11px] leading-snug text-muted">
+                      {state.error.detail}
+                    </pre>
+                  )}
+                </div>
+              )}
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"

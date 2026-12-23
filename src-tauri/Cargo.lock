@@ -2763,9 +2763,15 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "reposlim"
 version = "1.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "futures-util",
  "junction",
+ "minisign-verify",
  "proptest",
  "rayon",
+ "reqwest",
+ "rustls",
+ "semver",
  "serde",
  "serde_json",
  "tauri",
@@ -2775,6 +2781,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "trash",
+ "url",
  "windows-sys 0.59.0",
 ]
 

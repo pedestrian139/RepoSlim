@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeCliTargetRootHints,
+  canTrashCliOldCache,
   CLI_PATHS_LAST_ROOT_STORAGE_KEY,
+  getCliCarrierBadge,
   getCliToolStatusMeta,
   getDefaultCheckedCliToolIds,
   loadLastCliTargetRoot,
@@ -27,6 +29,7 @@ function makeTool(overrides: Partial<CliToolStatusItem>): CliToolStatusItem {
     primarySource: 'default',
     oldDefaultPath: null,
     oldDefaultExists: false,
+    canTrashOldDefault: false,
     canRollback: false,
     hasExistingToolchains: false,
     updatesPathEnv: false,
@@ -150,5 +153,78 @@ describe('cliPaths pure helpers', () => {
       message: '已还原',
     });
     expect(after[0].canRollback).toBe(false);
+  });
+
+  it('partitions the 5 phase-2 tools and maps Maven xmlFile carrier badge', () => {
+    const items = [
+      makeTool({ id: 'conda', name: 'Conda / Mamba', group: 'safeCache', status: 'onSystemDrive' }),
+      makeTool({ id: 'flutter_pub', name: 'Flutter / Dart Pub', group: 'safeCache', status: 'onSystemDrive' }),
+      makeTool({ id: 'bun', name: 'Bun', group: 'safeCache', status: 'onSystemDrive' }),
+      makeTool({
+        id: 'maven',
+        name: 'Maven',
+        group: 'advancedStateful',
+        carrierKind: 'xmlFile',
+        effectiveTiming: 'immediateConfigFile',
+        status: 'onSystemDrive',
+      }),
+      makeTool({
+        id: 'android_avd',
+        name: 'Android AVD / 缓存',
+        group: 'advancedStateful',
+        carrierKind: 'envVar',
+        status: 'onSystemDrive',
+      }),
+    ];
+
+    expect(getDefaultCheckedCliToolIds(items)).toEqual(['conda', 'flutter_pub', 'bun']);
+    const partitioned = partitionCliTools(items);
+    expect(partitioned.detectedSafeCache.map((i) => i.id)).toEqual([
+      'conda',
+      'flutter_pub',
+      'bun',
+    ]);
+    expect(partitioned.detectedAdvanced.map((i) => i.id)).toEqual(['maven', 'android_avd']);
+    expect(getCliCarrierBadge({ id: 'maven', carrierKind: 'xmlFile' })).toBe('settings.xml');
+    expect(getCliCarrierBadge({ id: 'bun', carrierKind: 'envVar' })).toBe('HKCU\\Environment');
+  });
+
+  it('enforces old-cache Recycle-Bin button eligibility strictly', () => {
+    const eligible = makeTool({
+      id: 'conda',
+      group: 'safeCache',
+      status: 'redirectedOffSystemDrive',
+      oldDefaultPath: 'C:\\Users\\dev\\.conda\\pkgs',
+      oldDefaultExists: true,
+      canTrashOldDefault: true,
+    });
+    expect(canTrashCliOldCache(eligible, { exists: true, sizeBytes: 4096 })).toBe(true);
+    expect(canTrashCliOldCache(eligible, { exists: true, sizeBytes: 0 })).toBe(false);
+    expect(canTrashCliOldCache(eligible, null)).toBe(false);
+
+    expect(
+      canTrashCliOldCache(
+        { ...eligible, group: 'advancedStateful' },
+        { exists: true, sizeBytes: 4096 },
+      ),
+    ).toBe(false);
+    expect(
+      canTrashCliOldCache(
+        { ...eligible, status: 'junctionMigrated' },
+        { exists: true, sizeBytes: 4096 },
+      ),
+    ).toBe(false);
+    expect(
+      canTrashCliOldCache(
+        { ...eligible, canTrashOldDefault: false },
+        { exists: true, sizeBytes: 4096 },
+      ),
+    ).toBe(false);
+    expect(
+      canTrashCliOldCache(
+        { ...eligible, id: 'winget' },
+        { exists: true, sizeBytes: 4096 },
+      ),
+    ).toBe(false);
   });
 });

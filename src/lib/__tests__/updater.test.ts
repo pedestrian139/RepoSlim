@@ -4,7 +4,9 @@ import {
   classifyUpdateError,
   createProgressTracker,
   formatByteSize,
+  formatUpdateTargetSummary,
   GITHUB_RELEASES_URL,
+  type UpdateRuntimeInfo,
 } from '../updater';
 
 describe('updater progress tracking', () => {
@@ -67,31 +69,83 @@ describe('classifyUpdateError', () => {
   });
 
   it('classifies missing or placeholder pubkey errors', () => {
-    const res = classifyUpdateError(new Error('invalid pubkey: REPLACE_WITH_TAURI_UPDATER_PUBKEY'));
+    const msg = 'invalid pubkey: REPLACE_WITH_TAURI_UPDATER_PUBKEY';
+    const res = classifyUpdateError(new Error(msg));
     expect(res.code).toBe('pubkey-missing');
     expect(res.canOpenReleaseFallback).toBe(true);
     expect(res.message).toContain('公钥');
+    expect(res.detail).toBe(msg);
   });
 
   it('classifies timeout errors', () => {
-    const res = classifyUpdateError(new Error('request timed out while fetching latest.json'));
+    const msg = 'request timed out while fetching latest.json';
+    const res = classifyUpdateError(new Error(msg));
     expect(res.code).toBe('timeout');
     expect(res.canOpenReleaseFallback).toBe(true);
     expect(res.message).toContain('超时');
+    expect(res.detail).toBe(msg);
   });
 
   it('classifies network errors', () => {
-    const res = classifyUpdateError(new Error('error sending request for url: dns error'));
+    const msg = 'error sending request for url: dns error';
+    const res = classifyUpdateError(new Error(msg));
     expect(res.code).toBe('network');
     expect(res.canOpenReleaseFallback).toBe(true);
     expect(res.message).toContain('网络');
+    expect(res.detail).toBe(msg);
   });
 
-  it('classifies GitHub HTTP errors', () => {
-    const res = classifyUpdateError('GitHub release latest.json returned status 404');
-    expect(res.code).toBe('github');
-    expect(res.canOpenReleaseFallback).toBe(true);
-    expect(res.message).toContain('GitHub');
+  it('classifies TLS, certificate, and proxy errors with GitHub URLs as network', () => {
+    const cases = [
+      'error sending request for url (https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json): tls handshake eof',
+      'https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json: certificate verify failed',
+      'https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json: SSL error',
+      'https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json: proxy connection failed',
+    ];
+    for (const msg of cases) {
+      const res = classifyUpdateError(new Error(msg));
+      expect(res.code).toBe('network');
+      expect(res.detail).toBe(msg);
+      expect(res.message).toMatch(/网络|代理|证书/);
+    }
+  });
+
+  it('prioritizes signature errors even when the message contains a GitHub URL', () => {
+    const cases = [
+      'failed to verify signature for https://github.com/pedestrian139/RepoSlim/releases/download/v1.1.0/RepoSlim.exe',
+      'minisign verification failed for https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json',
+      'pubkey mismatch while validating https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json',
+    ];
+    for (const msg of cases) {
+      const res = classifyUpdateError(new Error(msg));
+      expect(res.code).toBe('signature');
+      expect(res.detail).toBe(msg);
+      expect(res.message).toContain('签名');
+    }
+  });
+
+  it('classifies GitHub HTTP and updater feed errors precisely', () => {
+    const cases = [
+      'Could not fetch a valid release JSON from the remote',
+      'GitHub release latest.json returned status 403',
+      'GitHub release latest.json returned status 404',
+    ];
+    for (const msg of cases) {
+      const res = classifyUpdateError(msg);
+      expect(res.code).toBe('github');
+      expect(res.canOpenReleaseFallback).toBe(true);
+      expect(res.message).toContain('GitHub');
+      expect(res.detail).toBe(msg);
+    }
+  });
+
+  it('does not misclassify generic parse errors containing a GitHub URL as github', () => {
+    const msg =
+      'failed to parse JSON from https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json: expected value at line 1';
+    const res = classifyUpdateError(new Error(msg));
+    expect(res.code).toBe('unknown');
+    expect(res.detail).toBe(msg);
+    expect(res.message).toContain(msg);
   });
 
   it('falls back to friendly unknown error with GitHub link enabled', () => {
@@ -99,5 +153,87 @@ describe('classifyUpdateError', () => {
     expect(res.code).toBe('unknown');
     expect(res.canOpenReleaseFallback).toBe(true);
     expect(res.message).toContain('unexpected failure');
+    expect(res.detail).toBe('unexpected failure');
+  });
+
+  it('omits detail when error message is empty', () => {
+    const res = classifyUpdateError('   ');
+    expect(res.code).toBe('unknown');
+    expect(res.detail).toBeUndefined();
+    expect(res.canOpenReleaseFallback).toBe(true);
+  });
+
+  it('classifies unwritable portable directory and permission errors while preserving detail', () => {
+    const cases = [
+      'PORTABLE_DIR_NOT_WRITABLE: 当前目录不可写（C:\\Program Files\\RepoSlim）',
+      'Access is denied (os error 5)',
+      'permission denied while creating update temp file',
+    ];
+    for (const msg of cases) {
+      const res = classifyUpdateError(new Error(msg));
+      expect(res.code).toBe('permission');
+      expect(res.canOpenReleaseFallback).toBe(true);
+      expect(res.detail).toBe(msg);
+      expect(res.message).toMatch(/不可写|受保护目录|管理员/);
+    }
+  });
+});
+
+describe('formatUpdateTargetSummary', () => {
+  it('returns null for null runtime or non-Windows platforms', () => {
+    expect(formatUpdateTargetSummary(null)).toBeNull();
+    const macRuntime: UpdateRuntimeInfo = {
+      mode: 'non_windows',
+      exePath: '/Applications/RepoSlim.app/Contents/MacOS/RepoSlim',
+      exeDir: '/Applications/RepoSlim.app/Contents/MacOS',
+      exeName: 'RepoSlim',
+      writable: true,
+    };
+    expect(formatUpdateTargetSummary(macRuntime)).toBeNull();
+  });
+
+  it('formats writable Windows portable target summary', () => {
+    const runtime: UpdateRuntimeInfo = {
+      mode: 'portable',
+      exePath: 'D:\\Tools\\RepoSlim\\RepoSlim.exe',
+      exeDir: 'D:\\Tools\\RepoSlim',
+      exeName: 'RepoSlim.exe',
+      writable: true,
+    };
+    expect(formatUpdateTargetSummary(runtime)).toEqual({
+      modeLabel: 'Windows 便携版（原地热替换）',
+      targetLabel: '将直接原地更新至：D:\\Tools\\RepoSlim\\RepoSlim.exe',
+      writableWarning: null,
+    });
+  });
+
+  it('includes a warning for unwritable Windows portable directory', () => {
+    const runtime: UpdateRuntimeInfo = {
+      mode: 'portable',
+      exePath: 'C:\\Program Files\\RepoSlim\\RepoSlim.exe',
+      exeDir: 'C:\\Program Files\\RepoSlim',
+      exeName: 'RepoSlim.exe',
+      writable: false,
+      writableError: 'Access is denied',
+    };
+    const summary = formatUpdateTargetSummary(runtime);
+    expect(summary?.modeLabel).toBe('Windows 便携版（原地热替换）');
+    expect(summary?.targetLabel).toBe('将直接原地更新至：C:\\Program Files\\RepoSlim\\RepoSlim.exe');
+    expect(summary?.writableWarning).toMatch(/不可写|Program Files|管理员/);
+  });
+
+  it('formats Windows NSIS target summary with exeDir', () => {
+    const runtime: UpdateRuntimeInfo = {
+      mode: 'installed_nsis',
+      exePath: 'D:\\Apps\\RepoSlim\\RepoSlim.exe',
+      exeDir: 'D:\\Apps\\RepoSlim',
+      exeName: 'RepoSlim.exe',
+      writable: true,
+    };
+    expect(formatUpdateTargetSummary(runtime)).toEqual({
+      modeLabel: 'Windows 安装版（原目录覆盖）',
+      targetLabel: '将直接原地更新至：D:\\Apps\\RepoSlim',
+      writableWarning: null,
+    });
   });
 });

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { Cpu, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
+import { Cpu, Database, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
 import pkg from '../../package.json';
 import { UpdateChecker } from './UpdateChecker';
 
-export type ViewKey = 'cleanup' | 'migrator' | 'memory' | 'logs' | 'settings';
+export type ViewKey = 'cleanup' | 'migrator' | 'heavyStorage' | 'memory' | 'logs' | 'settings';
 
 const FALLBACK_VERSION = `v${pkg.version}`;
 
@@ -13,6 +13,7 @@ type Props = {
   isMac: boolean;
   showMemoryRelease: boolean;
   showMigrator: boolean;
+  showHeavyStorage: boolean;
   onNavigate: (view: ViewKey) => void;
 };
 
@@ -33,6 +34,7 @@ export function Sidebar({
   isMac,
   showMemoryRelease,
   showMigrator,
+  showHeavyStorage,
   onNavigate,
 }: Props) {
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
@@ -57,6 +59,9 @@ export function Sidebar({
   const navItems = [
     { key: 'cleanup' as const, label: '空间清理', Icon: HardDrive },
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
+    ...(showHeavyStorage
+      ? [{ key: 'heavyStorage' as const, label: '大户治理', Icon: Database }]
+      : []),
     ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
   ];

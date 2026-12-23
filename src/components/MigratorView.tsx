@@ -43,6 +43,7 @@ import { Checkbox } from './Checkbox';
 import { CliPathsView } from './CliPathsView';
 import type { ToastInput } from './DynamicIslandToast';
 import { MigrationFlowModal, type MigrationFlowTarget } from './MigrationFlowModal';
+import { MigrationHealthPanel } from './MigrationHealthPanel';
 import { Notice } from './Notice';
 import { Segmented } from './Segmented';
 
@@ -306,6 +307,7 @@ export function MigratorView({
   const [migratedItems, setMigratedItems] = useState<MigrationHealthEntry[]>([]);
   const [migratedLoading, setMigratedLoading] = useState(false);
   const [migratedError, setMigratedError] = useState<string | null>(null);
+  const [healthRefreshKey, setHealthRefreshKey] = useState(0);
 
   // Active flow & orphan removal modals
   const [flowTarget, setFlowTarget] = useState<MigrationFlowTarget | null>(null);
@@ -350,6 +352,7 @@ export function MigratorView({
       if (seq !== migratedSeqRef.current) return;
       setMigratedItems(entries);
       onMigratedCountChange(entries.length);
+      setHealthRefreshKey((k) => k + 1);
     } catch (e) {
       if (seq !== migratedSeqRef.current) return;
       setMigratedError(toErrorMessage(e));
@@ -710,6 +713,17 @@ export function MigratorView({
 
         {activeTab === 'migrated' && (
           <div className="flex flex-col gap-3 pb-4">
+            <MigrationHealthPanel
+              recordsCount={migratedItems.length}
+              refreshSignal={healthRefreshKey}
+              onOpenFolder={handleOpenFolder}
+              onRepaired={() => {
+                void loadMigrated();
+                void loadCandidates();
+              }}
+              onNotify={onNotify}
+            />
+
             {migratedError && (
               <Notice tone="danger" title="读取已迁移账本失败">
                 {migratedError}

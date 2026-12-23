@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config_files;
 pub mod env_win;
 pub mod ledger;
+pub mod old_cache_cleaner;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -66,6 +67,7 @@ pub enum CliCarrierKind {
     EnvVar,
     IniFile,
     JsoncFile,
+    XmlFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,8 @@ pub struct CliToolStatusItem {
     pub primary_source: CliValueSource,
     pub old_default_path: Option<String>,
     pub old_default_exists: bool,
+    #[serde(default)]
+    pub can_trash_old_default: bool,
     pub can_rollback: bool,
     pub has_existing_toolchains: bool,
     pub updates_path_env: bool,
@@ -243,7 +247,7 @@ pub struct CliPathRollbackResult {
 // Path Normalization & C1–C7 Security Guardrails
 // ---------------------------------------------------------------------------
 
-fn is_bare_drive_root(s: &str) -> bool {
+pub(crate) fn is_bare_drive_root(s: &str) -> bool {
     let trimmed = s.trim().replace('/', r"\");
     let b = trimmed.as_bytes();
     match b.len() {
@@ -253,7 +257,7 @@ fn is_bare_drive_root(s: &str) -> bool {
     }
 }
 
-fn normalize_clean_win_path(raw: &str) -> String {
+pub(crate) fn normalize_clean_win_path(raw: &str) -> String {
     let trimmed = strip_verbatim_prefix_str(raw.trim()).replace('/', r"\");
     let b = trimmed.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
@@ -288,7 +292,7 @@ fn join_win_path(base: &str, sub: &str) -> String {
     }
 }
 
-fn paths_same_or_parent_child(a: &str, b: &str) -> bool {
+pub(crate) fn paths_same_or_parent_child(a: &str, b: &str) -> bool {
     let na = normalize_clean_win_path(a).to_ascii_lowercase();
     let nb = normalize_clean_win_path(b).to_ascii_lowercase();
     if na.is_empty() || nb.is_empty() {
@@ -568,7 +572,7 @@ fn suggest_default_target_root(sys_drive: &str) -> String {
 fn carrier_label(spec: &ToolSpec, config_path: Option<&Path>) -> String {
     match spec.carrier_kind {
         CliCarrierKind::EnvVar => r"HKCU\Environment".to_string(),
-        CliCarrierKind::IniFile | CliCarrierKind::JsoncFile => config_path
+        CliCarrierKind::IniFile | CliCarrierKind::JsoncFile | CliCarrierKind::XmlFile => config_path
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "配置文件".to_string()),
     }
@@ -646,7 +650,7 @@ pub fn measure_cli_path_sizes(
 }
 
 #[cfg(windows)]
-fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
+pub(crate) fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -727,7 +731,7 @@ fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
 }
 
 #[cfg(not(windows))]
-fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
+pub(crate) fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
     let mut stack = vec![root.to_path_buf()];
     let mut total_bytes: u64 = 0;
     let mut total_files: u64 = 0;
@@ -818,6 +822,21 @@ pub fn preview_cli_path_changes(
                 match config_files::read_config_bytes_optional(cfg_p) {
                     Ok(Some(bytes)) => {
                         if let Err(err) = config_files::decode_utf8_strict(&bytes) {
+                            tool_errors.push(err);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => tool_errors.push(err),
+                }
+            }
+        }
+
+        // Fail closed on malformed XML or non-UTF-8 Maven settings.xml.
+        if spec.carrier_kind == CliCarrierKind::XmlFile {
+            if let Some(ref cfg_p) = config_path {
+                match config_files::read_config_bytes_optional(cfg_p) {
+                    Ok(Some(bytes)) => {
+                        if let Err(err) = config_files::read_maven_local_repository_from_bytes(&bytes) {
                             tool_errors.push(err);
                         }
                     }
@@ -1167,6 +1186,32 @@ fn apply_single_tool(
                 config_files::apply_winget_fields_in_bytes(existing_bytes.as_deref(), &updates)?;
             config_files::atomic_write_config(cfg_p, &next_bytes)?;
         }
+        CliCarrierKind::XmlFile => {
+            let cfg_p = config_path.ok_or_else(|| "无法解析 Maven settings.xml 路径".to_string())?;
+            let existing_bytes = config_files::read_config_bytes_optional(cfg_p)?;
+            let prev_val = match existing_bytes.as_deref() {
+                Some(b) => config_files::read_maven_local_repository_from_bytes(b)?,
+                None => None,
+            };
+            let mut next_bytes = existing_bytes;
+            for kd in &diff.key_diffs {
+                config_baselines.insert(
+                    kd.key_id.clone(),
+                    ConfigKeyBaseline {
+                        original_value: prev_val.clone(),
+                        section_existed_before: true,
+                    },
+                );
+                next_bytes = Some(config_files::set_maven_local_repository_in_bytes(
+                    next_bytes.as_deref(),
+                    &kd.new_value,
+                )?);
+                current_targets.insert(kd.key_id.clone(), kd.new_value.clone());
+            }
+            if let Some(bytes) = next_bytes {
+                config_files::atomic_write_config(cfg_p, &bytes)?;
+            }
+        }
     }
 
     upsert_ledger_entry_preserving_baseline(
@@ -1293,6 +1338,33 @@ pub fn rollback_cli_path(
                 }
             }
         }
+        CliCarrierKind::XmlFile => {
+            let cfg_p_str = entry
+                .config_file_path
+                .as_deref()
+                .ok_or_else(|| "账本缺少 Maven settings.xml 路径".to_string())?;
+            let cfg_p = Path::new(cfg_p_str);
+            if let Some(bytes) = config_files::read_config_bytes_optional(cfg_p)? {
+                let created = !entry.file_existed_before;
+                let baseline_val = entry
+                    .config_baselines
+                    .get("localRepository")
+                    .and_then(|b| b.original_value.as_deref());
+                match config_files::rollback_maven_local_repository_in_bytes(
+                    &bytes,
+                    baseline_val,
+                    created,
+                )? {
+                    ConfigRollbackAction::Write(next) => {
+                        config_files::atomic_write_config(cfg_p, &next)?;
+                    }
+                    ConfigRollbackAction::DeleteFile => {
+                        config_files::remove_config_file_if_exists(cfg_p)?;
+                    }
+                    ConfigRollbackAction::NoOp => {}
+                }
+            }
+        }
     }
 
     ledger.entries.remove(tool_id);
@@ -1383,6 +1455,7 @@ mod tests {
                 primary_source: CliValueSource::Default,
                 old_default_path: None,
                 old_default_exists: false,
+                can_trash_old_default: false,
                 can_rollback: false,
                 has_existing_toolchains: false,
                 updates_path_env: false,
@@ -1485,5 +1558,23 @@ mod tests {
         let rbv = serde_json::to_value(&rollback).unwrap();
         assert_eq!(rbv["toolId"], "pip");
         assert_eq!(rbv["broadcastedEnvChange"], true);
+
+        assert_eq!(
+            serde_json::to_value(CliCarrierKind::XmlFile).unwrap(),
+            serde_json::json!("xmlFile")
+        );
+        let trash_res = old_cache_cleaner::CliOldCacheTrashResult {
+            tool_id: "conda".to_string(),
+            tool_name: "Conda / Mamba".to_string(),
+            cleaned_path: r"C:\Users\dev\.conda\pkgs".to_string(),
+            freed_bytes: 2048,
+            file_count: 10,
+            message: "ok".to_string(),
+        };
+        let tv = serde_json::to_value(&trash_res).unwrap();
+        assert_eq!(tv["toolId"], "conda");
+        assert_eq!(tv["cleanedPath"], r"C:\Users\dev\.conda\pkgs");
+        assert_eq!(tv["freedBytes"], 2048);
+        assert_eq!(tv["fileCount"], 10);
     }
 }

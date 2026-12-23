@@ -1,4 +1,4 @@
-//! Built-in catalog of 12 CLI download & cache path tools, zero-subprocess local detection,
+//! Built-in catalog of 17 CLI download & cache path tools, zero-subprocess local detection,
 //! override conflict diagnostics, and NTFS junction/symlink-migrated recognition.
 
 use std::collections::HashSet;
@@ -21,6 +21,7 @@ pub enum ToolKeyKind {
     EnvVar { name: &'static str },
     IniKey { key: &'static str },
     WingetJson { section: &'static str, field: &'static str },
+    MavenXml { tag: &'static str },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,6 +291,70 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         base_notes: &[],
         risk_note: None,
     },
+    ToolSpec {
+        id: "conda",
+        name: "Conda / Mamba",
+        group: CliToolGroup::SafeCache,
+        carrier_kind: CliCarrierKind::EnvVar,
+        effective_timing: CliEffectiveTiming::RestartTerminal,
+        exe_names: &["conda.exe", "conda.bat", "mamba.exe", "micromamba.exe", "conda", "mamba"],
+        keys: &[ToolKeySpec {
+            id: "CONDA_PKGS_DIRS",
+            label: "Conda 包下载缓存目录",
+            display_key: "CONDA_PKGS_DIRS",
+            kind: ToolKeyKind::EnvVar {
+                name: "CONDA_PKGS_DIRS",
+            },
+            target_subdir: r"conda\pkgs",
+            optional_flag: None,
+        }],
+        override_env_vars: &[],
+        updates_cargo_path: false,
+        base_notes: &["仅改道包下载缓存目录 CONDA_PKGS_DIRS，绝不改动已有 conda 环境目录（envs）。"],
+        risk_note: None,
+    },
+    ToolSpec {
+        id: "flutter_pub",
+        name: "Flutter / Dart Pub",
+        group: CliToolGroup::SafeCache,
+        carrier_kind: CliCarrierKind::EnvVar,
+        effective_timing: CliEffectiveTiming::RestartTerminal,
+        exe_names: &["flutter.bat", "flutter.exe", "dart.exe", "dart.bat", "flutter", "dart"],
+        keys: &[ToolKeySpec {
+            id: "PUB_CACHE",
+            label: "Pub 依赖包缓存目录",
+            display_key: "PUB_CACHE",
+            kind: ToolKeyKind::EnvVar { name: "PUB_CACHE" },
+            target_subdir: "pub-cache",
+            optional_flag: None,
+        }],
+        override_env_vars: &[],
+        updates_cargo_path: false,
+        base_notes: &["修改 PUB_CACHE 后，Flutter 与 Dart 均会统一将 pub 依赖缓存写入新目录。"],
+        risk_note: None,
+    },
+    ToolSpec {
+        id: "bun",
+        name: "Bun",
+        group: CliToolGroup::SafeCache,
+        carrier_kind: CliCarrierKind::EnvVar,
+        effective_timing: CliEffectiveTiming::RestartTerminal,
+        exe_names: &["bun.exe", "bunx.exe", "bun", "bunx"],
+        keys: &[ToolKeySpec {
+            id: "BUN_INSTALL_CACHE_DIR",
+            label: "Bun 包缓存目录",
+            display_key: "BUN_INSTALL_CACHE_DIR",
+            kind: ToolKeyKind::EnvVar {
+                name: "BUN_INSTALL_CACHE_DIR",
+            },
+            target_subdir: r"bun\cache",
+            optional_flag: None,
+        }],
+        override_env_vars: &[],
+        updates_cargo_path: false,
+        base_notes: &["仅改道 BUN_INSTALL_CACHE_DIR 包缓存，不改动 BUN_INSTALL 二进制安装目录。"],
+        risk_note: None,
+    },
     // B. Advanced / stateful group (default unchecked, explicit side-effect notes)
     ToolSpec {
         id: "cargo_rustup",
@@ -364,6 +429,50 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         updates_cargo_path: false,
         base_notes: &[],
         risk_note: Some("已有模型不会自动搬移，修改后需重启 Ollama 后台托盘服务才会生效。"),
+    },
+    ToolSpec {
+        id: "maven",
+        name: "Maven",
+        group: CliToolGroup::AdvancedStateful,
+        carrier_kind: CliCarrierKind::XmlFile,
+        effective_timing: CliEffectiveTiming::ImmediateConfigFile,
+        exe_names: &["mvn.cmd", "mvn.bat", "mvn.exe", "mvn"],
+        keys: &[ToolKeySpec {
+            id: "localRepository",
+            label: "Maven 本地仓库目录",
+            display_key: "<localRepository>",
+            kind: ToolKeyKind::MavenXml {
+                tag: "localRepository",
+            },
+            target_subdir: r"maven\repository",
+            optional_flag: None,
+        }],
+        override_env_vars: &[],
+        updates_cargo_path: false,
+        base_notes: &["不改动 M2_HOME；仅无损读写 ~/.m2/settings.xml 的 <localRepository>，完整保留 <mirrors>/<proxies>/<servers> 及注释。"],
+        risk_note: Some("已有本地构件不会自动搬移，切换后首次构建可能重新拉取依赖，且 IDE 若手动覆盖过仓库路径需同步检查。"),
+    },
+    ToolSpec {
+        id: "android_avd",
+        name: "Android AVD / 缓存",
+        group: CliToolGroup::AdvancedStateful,
+        carrier_kind: CliCarrierKind::EnvVar,
+        effective_timing: CliEffectiveTiming::RestartTerminal,
+        exe_names: &["emulator.exe", "adb.exe", "avdmanager.bat", "emulator", "adb"],
+        keys: &[ToolKeySpec {
+            id: "ANDROID_AVD_HOME",
+            label: "Android 模拟器镜像目录",
+            display_key: "ANDROID_AVD_HOME",
+            kind: ToolKeyKind::EnvVar {
+                name: "ANDROID_AVD_HOME",
+            },
+            target_subdir: r"android\avd",
+            optional_flag: None,
+        }],
+        override_env_vars: &[],
+        updates_cargo_path: false,
+        base_notes: &["专门改道体积极大的模拟器镜像目录 ANDROID_AVD_HOME，绝不强制修改 ANDROID_HOME 以免破坏现有 Gradle / Android Studio 配置。"],
+        risk_note: Some("已有旧 AVD 虚拟设备（含 .ini 与 .avd）需手动迁移或重建，修改后需重启 Android Studio / 终端才会生效。"),
     },
 ];
 
@@ -443,6 +552,7 @@ pub fn resolve_config_file_path(spec: &ToolSpec, home: &Path, local_app_data: &P
                 )
             }
         }
+        "maven" => Some(home.join(".m2").join("settings.xml")),
         _ => None,
     }
 }
@@ -478,6 +588,11 @@ pub fn default_path_for_key(
         ("cargo_rustup", "RUSTUP_HOME") => home.join(".rustup"),
         ("gradle", "GRADLE_USER_HOME") => home.join(".gradle"),
         ("ollama", "OLLAMA_MODELS") => home.join(".ollama").join("models"),
+        ("conda", "CONDA_PKGS_DIRS") => home.join(".conda").join("pkgs"),
+        ("flutter_pub", "PUB_CACHE") => local_app_data.join("Pub").join("Cache"),
+        ("bun", "BUN_INSTALL_CACHE_DIR") => home.join(".bun").join("install").join("cache"),
+        ("maven", "localRepository") => home.join(".m2").join("repository"),
+        ("android_avd", "ANDROID_AVD_HOME") => home.join(".android").join("avd"),
         _ => return None,
     };
     Some(p)
@@ -590,6 +705,16 @@ where
                 (default_path.clone(), CliValueSource::Default)
             }
         }
+        ToolKeyKind::MavenXml { .. } => {
+            let from_xml = config_path
+                .and_then(|p| config_files::read_maven_local_repository(p).ok())
+                .flatten();
+            if from_xml.is_some() {
+                (from_xml, CliValueSource::ConfigFile)
+            } else {
+                (default_path.clone(), CliValueSource::Default)
+            }
+        }
     };
 
     (raw_val, source, default_path)
@@ -618,7 +743,7 @@ where
     warnings
 }
 
-/// Evaluates the live status of all 12 catalog tools without recursively measuring directory sizes.
+/// Evaluates the live status of all 17 catalog tools without recursively measuring directory sizes.
 pub fn scan_all_tools(ledger: &CliPathsLedger) -> Vec<CliToolStatusItem> {
     let home = resolve_user_home();
     let local_app_data = resolve_local_app_data(&home);
@@ -642,6 +767,14 @@ pub fn scan_all_tools(ledger: &CliPathsLedger) -> Vec<CliToolStatusItem> {
             } else {
                 None
             };
+            if spec.carrier_kind == CliCarrierKind::XmlFile {
+                if let Some(Err(err)) = config_path
+                    .as_deref()
+                    .map(config_files::read_maven_local_repository)
+                {
+                    warnings.push(err);
+                }
+            }
 
             let mut key_states: Vec<CliKeyCurrentState> = Vec::with_capacity(spec.keys.len());
             let mut any_non_default_configured = false;
@@ -775,6 +908,18 @@ pub fn scan_all_tools(ledger: &CliPathsLedger) -> Vec<CliToolStatusItem> {
 
             let notes = spec.base_notes.iter().map(|s| s.to_string()).collect();
 
+            let ledger_entry = ledger.entries.get(spec.id);
+            let can_trash_old_default = old_default_exists
+                && crate::cli_paths::old_cache_cleaner::is_tool_old_cache_trashable(
+                    spec,
+                    ledger_entry,
+                    primary_effective_path.as_deref(),
+                    primary_source,
+                    old_default_path.as_deref(),
+                    &home,
+                    &local_app_data,
+                );
+
             CliToolStatusItem {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
@@ -788,6 +933,7 @@ pub fn scan_all_tools(ledger: &CliPathsLedger) -> Vec<CliToolStatusItem> {
                 primary_source,
                 old_default_path,
                 old_default_exists,
+                can_trash_old_default,
                 can_rollback: managed_by_reposlim,
                 has_existing_toolchains,
                 updates_path_env: spec.updates_cargo_path,
@@ -895,5 +1041,63 @@ mod tests {
             });
         assert_eq!(src_hklm, CliValueSource::Hklm);
         assert_eq!(val_hklm.as_deref(), Some(r"E:\GlobalPip"));
+    }
+
+    #[test]
+    fn phase2_catalog_tools_have_expected_groups_carriers_and_default_paths() {
+        let home = Path::new("home_mock");
+        let local = home.join("AppData").join("Local");
+
+        let expected: &[(&str, CliToolGroup, CliCarrierKind, &str, PathBuf)] = &[
+            (
+                "conda",
+                CliToolGroup::SafeCache,
+                CliCarrierKind::EnvVar,
+                "CONDA_PKGS_DIRS",
+                home.join(".conda").join("pkgs"),
+            ),
+            (
+                "flutter_pub",
+                CliToolGroup::SafeCache,
+                CliCarrierKind::EnvVar,
+                "PUB_CACHE",
+                local.join("Pub").join("Cache"),
+            ),
+            (
+                "bun",
+                CliToolGroup::SafeCache,
+                CliCarrierKind::EnvVar,
+                "BUN_INSTALL_CACHE_DIR",
+                home.join(".bun").join("install").join("cache"),
+            ),
+            (
+                "maven",
+                CliToolGroup::AdvancedStateful,
+                CliCarrierKind::XmlFile,
+                "localRepository",
+                home.join(".m2").join("repository"),
+            ),
+            (
+                "android_avd",
+                CliToolGroup::AdvancedStateful,
+                CliCarrierKind::EnvVar,
+                "ANDROID_AVD_HOME",
+                home.join(".android").join("avd"),
+            ),
+        ];
+
+        for (id, group, carrier, key_id, expected_path) in expected {
+            let spec = find_tool_spec(id).unwrap_or_else(|| panic!("missing tool {id}"));
+            assert_eq!(spec.group, *group, "unexpected group for {id}");
+            assert_eq!(spec.carrier_kind, *carrier, "unexpected carrier for {id}");
+            let got = default_path_for_key(id, key_id, home, &local);
+            assert_eq!(got.as_deref(), Some(expected_path.as_path()), "unexpected default path for {id}");
+        }
+
+        let maven_spec = find_tool_spec("maven").unwrap();
+        assert_eq!(
+            resolve_config_file_path(maven_spec, home, &local),
+            Some(home.join(".m2").join("settings.xml"))
+        );
     }
 }

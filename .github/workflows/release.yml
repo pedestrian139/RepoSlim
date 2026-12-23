@@ -8,23 +8,47 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
     steps:
       - name: Ensure GitHub Release exists
+        id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            FLAGS="--generate-notes"
+          set -euo pipefail
+          # Query all releases including drafts because `gh release view` returns 404 for drafts.
+          RELEASE_ID="$(
+            gh api --paginate "repos/${GH_REPO}/releases?per_page=100" |
+              jq -rs --arg tag "$TAG" '
+                add // []
+                | map(select(.tag_name == $tag))
+                | sort_by(.draft)
+                | (.[0].id // empty)
+              '
+          )"
+          if [[ -z "$RELEASE_ID" ]]; then
+            FLAGS=(--generate-notes)
             if [[ "$TAG" == *-* ]]; then
-              FLAGS="$FLAGS --prerelease"
+              FLAGS+=(--prerelease)
             fi
-            gh release create "$TAG" --title "RepoSlim $TAG" $FLAGS
+            gh release create "$TAG" --title "RepoSlim $TAG" "${FLAGS[@]}"
+            RELEASE_ID="$(gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.id')"
           fi
+          if [[ -z "$RELEASE_ID" ]]; then
+            echo "::error::Failed to resolve GitHub Release ID for tag ${TAG}"
+            exit 1
+          fi
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: create-release
@@ -70,18 +94,22 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           tagName: ${{ github.ref_name }}
           releaseName: "RepoSlim ${{ github.ref_name }}"
           releaseDraft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
 
-      - name: Upload Windows portable exe
+      - name: Sign and upload Windows portable exe
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $bin = Get-ChildItem "src-tauri\target\release\*.exe" |
             Where-Object { $_.Name -notlike "*setup*" } |
@@ -90,6 +118,184 @@ jobs:
             Write-Error "Portable .exe not found in src-tauri\target\release"
             exit 1
           }
-          $portable = "RepoSlim_${{ github.ref_name }}_x64_portable.exe"
-          Copy-Item $bin.FullName $portable
-          gh release upload "${{ github.ref_name }}" $portable --clobber
+          $portable = "RepoSlim_${env:TAG}_x64_portable.exe"
+          $appVersion = $env:TAG -replace '^v', ''
+          Copy-Item $bin.FullName $portable -Force
+          npx tauri signer sign --app-version $appVersion $portable
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to sign portable executable: $portable"
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path "$portable.sig")) {
+            Write-Error "Missing signature file after signing: $portable.sig"
+            exit 1
+          }
+          gh release upload "$env:TAG" $portable "$portable.sig" --clobber
+
+  finalize-latest-json:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets metadata, latest.json, and portable signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" |
+            jq -rs 'add // []' > assets.json
+          LATEST_JSON_ID="$(jq -r 'map(select(.name == "latest.json")) | .[0].id // empty' assets.json)"
+          if [[ -z "$LATEST_JSON_ID" ]]; then
+            echo "::error::latest.json asset not found in release ${RELEASE_ID}"
+            exit 1
+          fi
+          gh api -H "Accept: application/octet-stream" \
+            "repos/${GH_REPO}/releases/assets/${LATEST_JSON_ID}" > latest.json
+
+          PORTABLE_SIG_NAME="RepoSlim_${TAG}_x64_portable.exe.sig"
+          PORTABLE_SIG_ID="$(jq -r --arg name "$PORTABLE_SIG_NAME" 'map(select(.name == $name)) | .[0].id // empty' assets.json)"
+          if [[ -z "$PORTABLE_SIG_ID" ]]; then
+            echo "::error::${PORTABLE_SIG_NAME} asset not found in release ${RELEASE_ID}"
+            exit 1
+          fi
+          gh api -H "Accept: application/octet-stream" \
+            "repos/${GH_REPO}/releases/assets/${PORTABLE_SIG_ID}" > portable.exe.sig
+
+      - name: Rewrite latest.json URLs and generate portable-latest.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require('node:fs');
+
+          const repo = process.env.GH_REPO;
+          const tag = process.env.TAG;
+          if (!repo || !tag) {
+            throw new Error('GH_REPO and TAG must be set');
+          }
+
+          const manifest = JSON.parse(fs.readFileSync('latest.json', 'utf8'));
+          const assets = JSON.parse(fs.readFileSync('assets.json', 'utf8'));
+          if (!Array.isArray(assets)) {
+            throw new Error('assets.json must be an array');
+          }
+
+          const assetById = new Map();
+          const assetNames = new Set();
+          for (const asset of assets) {
+            if (asset && asset.id !== undefined && typeof asset.name === 'string' && asset.name) {
+              assetById.set(String(asset.id), asset);
+              assetNames.add(asset.name);
+            }
+          }
+
+          if (typeof manifest.version !== 'string' || !manifest.version.trim()) {
+            throw new Error('latest.json is missing a valid version');
+          }
+          if (
+            !manifest.platforms ||
+            typeof manifest.platforms !== 'object' ||
+            Array.isArray(manifest.platforms)
+          ) {
+            throw new Error('latest.json is missing a valid platforms object');
+          }
+
+          const entries = Object.entries(manifest.platforms);
+          if (entries.length === 0) {
+            throw new Error('latest.json has no platform entries');
+          }
+
+          const expectedPrefix = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+
+          for (const [platform, entry] of entries) {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+              throw new Error(`Platform "${platform}" entry must be an object`);
+            }
+            if (typeof entry.url !== 'string' || !entry.url.trim()) {
+              throw new Error(`Platform "${platform}" is missing a valid url`);
+            }
+            if (typeof entry.signature !== 'string' || !entry.signature.trim()) {
+              throw new Error(`Platform "${platform}" is missing a valid signature`);
+            }
+
+            const parsed = new URL(entry.url);
+            if (parsed.hostname === 'api.github.com') {
+              const match = parsed.pathname.match(/^\/repos\/[^/]+\/[^/]+\/releases\/assets\/(\d+)\/?$/);
+              if (!match) {
+                throw new Error(`Platform "${platform}" has unrecognized api.github.com URL: ${entry.url}`);
+              }
+              const asset = assetById.get(match[1]);
+              if (!asset) {
+                throw new Error(`Platform "${platform}" references unknown asset id ${match[1]}`);
+              }
+              entry.url = `${expectedPrefix}${encodeURIComponent(asset.name)}`;
+            }
+
+            if (entry.url.includes('api.github.com') || entry.url.includes('untagged-')) {
+              throw new Error(`Platform "${platform}" URL is not a public tag link: ${entry.url}`);
+            }
+            if (!entry.url.startsWith(expectedPrefix)) {
+              throw new Error(`Platform "${platform}" URL does not match ${expectedPrefix}: ${entry.url}`);
+            }
+            const filePart = entry.url.slice(expectedPrefix.length);
+            if (!filePart) {
+              throw new Error(`Platform "${platform}" URL is missing asset filename: ${entry.url}`);
+            }
+            const decodedName = decodeURIComponent(filePart);
+            if (!assetNames.has(decodedName)) {
+              throw new Error(`Platform "${platform}" URL references missing release asset "${decodedName}"`);
+            }
+
+            console.log(`${platform} -> ${entry.url}`);
+          }
+
+          const output = `${JSON.stringify(manifest, null, 2)}\n`;
+          if (output.includes('api.github.com')) {
+            throw new Error('Rewritten latest.json still contains api.github.com');
+          }
+          fs.writeFileSync('latest.rewritten.json', output, 'utf8');
+
+          const portableName = `RepoSlim_${tag}_x64_portable.exe`;
+          if (!assetNames.has(portableName)) {
+            throw new Error(`Missing portable executable asset "${portableName}"`);
+          }
+          const portableSig = fs.readFileSync('portable.exe.sig', 'utf8').trim();
+          if (!portableSig) {
+            throw new Error('portable.exe.sig is empty');
+          }
+          const portableUrl = `${expectedPrefix}${encodeURIComponent(portableName)}`;
+          if (
+            portableUrl.includes('api.github.com') ||
+            portableUrl.includes('untagged-') ||
+            !portableUrl.startsWith(expectedPrefix)
+          ) {
+            throw new Error(`Portable URL is not a valid public tag link: ${portableUrl}`);
+          }
+          const portableManifest = {
+            version: manifest.version,
+            pub_date: manifest.pub_date || new Date().toISOString(),
+            notes: manifest.notes || '',
+            url: portableUrl,
+            signature: portableSig,
+          };
+          const portableOutput = `${JSON.stringify(portableManifest, null, 2)}\n`;
+          if (portableOutput.includes('api.github.com')) {
+            throw new Error('portable-latest.json still contains api.github.com');
+          }
+          console.log(`portable -> ${portableUrl}`);
+          fs.writeFileSync('portable-latest.json', portableOutput, 'utf8');
+          EOF
+
+      - name: Upload verified latest.json and portable-latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mv latest.rewritten.json latest.json
+          gh release upload "$TAG" latest.json portable-latest.json --clobber

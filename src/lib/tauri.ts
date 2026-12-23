@@ -721,7 +721,7 @@ export type CliToolStatus =
   | 'redirectedOffSystemDrive'
   | 'junctionMigrated'
   | 'notDetected';
-export type CliCarrierKind = 'envVar' | 'iniFile' | 'jsoncFile';
+export type CliCarrierKind = 'envVar' | 'iniFile' | 'jsoncFile' | 'xmlFile';
 export type CliValueSource = 'hkcu' | 'hklm' | 'configFile' | 'default';
 export type CliEffectiveTiming = 'immediateConfigFile' | 'restartTerminal' | 'restartAppService';
 
@@ -750,6 +750,7 @@ export interface CliToolStatusItem {
   primarySource: CliValueSource;
   oldDefaultPath: string | null;
   oldDefaultExists: boolean;
+  canTrashOldDefault: boolean;
   canRollback: boolean;
   hasExistingToolchains: boolean;
   updatesPathEnv: boolean;
@@ -849,6 +850,15 @@ export interface CliPathRollbackResult {
   message: string;
 }
 
+export interface CliOldCacheTrashResult {
+  toolId: string;
+  toolName: string;
+  cleanedPath: string;
+  freedBytes: number;
+  fileCount: number;
+  message: string;
+}
+
 export const CLI_PATHS_LAST_ROOT_STORAGE_KEY = 'reposlim:cliPaths:lastTargetRoot';
 
 export const scanCliPaths = () =>
@@ -878,6 +888,13 @@ export const rollbackCliPath = (toolId: string) =>
   tauriStrict<CliPathRollbackResult>(
     '当前为浏览器预览模式，无法还原命令路径',
     'rollback_cli_path',
+    { toolId },
+  );
+
+export const trashCliOldCache = (toolId: string) =>
+  tauriStrict<CliOldCacheTrashResult>(
+    '当前为浏览器预览模式，无法清理旧缓存',
+    'trash_cli_old_cache',
     { toolId },
   );
 
@@ -1056,6 +1073,40 @@ export function markCliToolRolledBack(
 ): CliToolStatusItem[] {
   if (!result.success) return [...items];
   return items.map((item) =>
-    item.id === result.toolId ? { ...item, canRollback: false } : item,
+    item.id === result.toolId
+      ? { ...item, canRollback: false, canTrashOldDefault: false }
+      : item,
   );
+}
+
+/** Returns display badge label for a tool's configuration carrier. */
+export function getCliCarrierBadge(
+  item: Pick<CliToolStatusItem, 'id' | 'carrierKind'>,
+): string {
+  switch (item.carrierKind) {
+    case 'envVar':
+      return 'HKCU\\Environment';
+    case 'iniFile':
+      return item.id === 'npm_cache' ? '.npmrc' : 'pnpm rc';
+    case 'jsoncFile':
+      return 'settings.json';
+    case 'xmlFile':
+      return 'settings.xml';
+  }
+}
+
+/** Checks frontend display eligibility for the one-click old cache Recycle-Bin button. */
+export function canTrashCliOldCache(
+  item: Pick<
+    CliToolStatusItem,
+    'id' | 'group' | 'status' | 'oldDefaultExists' | 'oldDefaultPath' | 'canTrashOldDefault'
+  >,
+  oldSize?: { sizeBytes: number; exists: boolean } | null,
+): boolean {
+  if (item.group !== 'safeCache' || item.id === 'winget') return false;
+  if (item.status !== 'redirectedOffSystemDrive') return false;
+  if (!item.oldDefaultExists || !item.oldDefaultPath) return false;
+  if (!item.canTrashOldDefault) return false;
+  if (!oldSize || !oldSize.exists || oldSize.sizeBytes <= 0) return false;
+  return true;
 }

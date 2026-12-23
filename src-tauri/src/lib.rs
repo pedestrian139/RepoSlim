@@ -3,7 +3,9 @@ pub mod cleaner;
 pub mod cli_paths;
 pub mod commands;
 pub mod fs_browser;
+pub mod heavy_storage;
 pub mod ignored;
+pub mod in_place_updater;
 pub mod memory_cleaner;
 pub mod migrator;
 pub mod models;
@@ -16,11 +18,24 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let updater_plugin = {
+        let mut builder = tauri_plugin_updater::Builder::new();
+        if let Some(dir_arg) = in_place_updater::nsis_installer_dir_arg() {
+            builder = builder.installer_arg(dir_arg);
+        }
+        builder.build()
+    };
+    #[cfg(not(windows))]
+    let updater_plugin = tauri_plugin_updater::Builder::new().build();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(updater_plugin)
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(windows)]
+            in_place_updater::cleanup_stale_old_files();
             if let Some(window) = app.get_webview_window("main") {
                 // Windows draws its own Fluent caption buttons in the webview; macOS keeps native traffic lights via Overlay.
                 #[cfg(target_os = "windows")]
@@ -60,6 +75,10 @@ pub fn run() {
             commands::migrator_ipc::remove_orphan_migration_record,
             commands::migrator_ipc::check_and_recover_migration_journal,
             commands::migrator_ipc::recover_admin_migration_journal,
+            migrator::health::inspect_migrated_records,
+            migrator::health::repair_rebuild_junction,
+            migrator::health::repair_relink_target,
+            migrator::health::repair_remove_orphan_record,
             commands::sys_cleaner_ipc::list_fixed_drives,
             commands::sys_cleaner_ipc::scan_basic_cleanup,
             commands::sys_cleaner_ipc::run_basic_cleanup,
@@ -75,6 +94,11 @@ pub fn run() {
             commands::cli_paths_ipc::preview_cli_path_changes,
             commands::cli_paths_ipc::apply_cli_path_changes,
             commands::cli_paths_ipc::rollback_cli_path,
+            cli_paths::old_cache_cleaner::trash_cli_old_cache,
+            heavy_storage::scan_heavy_storage,
+            in_place_updater::get_update_runtime_info,
+            in_place_updater::check_portable_update,
+            in_place_updater::install_portable_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");

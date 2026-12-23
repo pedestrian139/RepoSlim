@@ -8,6 +8,7 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { HeavyStorageView } from './components/HeavyStorageView';
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
@@ -63,6 +64,7 @@ export default function App() {
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('all');
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
+  const [heavyStorageMounted, setHeavyStorageMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
     tab: 'basic' | 'devCache' | 'analyzer';
@@ -251,14 +253,16 @@ export default function App() {
   const isWindows = os === 'windows';
 
   useEffect(() => {
-    if (!isWindows && (view === 'migrator' || view === 'memory')) {
+    if (!isWindows && (view === 'migrator' || view === 'memory' || view === 'heavyStorage')) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
+    } else if (isWindows && view === 'heavyStorage' && !heavyStorageMounted) {
+      setHeavyStorageMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
-  }, [isWindows, view, migratorMounted, memoryMounted]);
+  }, [isWindows, view, migratorMounted, heavyStorageMounted, memoryMounted]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -372,6 +376,7 @@ export default function App() {
         isMac={os === 'macos'}
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
+        showHeavyStorage={isWindows}
         onNavigate={setView}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -396,6 +401,16 @@ export default function App() {
               onNotify={notify}
             />
           </div>
+          {isWindows && heavyStorageMounted && (
+            <div className="h-full" hidden={view !== 'heavyStorage'}>
+              <HeavyStorageView
+                active={view === 'heavyStorage'}
+                os={os}
+                onRequestMigrate={handleRequestMigrateFromSpace}
+                onNotify={notify}
+              />
+            </div>
+          )}
           {isWindows && memoryMounted && (
             <div className="h-full" hidden={view !== 'memory'}>
               <MemoryReleaseView active={view === 'memory'} onNotify={notify} />

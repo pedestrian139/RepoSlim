@@ -1,7 +1,52 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 
 export const GITHUB_RELEASES_URL = 'https://github.com/pedestrian139/RepoSlim/releases/latest';
+
+export type UpdateRuntimeMode = 'installed_nsis' | 'portable' | 'non_windows';
+
+export interface UpdateRuntimeInfo {
+  mode: UpdateRuntimeMode;
+  exePath: string;
+  exeDir: string;
+  exeName: string;
+  writable: boolean;
+  writableError?: string | null;
+}
+
+export interface PortableUpdatePayload {
+  currentVersion: string;
+  version: string;
+  date?: string | null;
+  body?: string | null;
+  url: string;
+  signature: string;
+}
+
+export interface UpdateTargetSummary {
+  modeLabel: string;
+  targetLabel: string;
+  writableWarning: string | null;
+}
+
+export type AppUpdate =
+  | {
+      kind: 'plugin';
+      version: string;
+      body?: string | null;
+      runtime: UpdateRuntimeInfo | null;
+      pluginUpdate: Update;
+      close: () => Promise<void>;
+    }
+  | {
+      kind: 'portable';
+      version: string;
+      body?: string | null;
+      runtime: UpdateRuntimeInfo;
+      portable: PortableUpdatePayload;
+      close: () => Promise<void>;
+    };
 
 export interface DownloadProgress {
   downloaded: number;
@@ -15,8 +60,9 @@ export interface ProgressTrackerState {
 }
 
 export interface ClassifiedUpdateError {
-  code: 'pubkey-missing' | 'timeout' | 'network' | 'github' | 'signature' | 'unknown';
+  code: 'pubkey-missing' | 'timeout' | 'network' | 'github' | 'signature' | 'permission' | 'unknown';
   message: string;
+  detail?: string;
   canOpenReleaseFallback: true;
 }
 
@@ -83,26 +129,55 @@ export function formatByteSize(bytes: number): string {
 }
 
 export function classifyUpdateError(err: unknown): ClassifiedUpdateError {
-  const raw =
+  const raw = (
     err instanceof Error
       ? err.message
       : typeof err === 'string'
         ? err
         : err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
-          : String(err ?? '');
+          : String(err ?? '')
+  )
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  const detail = raw || undefined;
   const lower = raw.toLowerCase();
+  const detailField = detail ? { detail } : {};
+  const isTlsOrCertError =
+    lower.includes('tls') ||
+    lower.includes('ssl') ||
+    lower.includes('certificate') ||
+    lower.includes('cert_');
 
   if (
     lower.includes('replace_with_tauri_updater_pubkey') ||
-    lower.includes('pubkey') ||
-    lower.includes('public key') ||
     (lower.includes('minisign') && lower.includes('decode')) ||
-    lower.includes('invalid base64')
+    lower.includes('invalid base64') ||
+    ((lower.includes('pubkey') || lower.includes('public key')) &&
+      (lower.includes('missing') ||
+        lower.includes('empty') ||
+        lower.includes('not configured') ||
+        lower.includes('decode')))
   ) {
     return {
       code: 'pubkey-missing',
       message: '更新签名公钥尚未配置，请前往 GitHub 手动下载最新版本。',
+      ...detailField,
+      canOpenReleaseFallback: true,
+    };
+  }
+
+  if (
+    lower.includes('signature') ||
+    lower.includes('minisign') ||
+    lower.includes('pubkey') ||
+    lower.includes('public key') ||
+    (lower.includes('verify') && !isTlsOrCertError)
+  ) {
+    return {
+      code: 'signature',
+      message: '更新包签名校验失败，已中止安装。请前往 GitHub 手动下载。',
+      ...detailField,
       canOpenReleaseFallback: true,
     };
   }
@@ -111,6 +186,7 @@ export function classifyUpdateError(err: unknown): ClassifiedUpdateError {
     return {
       code: 'timeout',
       message: '检查或下载超时，当前网络访问 GitHub 较慢，请重试或前往 GitHub 手动下载。',
+      ...detailField,
       canOpenReleaseFallback: true,
     };
   }
@@ -124,37 +200,47 @@ export function classifyUpdateError(err: unknown): ClassifiedUpdateError {
     lower.includes('connection reset') ||
     lower.includes('enotfound') ||
     lower.includes('econnreset') ||
-    lower.includes('error sending request')
+    lower.includes('error sending request') ||
+    lower.includes('tls') ||
+    lower.includes('certificate') ||
+    lower.includes('ssl') ||
+    lower.includes('proxy')
   ) {
     return {
       code: 'network',
-      message: '网络连接失败，请检查网络或代理设置后重试。',
+      message: '网络连接失败，请检查网络、代理或 TLS 证书设置后重试。',
+      ...detailField,
       canOpenReleaseFallback: true,
     };
   }
 
   if (
-    lower.includes('github') ||
-    lower.includes('404') ||
-    lower.includes('403') ||
-    lower.includes('429') ||
-    lower.includes('502') ||
-    lower.includes('503') ||
-    lower.includes('status') ||
-    lower.includes('latest.json') ||
-    lower.includes('release')
+    lower.includes('portable_dir_not_writable') ||
+    lower.includes('permission denied') ||
+    lower.includes('access is denied') ||
+    raw.includes('不可写') ||
+    raw.includes('受保护目录')
   ) {
     return {
-      code: 'github',
-      message: '无法访问 GitHub 更新源，请稍后重试或手动下载安装包。',
+      code: 'permission',
+      message: '当前程序所在目录不可写，请将便携版移出受保护目录（如 Program Files）或以管理员身份运行后重试。',
+      ...detailField,
       canOpenReleaseFallback: true,
     };
   }
 
-  if (lower.includes('signature') || lower.includes('verify')) {
+  if (
+    /\b(?:403|404|429|500|502|503|504)\b/.test(lower) ||
+    lower.includes('status code') ||
+    lower.includes('http status') ||
+    lower.includes('rate limit') ||
+    lower.includes('could not fetch a valid release json') ||
+    lower.includes('invalid updater')
+  ) {
     return {
-      code: 'signature',
-      message: '更新包签名校验失败，已中止安装。请前往 GitHub 手动下载。',
+      code: 'github',
+      message: '无法访问 GitHub 更新源，请稍后重试或手动下载安装包。',
+      ...detailField,
       canOpenReleaseFallback: true,
     };
   }
@@ -162,6 +248,7 @@ export function classifyUpdateError(err: unknown): ClassifiedUpdateError {
   return {
     code: 'unknown',
     message: raw ? `检查更新失败：${raw}` : '检查更新失败，请稍后重试或前往 GitHub 手动下载。',
+    ...detailField,
     canOpenReleaseFallback: true,
   };
 }
@@ -171,20 +258,85 @@ export function isWindowsRuntime(): boolean {
   return /Win/i.test(navigator.platform) || /Windows/i.test(navigator.userAgent);
 }
 
-export async function checkForAppUpdate(): Promise<Update | null> {
-  return check();
+export function formatUpdateTargetSummary(
+  runtime: UpdateRuntimeInfo | null,
+): UpdateTargetSummary | null {
+  if (!runtime || runtime.mode === 'non_windows') return null;
+
+  if (runtime.mode === 'portable') {
+    return {
+      modeLabel: 'Windows 便携版（原地热替换）',
+      targetLabel: `将直接原地更新至：${runtime.exePath}`,
+      writableWarning: runtime.writable
+        ? null
+        : '当前目录不可写，请将便携版移出受保护目录（如 Program Files）或以管理员身份运行。',
+    };
+  }
+
+  return {
+    modeLabel: 'Windows 安装版（原目录覆盖）',
+    targetLabel: `将直接原地更新至：${runtime.exeDir}`,
+    writableWarning: null,
+  };
+}
+
+export async function getUpdateRuntimeInfo(): Promise<UpdateRuntimeInfo | null> {
+  try {
+    return await invoke<UpdateRuntimeInfo>('get_update_runtime_info');
+  } catch {
+    return null;
+  }
+}
+
+export async function checkForAppUpdate(): Promise<AppUpdate | null> {
+  const runtime = await getUpdateRuntimeInfo();
+  if (runtime?.mode === 'portable') {
+    const portable = await invoke<PortableUpdatePayload | null>('check_portable_update');
+    if (!portable) return null;
+    return {
+      kind: 'portable',
+      version: portable.version,
+      body: portable.body,
+      runtime,
+      portable,
+      close: async () => {},
+    };
+  }
+
+  const pluginUpdate = await check();
+  if (!pluginUpdate) return null;
+  return {
+    kind: 'plugin',
+    version: pluginUpdate.version,
+    body: pluginUpdate.body,
+    runtime,
+    pluginUpdate,
+    close: () => pluginUpdate.close(),
+  };
 }
 
 export async function downloadAndInstallUpdate(
-  update: Update,
+  update: AppUpdate,
   onProgress?: (progress: DownloadProgress) => void,
 ): Promise<void> {
   let state = createProgressTracker();
-  await update.downloadAndInstall((event) => {
+  const handleEvent = (event: DownloadEvent) => {
     const next = applyDownloadEvent(state, event);
     state = next.state;
     onProgress?.(next.progress);
-  });
+  };
+
+  if (update.kind === 'portable') {
+    const channel = new Channel<DownloadEvent>();
+    channel.onmessage = handleEvent;
+    await invoke('install_portable_update', {
+      update: update.portable,
+      onEvent: channel,
+    });
+    return;
+  }
+
+  await update.pluginUpdate.downloadAndInstall(handleEvent);
   // macOS/Linux require an explicit relaunch after installing; Windows NSIS exits automatically.
   if (!isWindowsRuntime()) {
     await relaunch();

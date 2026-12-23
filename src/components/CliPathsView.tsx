@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   Sparkles,
   TerminalSquare,
+  Trash2,
   TriangleAlert,
   X,
 } from 'lucide-react';
@@ -17,6 +18,8 @@ import { formatBytes, stripExtendedPrefix, toErrorMessage } from '../lib/format'
 import {
   analyzeCliTargetRootHints,
   applyCliPathChanges,
+  canTrashCliOldCache,
+  getCliCarrierBadge,
   getCliSourceLabel,
   getCliTimingHint,
   getCliToolStatusMeta,
@@ -31,6 +34,7 @@ import {
   saveLastCliTargetRoot,
   scanCliPaths,
   summarizeCliPreview,
+  trashCliOldCache,
   openInFileManager,
   type CliPathPreviewResult,
   type CliSizeMeasureRequest,
@@ -90,6 +94,8 @@ export function CliPathsView({
 
   const [singleEditTool, setSingleEditTool] = useState<CliToolStatusItem | null>(null);
   const [singleEditPath, setSingleEditPath] = useState('');
+  const [trashTargetTool, setTrashTargetTool] = useState<CliToolStatusItem | null>(null);
+  const [trashingOldCache, setTrashingOldCache] = useState(false);
 
   const [lastTimingBanner, setLastTimingBanner] = useState<string | null>(null);
 
@@ -202,16 +208,17 @@ export function CliPathsView({
   }, [refreshKey, loadScan]);
 
   useEffect(() => {
-    if (!previewResult && !singleEditTool) return;
+    if (!previewResult && !singleEditTool && !trashTargetTool) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !applying && !previewLoading) {
-        if (previewResult) setPreviewResult(null);
+      if (e.key === 'Escape' && !applying && !previewLoading && !trashingOldCache) {
+        if (trashTargetTool) setTrashTargetTool(null);
+        else if (previewResult) setPreviewResult(null);
         else if (singleEditTool) setSingleEditTool(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [previewResult, singleEditTool, applying, previewLoading]);
+  }, [previewResult, singleEditTool, trashTargetTool, applying, previewLoading, trashingOldCache]);
 
   const rootHints = useMemo(
     () => analyzeCliTargetRootHints(targetRoot, systemDrive),
@@ -386,6 +393,37 @@ export function CliPathsView({
     }
   }
 
+  async function handleConfirmTrashOldCache() {
+    if (!trashTargetTool || trashingOldCache) return;
+    const target = trashTargetTool;
+    setTrashingOldCache(true);
+    try {
+      const res = await trashCliOldCache(target.id);
+      setTrashTargetTool(null);
+      setSizes((prev) => {
+        const next = { ...prev };
+        delete next[makeSizeKey(target.id, 'oldDefault')];
+        return next;
+      });
+      setTools((prev) =>
+        prev.map((t) =>
+          t.id === target.id
+            ? { ...t, oldDefaultExists: false, canTrashOldDefault: false }
+            : t,
+        ),
+      );
+      onNotify({
+        type: 'success',
+        message: `已移入回收站：${res.toolName}（释放 ${formatBytes(res.freedBytes)}）`,
+      });
+      await loadScan(true);
+    } catch (e) {
+      onNotify({ type: 'error', message: `清理旧缓存失败：${toErrorMessage(e)}` });
+    } finally {
+      setTrashingOldCache(false);
+    }
+  }
+
   function renderToolCard(item: CliToolStatusItem) {
     const statusMeta = getCliToolStatusMeta(item.status);
     const isChecked = checkedIds.includes(item.id);
@@ -394,14 +432,7 @@ export function CliPathsView({
     const displayPath = item.primaryEffectivePath
       ? stripExtendedPrefix(item.primaryEffectivePath)
       : '尚未设置';
-    const carrierBadge =
-      item.carrierKind === 'envVar'
-        ? 'HKCU\\Environment'
-        : item.carrierKind === 'iniFile'
-          ? item.id === 'npm_cache'
-            ? '.npmrc'
-            : 'pnpm rc'
-          : 'settings.json';
+    const carrierBadge = getCliCarrierBadge(item);
 
     return (
       <div
@@ -565,6 +596,17 @@ export function CliPathsView({
               <span className="ml-2">（{getCliTimingHint(item.effectiveTiming)}）</span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
+              {canTrashCliOldCache(item, oldSize) && (
+                <button
+                  type="button"
+                  className="rs-btn rs-btn-sm text-warn hover:text-fg"
+                  disabled={trashingOldCache}
+                  onClick={() => setTrashTargetTool(item)}
+                >
+                  <Trash2 size={12} />
+                  移入回收站清理旧缓存
+                </button>
+              )}
               <button
                 type="button"
                 className="rs-btn rs-btn-sm rs-btn-ghost"
@@ -800,6 +842,84 @@ export function CliPathsView({
                 onClick={handleSinglePreview}
               >
                 生成 Diff 预览
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
+
+      {/* Old Cache Recycle-Bin Confirmation Modal */}
+      {trashTargetTool && trashTargetTool.oldDefaultPath && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-6"
+          onClick={() => {
+            if (!trashingOldCache) setTrashTargetTool(null);
+          }}
+        >
+          <div
+            className="rs-card flex w-full max-w-md flex-col shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cli-trash-old-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="flex items-start gap-3 border-b border-line px-5 py-4">
+              <div className="min-w-0 flex-1">
+                <h2 id="cli-trash-old-title" className="text-base font-semibold">
+                  移入回收站清理「{trashTargetTool.name}」旧缓存？
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  该目录将被移入 Windows 回收站（可随时还原），不会执行永久物理删除，也不影响新路径缓存。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rs-btn rs-btn-ghost rs-btn-sm px-1.5"
+                aria-label="关闭"
+                disabled={trashingOldCache}
+                onClick={() => setTrashTargetTool(null)}
+              >
+                <X size={15} />
+              </button>
+            </header>
+            <div className="flex flex-col gap-2 px-5 py-4 text-xs">
+              <div className="rounded-ctl border border-line bg-hover/40 px-3 py-2 font-mono break-all text-fg">
+                {stripExtendedPrefix(trashTargetTool.oldDefaultPath)}
+              </div>
+              {(() => {
+                const sz = sizes[makeSizeKey(trashTargetTool.id, 'oldDefault')];
+                return sz && sz.exists ? (
+                  <p className="text-muted tabular-nums">
+                    预计移入体积：<span className="font-semibold text-warn">{formatBytes(sz.sizeBytes)}</span>
+                    （共 {sz.fileCount} 个文件）
+                  </p>
+                ) : null;
+              })()}
+              <p className="text-muted">
+                请确认已重启终端或相关工具使新路径生效后再清理。
+              </p>
+            </div>
+            <footer className="flex justify-end gap-2 border-t border-line px-5 py-3">
+              <button
+                type="button"
+                className="rs-btn"
+                disabled={trashingOldCache}
+                onClick={() => setTrashTargetTool(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="rs-btn rs-btn-primary"
+                disabled={trashingOldCache}
+                onClick={() => void handleConfirmTrashOldCache()}
+              >
+                {trashingOldCache ? (
+                  <LoaderCircle size={13} className="animate-spin" />
+                ) : (
+                  <Trash2 size={13} />
+                )}
+                {trashingOldCache ? '正在移入回收站…' : '确认移入回收站'}
               </button>
             </footer>
           </div>
