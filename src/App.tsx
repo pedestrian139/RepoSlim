@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { LoaderCircle, Shield, X } from 'lucide-react';
 import { AuditLogsView } from './components/AuditLogsView';
+import { DuplicateFinderView } from './components/DuplicateFinderView';
 import {
   DEFAULT_TOAST_DURATION,
   DynamicIslandToast,
@@ -62,6 +63,7 @@ export default function App() {
   const [view, setView] = useState<ViewKey>('cleanup');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [migratorTab, setMigratorTab] = useState<MigratorTab>('all');
+  const [duplicatesMounted, setDuplicatesMounted] = useState(false);
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [heavyStorageMounted, setHeavyStorageMounted] = useState(false);
@@ -253,7 +255,9 @@ export default function App() {
   const isWindows = os === 'windows';
 
   useEffect(() => {
-    if (!isWindows && (view === 'migrator' || view === 'memory' || view === 'heavyStorage')) {
+    if (view === 'duplicates' && !duplicatesMounted) {
+      setDuplicatesMounted(true);
+    } else if (!isWindows && (view === 'migrator' || view === 'memory' || view === 'heavyStorage')) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
@@ -262,7 +266,7 @@ export default function App() {
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
-  }, [isWindows, view, migratorMounted, heavyStorageMounted, memoryMounted]);
+  }, [isWindows, view, duplicatesMounted, migratorMounted, heavyStorageMounted, memoryMounted]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -401,6 +405,16 @@ export default function App() {
               onNotify={notify}
             />
           </div>
+          {duplicatesMounted && (
+            <div className="h-full" hidden={view !== 'duplicates'}>
+              <DuplicateFinderView
+                active={view === 'duplicates'}
+                os={os}
+                onCleaned={() => setLogsVersion((v) => v + 1)}
+                onNotify={notify}
+              />
+            </div>
+          )}
           {isWindows && heavyStorageMounted && (
             <div className="h-full" hidden={view !== 'heavyStorage'}>
               <HeavyStorageView

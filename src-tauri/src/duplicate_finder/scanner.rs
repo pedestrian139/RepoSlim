@@ -1,0 +1,893 @@
+//! 3-stage funnel duplicate file scanner:
+//! 1. Exact byte size grouping + hardlink physical identity deduplication
+//! 2. Head 4KB + tail 4KB partial SHA-256 fingerprint
+//! 3. Full-file streaming SHA-256 verification
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, UNIX_EPOCH};
+
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+use super::{
+    comparable_path_key, hex_lower, is_allowed_scan_root, is_forbidden_path,
+    DuplicateFileEntry, DuplicateGroup, DuplicateScanPhase, DuplicateScanProgress,
+    DuplicateScanRequest, DuplicateScanResult, DEFAULT_MIN_SIZE_BYTES,
+};
+use crate::fs_browser;
+use crate::migrator::path_is_same_or_descendant;
+use crate::rules::path_norm::{entry_symlink_metadata, has_reparse_ancestor};
+use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
+
+const PARTIAL_SAMPLE_BYTES: usize = 4096;
+const FULL_HASH_BUF_BYTES: usize = 64 * 1024;
+const PROGRESS_THROTTLE_MS: u64 = 150;
+const MAX_SCAN_DEPTH: usize = 256;
+
+const DEFAULT_DEV_DIRS: &[&str] = &[".git", "node_modules", "target"];
+
+/// Unique physical file identifier on the underlying volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicalFileId {
+    pub(crate) volume_id: u64,
+    pub(crate) file_id: u64,
+}
+
+/// Queries the underlying physical file identity so hardlinks pointing to the same data
+/// are never misclassified as reclaimable duplicate files.
+pub(crate) fn query_physical_file_id(fs_path: &Path) -> Option<PhysicalFileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = fs_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `wide` is NUL-terminated for the call; handle is always closed if valid.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is open and valid; `info` is properly aligned and initialized.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+
+        let file_id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        if info.dwVolumeSerialNumber == 0 && file_id == 0 {
+            return None;
+        }
+        Some(PhysicalFileId {
+            volume_id: info.dwVolumeSerialNumber as u64,
+            file_id,
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(fs_path).ok()?;
+        Some(PhysicalFileId {
+            volume_id: meta.dev(),
+            file_id: meta.ino(),
+        })
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        let _ = fs_path;
+        None
+    }
+}
+
+fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        crate::migrator::preflight::has_cloud_placeholder_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_dev_dir_name(name: &str) -> bool {
+    DEFAULT_DEV_DIRS
+        .iter()
+        .any(|d| name.eq_ignore_ascii_case(d))
+}
+
+fn normalize_ignore_extensions(raw: Option<&[String]>) -> HashSet<String> {
+    raw.unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn normalize_ignore_dirs(raw: Option<&[String]>) -> HashSet<String> {
+    raw.unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn file_extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn metadata_modified_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn sha256_to_array(hasher: Sha256) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// Computes a fast head-4KB + tail-4KB partial SHA-256 fingerprint (reads full file if <= 8KB).
+fn compute_partial_hash(fs_path: &Path, size_bytes: u64) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(fs_path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(size_bytes.to_le_bytes());
+
+    if size_bytes <= (PARTIAL_SAMPLE_BYTES * 2) as u64 {
+        let mut buf = [0u8; PARTIAL_SAMPLE_BYTES * 2];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        let mut head = [0u8; PARTIAL_SAMPLE_BYTES];
+        file.read_exact(&mut head)?;
+        hasher.update(head);
+
+        let tail_offset = size_bytes - PARTIAL_SAMPLE_BYTES as u64;
+        file.seek(SeekFrom::Start(tail_offset))?;
+        let mut tail = [0u8; PARTIAL_SAMPLE_BYTES];
+        file.read_exact(&mut tail)?;
+        hasher.update(tail);
+    }
+
+    Ok(sha256_to_array(hasher))
+}
+
+/// Computes a streaming full-file SHA-256 hex digest, returning `Ok(None)` if cancelled mid-stream.
+pub(crate) fn compute_full_sha256(
+    fs_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> std::io::Result<Option<String>> {
+    let mut file = File::open(fs_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FULL_HASH_BUF_BYTES];
+
+    loop {
+        if let Some(flag) = cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    Ok(Some(hex_lower(&sha256_to_array(hasher))))
+}
+
+#[derive(Clone)]
+struct CandidateFile {
+    fs_path: PathBuf,
+    display_path: String,
+    size_bytes: u64,
+    modified_ms: i64,
+}
+
+fn validate_and_dedup_roots(
+    raw_roots: &[String],
+    app_data_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    if raw_roots.is_empty() {
+        return Err("请至少选择一个扫描目录".to_string());
+    }
+
+    let mut validated: Vec<PathBuf> = Vec::new();
+    for raw in raw_roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved =
+            if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\") {
+                fs_browser::resolve_user_path(trimmed)?
+            } else {
+                PathBuf::from(trimmed)
+            };
+
+        let fs_root = to_fs_path(&resolved);
+        let display_root = strip_verbatim_prefix(&fs_root);
+
+        if !is_allowed_scan_root(&fs_root, app_data_dir) {
+            return Err(format!(
+                "路径属于受保护的系统或敏感目录，禁止扫描：{}",
+                display_root.display()
+            ));
+        }
+
+        match has_reparse_ancestor(&fs_root) {
+            Ok(true) => {
+                return Err(format!(
+                    "扫描根目录或其上级目录为符号链接/目录联接，已拒绝：{}",
+                    display_root.display()
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(format!(
+                    "无法校验扫描根目录（{}）：{err}",
+                    display_root.display()
+                ));
+            }
+        }
+
+        let meta = fs::symlink_metadata(&fs_root).map_err(|err| {
+            format!(
+                "扫描根目录不存在或无法访问（{}）：{err}",
+                display_root.display()
+            )
+        })?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "扫描根目录为符号链接或目录联接，已拒绝：{}",
+                display_root.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "扫描路径不是有效文件夹：{}",
+                display_root.display()
+            ));
+        }
+
+        validated.push(fs_root);
+    }
+
+    if validated.is_empty() {
+        return Err("请至少选择一个有效扫描目录".to_string());
+    }
+
+    // Deduplicate identical or nested child roots so files are never scanned twice.
+    validated.sort_by_key(|p| comparable_path_key(p).len());
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for root in validated {
+        if deduped
+            .iter()
+            .any(|existing| path_is_same_or_descendant(&root, existing))
+        {
+            continue;
+        }
+        deduped.push(root);
+    }
+
+    Ok(deduped)
+}
+
+fn cancelled_result(
+    roots: Vec<String>,
+    scanned_files: u64,
+    skipped_count: u64,
+    hardlink_deduped_count: u64,
+    started_at: Instant,
+) -> DuplicateScanResult {
+    DuplicateScanResult {
+        roots,
+        groups: Vec::new(),
+        total_groups: 0,
+        total_duplicate_files: 0,
+        total_reclaimable_bytes: 0,
+        scanned_files,
+        skipped_count,
+        hardlink_deduped_count,
+        cancelled: true,
+        elapsed_ms: started_at.elapsed().as_millis() as u64,
+    }
+}
+
+fn build_file_entry(cand: &CandidateFile) -> DuplicateFileEntry {
+    let p = Path::new(&cand.display_path);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cand.display_path.clone());
+    let parent_dir = p
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = file_extension_lower(p);
+
+    DuplicateFileEntry {
+        path: cand.display_path.clone(),
+        name,
+        parent_dir,
+        extension,
+        size_bytes: cand.size_bytes,
+        modified_ms: cand.modified_ms,
+    }
+}
+
+/// Runs the 3-stage duplicate scan across `request.roots` with optional progress callback.
+pub fn scan_duplicate_files_with_progress<F>(
+    request: &DuplicateScanRequest,
+    cancel_flag: &AtomicBool,
+    app_data_dir: Option<&Path>,
+    mut on_progress: F,
+) -> Result<DuplicateScanResult, String>
+where
+    F: FnMut(DuplicateScanProgress) + Send,
+{
+    let started_at = Instant::now();
+    let roots = validate_and_dedup_roots(&request.roots, app_data_dir)?;
+    let display_roots: Vec<String> = roots
+        .iter()
+        .map(|p| strip_verbatim_prefix(p).to_string_lossy().into_owned())
+        .collect();
+
+    let min_size_bytes = request.min_size_bytes.unwrap_or(DEFAULT_MIN_SIZE_BYTES);
+    let skip_dev_dirs = request.skip_dev_dirs.unwrap_or(true);
+    let ignore_exts = normalize_ignore_extensions(request.ignore_extensions.as_deref());
+    let ignore_dirs = normalize_ignore_dirs(request.ignore_dirs.as_deref());
+
+    let mut scanned_files: u64 = 0;
+    let mut skipped_count: u64 = 0;
+    let mut size_buckets: HashMap<u64, Vec<CandidateFile>> = HashMap::new();
+    let mut last_emit = Instant::now();
+
+    // ------------------------------------------------------------------
+    // Traversal + Stage 1: Exact byte size bucketing (strict no-follow).
+    // ------------------------------------------------------------------
+    let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().rev().map(|r| (r, 0)).collect();
+    while let Some((dir_path, depth)) = stack.pop() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Ok(cancelled_result(
+                display_roots,
+                scanned_files,
+                skipped_count,
+                0,
+                started_at,
+            ));
+        }
+
+        let entries = match fs::read_dir(&dir_path) {
+            Ok(iter) => iter,
+            Err(_) => {
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            }
+        };
+
+        for entry_res in entries {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Ok(cancelled_result(
+                    display_roots,
+                    scanned_files,
+                    skipped_count,
+                    0,
+                    started_at,
+                ));
+            }
+
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+            };
+
+            let child_path = entry.path();
+            let meta = match entry_symlink_metadata(&entry) {
+                Ok(m) => m,
+                Err(_) => {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+            };
+
+            if is_symlink_or_reparse(&meta) {
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            }
+
+            if meta.is_dir() {
+                if depth >= MAX_SCAN_DEPTH {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+                if is_forbidden_path(&child_path, app_data_dir) {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                if skip_dev_dirs && is_dev_dir_name(&dir_name) {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+                if ignore_dirs.contains(&dir_name.to_ascii_lowercase()) {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+                stack.push((child_path, depth + 1));
+                continue;
+            }
+
+            if !meta.is_file() {
+                continue;
+            }
+
+            if is_cloud_placeholder(&meta) || is_forbidden_path(&child_path, app_data_dir) {
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            }
+
+            scanned_files = scanned_files.saturating_add(1);
+            let size = meta.len();
+            if size == 0 || size < min_size_bytes {
+                continue;
+            }
+            if !ignore_exts.is_empty() && ignore_exts.contains(&file_extension_lower(&child_path)) {
+                continue;
+            }
+
+            let display_path = strip_verbatim_prefix(&child_path)
+                .to_string_lossy()
+                .into_owned();
+            if last_emit.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                on_progress(DuplicateScanProgress {
+                    phase: DuplicateScanPhase::Traversing,
+                    scanned_files,
+                    candidate_files: 0,
+                    matched_groups: 0,
+                    skipped_count,
+                    current_path: display_path.clone(),
+                });
+                last_emit = Instant::now();
+            }
+
+            size_buckets.entry(size).or_default().push(CandidateFile {
+                fs_path: child_path,
+                display_path,
+                size_bytes: size,
+                modified_ms: metadata_modified_ms(&meta),
+            });
+        }
+    }
+
+    // Drop unique sizes, then deduplicate path aliases and hardlinks sharing the same physical inode/file index.
+    let mut hardlink_deduped_count: u64 = 0;
+    let mut stage1_candidates: Vec<CandidateFile> = Vec::new();
+    for (_size, bucket) in size_buckets {
+        if bucket.len() < 2 {
+            continue;
+        }
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(bucket.len());
+        let mut seen_phys: HashSet<PhysicalFileId> = HashSet::with_capacity(bucket.len());
+        let mut unique_items: Vec<CandidateFile> = Vec::with_capacity(bucket.len());
+
+        for item in bucket {
+            let key = comparable_path_key(&item.fs_path);
+            if !seen_paths.insert(key) {
+                continue;
+            }
+            if let Some(pid) = query_physical_file_id(&item.fs_path) {
+                if !seen_phys.insert(pid) {
+                    hardlink_deduped_count = hardlink_deduped_count.saturating_add(1);
+                    continue;
+                }
+            }
+            unique_items.push(item);
+        }
+
+        if unique_items.len() >= 2 {
+            stage1_candidates.extend(unique_items);
+        }
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(cancelled_result(
+            display_roots,
+            scanned_files,
+            skipped_count,
+            hardlink_deduped_count,
+            started_at,
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 2: Partial fingerprint (head 4KB + tail 4KB SHA-256).
+    // ------------------------------------------------------------------
+    let stage1_total = stage1_candidates.len() as u64;
+    on_progress(DuplicateScanProgress {
+        phase: DuplicateScanPhase::PartialHashing,
+        scanned_files,
+        candidate_files: stage1_total,
+        matched_groups: 0,
+        skipped_count,
+        current_path: String::new(),
+    });
+
+    let skipped_atomic = AtomicU64::new(skipped_count);
+    let progress_gate = Mutex::new(Instant::now());
+    let progress_cb = Mutex::new(&mut on_progress);
+
+    let partial_results: Vec<Option<([u8; 32], CandidateFile)>> = stage1_candidates
+        .into_par_iter()
+        .map(|cand| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return None;
+            }
+            match compute_partial_hash(&cand.fs_path, cand.size_bytes) {
+                Ok(digest) => {
+                    if let Ok(mut last) = progress_gate.try_lock() {
+                        if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                            *last = Instant::now();
+                            if let Ok(mut cb) = progress_cb.try_lock() {
+                                cb(DuplicateScanProgress {
+                                    phase: DuplicateScanPhase::PartialHashing,
+                                    scanned_files,
+                                    candidate_files: stage1_total,
+                                    matched_groups: 0,
+                                    skipped_count: skipped_atomic.load(Ordering::Relaxed),
+                                    current_path: cand.display_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Some((digest, cand))
+                }
+                Err(_) => {
+                    skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
+        })
+        .collect();
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(cancelled_result(
+            display_roots,
+            scanned_files,
+            skipped_atomic.load(Ordering::Relaxed),
+            hardlink_deduped_count,
+            started_at,
+        ));
+    }
+
+    let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<CandidateFile>> = HashMap::new();
+    for (digest, cand) in partial_results.into_iter().flatten() {
+        partial_buckets
+            .entry((cand.size_bytes, digest))
+            .or_default()
+            .push(cand);
+    }
+
+    let mut stage2_candidates: Vec<CandidateFile> = Vec::new();
+    for (_key, bucket) in partial_buckets {
+        if bucket.len() >= 2 {
+            stage2_candidates.extend(bucket);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 3: Full-file streaming SHA-256 verification.
+    // ------------------------------------------------------------------
+    let stage2_total = stage2_candidates.len() as u64;
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb(DuplicateScanProgress {
+            phase: DuplicateScanPhase::FullHashing,
+            scanned_files,
+            candidate_files: stage2_total,
+            matched_groups: 0,
+            skipped_count: skipped_atomic.load(Ordering::Relaxed),
+            current_path: String::new(),
+        });
+    }
+
+    let full_results: Vec<Option<(String, CandidateFile)>> = stage2_candidates
+        .into_par_iter()
+        .map(|cand| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return None;
+            }
+            match compute_full_sha256(&cand.fs_path, Some(cancel_flag)) {
+                Ok(Some(full_hash)) => {
+                    if let Ok(mut last) = progress_gate.try_lock() {
+                        if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                            *last = Instant::now();
+                            if let Ok(mut cb) = progress_cb.try_lock() {
+                                cb(DuplicateScanProgress {
+                                    phase: DuplicateScanPhase::FullHashing,
+                                    scanned_files,
+                                    candidate_files: stage2_total,
+                                    matched_groups: 0,
+                                    skipped_count: skipped_atomic.load(Ordering::Relaxed),
+                                    current_path: cand.display_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Some((full_hash, cand))
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
+        })
+        .collect();
+
+    let final_skipped = skipped_atomic.load(Ordering::Relaxed);
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(cancelled_result(
+            display_roots,
+            scanned_files,
+            final_skipped,
+            hardlink_deduped_count,
+            started_at,
+        ));
+    }
+
+    let mut final_buckets: HashMap<(u64, String), Vec<CandidateFile>> = HashMap::new();
+    for (full_hash, cand) in full_results.into_iter().flatten() {
+        final_buckets
+            .entry((cand.size_bytes, full_hash))
+            .or_default()
+            .push(cand);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for ((size_bytes, full_hash), mut bucket) in final_buckets {
+        if bucket.len() < 2 {
+            continue;
+        }
+        bucket.sort_by(|a, b| {
+            comparable_path_key(&a.fs_path)
+                .cmp(&comparable_path_key(&b.fs_path))
+                .then_with(|| a.display_path.cmp(&b.display_path))
+        });
+        let reclaimable_bytes = size_bytes.saturating_mul((bucket.len() as u64).saturating_sub(1));
+        let short_hash = &full_hash[..full_hash.len().min(16)];
+        let files = bucket.iter().map(build_file_entry).collect();
+        groups.push(DuplicateGroup {
+            id: format!("{size_bytes}-{short_hash}"),
+            full_hash,
+            size_bytes,
+            reclaimable_bytes,
+            files,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let total_groups = groups.len();
+    let total_duplicate_files: usize = groups
+        .iter()
+        .map(|g| g.files.len().saturating_sub(1))
+        .sum();
+    let total_reclaimable_bytes: u64 = groups.iter().map(|g| g.reclaimable_bytes).sum();
+
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb(DuplicateScanProgress {
+            phase: DuplicateScanPhase::Done,
+            scanned_files,
+            candidate_files: 0,
+            matched_groups: total_groups,
+            skipped_count: final_skipped,
+            current_path: String::new(),
+        });
+    }
+
+    Ok(DuplicateScanResult {
+        roots: display_roots,
+        groups,
+        total_groups,
+        total_duplicate_files,
+        total_reclaimable_bytes,
+        scanned_files,
+        skipped_count: final_skipped,
+        hardlink_deduped_count,
+        cancelled: false,
+        elapsed_ms: started_at.elapsed().as_millis() as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn req_for(root: &Path) -> DuplicateScanRequest {
+        DuplicateScanRequest {
+            roots: vec![root.to_string_lossy().into_owned()],
+            min_size_bytes: Some(1),
+            skip_dev_dirs: Some(true),
+            ignore_extensions: None,
+            ignore_dirs: None,
+        }
+    }
+
+    #[test]
+    fn three_stage_funnel_detects_duplicates_and_sorts_by_reclaimable_bytes() {
+        let dir = tempdir().unwrap();
+        let small = vec![b'A'; 1024];
+        let large = vec![b'B'; 4096];
+        let unique = vec![b'C'; 2048];
+
+        write_bytes(&dir.path().join("small_1.bin"), &small);
+        write_bytes(&dir.path().join("sub/small_2.bin"), &small);
+        write_bytes(&dir.path().join("large_1.bin"), &large);
+        write_bytes(&dir.path().join("large_2.bin"), &large);
+        write_bytes(&dir.path().join("large_3.bin"), &large);
+        write_bytes(&dir.path().join("unique.bin"), &unique);
+        write_bytes(&dir.path().join("empty.bin"), &[]);
+        // Default dev dir skipped
+        write_bytes(&dir.path().join("node_modules/pkg/large_copy.bin"), &large);
+        // Protected .git dir skipped
+        write_bytes(&dir.path().join(".git/objects/large_copy.bin"), &large);
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+            .unwrap();
+
+        assert!(!res.cancelled);
+        assert_eq!(res.total_groups, 2);
+        assert_eq!(res.total_duplicate_files, 3);
+        assert_eq!(res.total_reclaimable_bytes, 4096 * 2 + 1024);
+        assert_eq!(res.groups[0].size_bytes, 4096);
+        assert_eq!(res.groups[0].files.len(), 3);
+        assert_eq!(res.groups[1].size_bytes, 1024);
+        assert_eq!(res.groups[1].files.len(), 2);
+    }
+
+    #[test]
+    fn same_size_and_same_head_tail_with_different_middle_is_not_duplicate() {
+        let dir = tempdir().unwrap();
+        let mut a = vec![0x11u8; 20_000];
+        let mut b = a.clone();
+        // Keep first 4KB and last 4KB identical; flip a single byte in the middle.
+        a[10_000] = 0xAA;
+        b[10_000] = 0xBB;
+
+        write_bytes(&dir.path().join("head_tail_a.bin"), &a);
+        write_bytes(&dir.path().join("head_tail_b.bin"), &b);
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+            .unwrap();
+
+        assert!(
+            res.groups.is_empty(),
+            "stage 3 must reject files that differ in the middle"
+        );
+    }
+
+    #[test]
+    fn hardlinks_in_same_dir_are_not_reported_as_duplicates() {
+        let dir = tempdir().unwrap();
+        let data = vec![b'H'; 2048];
+        let orig = dir.path().join("orig.bin");
+        let link = dir.path().join("hardlink.bin");
+        write_bytes(&orig, &data);
+        fs::hard_link(&orig, &link).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+            .unwrap();
+
+        assert!(res.groups.is_empty(), "hardlink pair must not be duplicate");
+        assert_eq!(res.hardlink_deduped_count, 1);
+
+        // Adding a genuine separate copy yields exactly 1 group of 2 physical files.
+        let copy = dir.path().join("real_copy.bin");
+        write_bytes(&copy, &data);
+        let res2 = scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+            .unwrap();
+        assert_eq!(res2.total_groups, 1);
+        assert_eq!(res2.groups[0].files.len(), 2);
+        assert_eq!(res2.hardlink_deduped_count, 1);
+    }
+
+    #[test]
+    fn symlinks_and_junctions_are_not_followed() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let scan_dir = root.path().join("scan");
+        fs::create_dir_all(&scan_dir).unwrap();
+
+        let data = vec![b'L'; 2048];
+        write_bytes(&scan_dir.join("real.bin"), &data);
+        write_bytes(&outside.path().join("external.bin"), &data);
+
+        #[cfg(windows)]
+        {
+            junction::create(outside.path(), scan_dir.join("ext_junction")).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), scan_dir.join("ext_link")).unwrap();
+            std::os::unix::fs::symlink(
+                scan_dir.join("real.bin"),
+                scan_dir.join("real_symlink.bin"),
+            )
+            .unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let res =
+            scan_duplicate_files_with_progress(&req_for(&scan_dir), &cancel, None, |_| {}).unwrap();
+
+        assert!(
+            res.groups.is_empty(),
+            "symlinks/junctions must not cause duplicate detection"
+        );
+        assert!(res.skipped_count >= 1);
+    }
+}

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { Cpu, Database, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
+import { Cpu, Database, Files, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
 import pkg from '../../package.json';
 import { UpdateChecker } from './UpdateChecker';
 
-export type ViewKey = 'cleanup' | 'migrator' | 'heavyStorage' | 'memory' | 'logs' | 'settings';
+export type ViewKey = 'cleanup' | 'duplicates' | 'migrator' | 'heavyStorage' | 'memory' | 'logs' | 'settings';
 
 const FALLBACK_VERSION = `v${pkg.version}`;
 
@@ -58,6 +58,7 @@ export function Sidebar({
 
   const navItems = [
     { key: 'cleanup' as const, label: '空间清理', Icon: HardDrive },
+    { key: 'duplicates' as const, label: '重复文件', Icon: Files },
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
     ...(showHeavyStorage
       ? [{ key: 'heavyStorage' as const, label: '大户治理', Icon: Database }]
