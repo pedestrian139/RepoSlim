@@ -9,6 +9,7 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { DiskSmartView } from './components/DiskSmartView';
 import { HeavyStorageView } from './components/HeavyStorageView';
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
@@ -67,6 +68,7 @@ export default function App() {
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [heavyStorageMounted, setHeavyStorageMounted] = useState(false);
+  const [diskSmartMounted, setDiskSmartMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
     tab: 'basic' | 'devCache' | 'analyzer';
@@ -252,21 +254,40 @@ export default function App() {
     setView('cleanup');
   }, []);
 
+  const openDiskSmart = useCallback(() => {
+    if (os !== 'windows') return;
+    setDiskSmartMounted(true);
+    setView('diskSmart');
+  }, [os]);
+
   const isWindows = os === 'windows';
 
   useEffect(() => {
     if (view === 'duplicates' && !duplicatesMounted) {
       setDuplicatesMounted(true);
-    } else if (!isWindows && (view === 'migrator' || view === 'memory' || view === 'heavyStorage')) {
+    } else if (
+      !isWindows &&
+      (view === 'migrator' || view === 'memory' || view === 'heavyStorage' || view === 'diskSmart')
+    ) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
     } else if (isWindows && view === 'heavyStorage' && !heavyStorageMounted) {
       setHeavyStorageMounted(true);
+    } else if (isWindows && view === 'diskSmart' && !diskSmartMounted) {
+      setDiskSmartMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
-  }, [isWindows, view, duplicatesMounted, migratorMounted, heavyStorageMounted, memoryMounted]);
+  }, [
+    isWindows,
+    view,
+    duplicatesMounted,
+    migratorMounted,
+    heavyStorageMounted,
+    diskSmartMounted,
+    memoryMounted,
+  ]);
 
   useEffect(() => {
     if (!osResolved || !isWindows || startupMigrationChecked.current) return;
@@ -381,6 +402,7 @@ export default function App() {
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
         showHeavyStorage={isWindows}
+        showDiskSmart={isWindows}
         onNavigate={setView}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -425,6 +447,11 @@ export default function App() {
               />
             </div>
           )}
+          {isWindows && diskSmartMounted && (
+            <div className="h-full" hidden={view !== 'diskSmart'}>
+              <DiskSmartView active={view === 'diskSmart'} os={os} onNotify={notify} />
+            </div>
+          )}
           {isWindows && memoryMounted && (
             <div className="h-full" hidden={view !== 'memory'}>
               <MemoryReleaseView active={view === 'memory'} onNotify={notify} />
@@ -443,6 +470,7 @@ export default function App() {
                 pendingMigratePath={pendingMigratePath}
                 onConsumePendingMigratePath={handleConsumePendingMigratePath}
                 onOpenDevCacheCleaner={openDevCacheCleaner}
+                onOpenDiskSmart={openDiskSmart}
                 onNotify={notify}
               />
             </div>

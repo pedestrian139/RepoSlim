@@ -1,10 +1,27 @@
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { Cpu, Database, Files, FolderSync, HardDrive, ScrollText, Settings } from 'lucide-react';
+import {
+  Activity,
+  Cpu,
+  Database,
+  Files,
+  FolderSync,
+  HardDrive,
+  ScrollText,
+  Settings,
+} from 'lucide-react';
 import pkg from '../../package.json';
 import { UpdateChecker } from './UpdateChecker';
 
-export type ViewKey = 'cleanup' | 'duplicates' | 'migrator' | 'heavyStorage' | 'memory' | 'logs' | 'settings';
+export type ViewKey =
+  | 'cleanup'
+  | 'duplicates'
+  | 'migrator'
+  | 'heavyStorage'
+  | 'diskSmart'
+  | 'memory'
+  | 'logs'
+  | 'settings';
 
 const FALLBACK_VERSION = `v${pkg.version}`;
 
@@ -14,6 +31,7 @@ type Props = {
   showMemoryRelease: boolean;
   showMigrator: boolean;
   showHeavyStorage: boolean;
+  showDiskSmart: boolean;
   onNavigate: (view: ViewKey) => void;
 };
 
@@ -35,6 +53,7 @@ export function Sidebar({
   showMemoryRelease,
   showMigrator,
   showHeavyStorage,
+  showDiskSmart,
   onNavigate,
 }: Props) {
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
@@ -63,6 +82,7 @@ export function Sidebar({
     ...(showHeavyStorage
       ? [{ key: 'heavyStorage' as const, label: '大户治理', Icon: Database }]
       : []),
+    ...(showDiskSmart ? [{ key: 'diskSmart' as const, label: '硬盘体检', Icon: Activity }] : []),
     ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
   ];
