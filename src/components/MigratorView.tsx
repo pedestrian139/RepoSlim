@@ -60,6 +60,7 @@ type Props = {
   pendingMigratePath?: string | null;
   onConsumePendingMigratePath?: () => void;
   onOpenDevCacheCleaner?: () => void;
+  onOpenDiskSmart?: () => void;
   onNotify: (input: ToastInput) => void;
 };
 
@@ -285,6 +286,7 @@ export function MigratorView({
   pendingMigratePath,
   onConsumePendingMigratePath,
   onOpenDevCacheCleaner,
+  onOpenDiskSmart,
   onNotify,
 }: Props) {
   // Unified list state
@@ -965,6 +967,7 @@ export function MigratorView({
           defaultMigrationRoot={settings.defaultMigrationRoot}
           onClose={() => setFlowTarget(null)}
           onSuccess={handleFlowSuccess}
+          onOpenDiskSmart={onOpenDiskSmart}
           onNotify={onNotify}
           onUacCancelled={() => {
             setFlowTarget(null);

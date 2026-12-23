@@ -2,6 +2,7 @@ pub mod audit;
 pub mod cleaner;
 pub mod cli_paths;
 pub mod commands;
+pub mod disk_smart;
 pub mod fs_browser;
 pub mod heavy_storage;
 pub mod ignored;
@@ -95,6 +96,7 @@ pub fn run() {
             commands::cli_paths_ipc::apply_cli_path_changes,
             commands::cli_paths_ipc::rollback_cli_path,
             cli_paths::old_cache_cleaner::trash_cli_old_cache,
+            disk_smart::scan_disk_smart_health,
             heavy_storage::scan_heavy_storage,
             in_place_updater::get_update_runtime_info,
             in_place_updater::check_portable_update,

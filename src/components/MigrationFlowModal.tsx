@@ -12,6 +12,11 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
+import {
+  getMigrationTargetHealthWarning,
+  scanDiskSmartHealth,
+  type DiskSmartReport,
+} from '../lib/diskSmart';
 import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import {
   buildDefaultRootForDrive,
@@ -64,6 +69,7 @@ type Props = {
   defaultMigrationRoot: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
+  onOpenDiskSmart?: () => void;
   onNotify?: (input: ToastInput) => void;
   onUacCancelled?: () => void;
 };
@@ -78,6 +84,7 @@ export function MigrationFlowModal({
   defaultMigrationRoot,
   onClose,
   onSuccess,
+  onOpenDiskSmart,
   onNotify,
   onUacCancelled,
 }: Props) {
@@ -100,6 +107,7 @@ export function MigrationFlowModal({
   const [drivesError, setDrivesError] = useState<string | null>(null);
   const [selectedDriveLetter, setSelectedDriveLetter] = useState<string>('');
   const [targetRoot, setTargetRoot] = useState<string>('');
+  const [smartReport, setSmartReport] = useState<DiskSmartReport | null>(null);
 
   // Step 2: Locking processes
   const [checkingLocks, setCheckingLocks] = useState(false);
@@ -140,6 +148,28 @@ export function MigrationFlowModal({
       cleanupProgressListener();
     };
   }, [cleanupProgressListener]);
+
+  useEffect(() => {
+    if (!isMigrate || step !== 'target') return;
+    let alive = true;
+    scanDiskSmartHealth()
+      .then((report) => {
+        if (alive && !disposedRef.current) {
+          setSmartReport(report);
+        }
+      })
+      .catch(() => {
+        /* read-only disk health advisory is best-effort and never blocks migration */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isMigrate, step]);
+
+  const targetDiskHealthWarning = useMemo(
+    () => getMigrationTargetHealthWarning(smartReport, targetRoot || selectedDriveLetter),
+    [smartReport, targetRoot, selectedDriveLetter],
+  );
 
   const loadDrives = useCallback(async () => {
     if (!isMigrate) return;
@@ -738,6 +768,10 @@ export function MigrationFlowModal({
                       const letter = normalizeDriveLetter(drive.driveLetter);
                       const selected = letter === selectedDriveLetter;
                       const enough = drive.freeBytes >= requiredBytes;
+                      const driveHealthWarning = getMigrationTargetHealthWarning(
+                        smartReport,
+                        letter,
+                      );
                       const usedPercent =
                         drive.totalBytes > 0
                           ? Math.min(
@@ -764,6 +798,16 @@ export function MigrationFlowModal({
                               <span>
                                 {letter}: {drive.label ? `(${drive.label})` : ''}
                               </span>
+                              {driveHealthWarning && (
+                                <TriangleAlert
+                                  size={13}
+                                  className={
+                                    driveHealthWarning.status === 'Critical'
+                                      ? 'text-danger'
+                                      : 'text-warn'
+                                  }
+                                />
+                              )}
                             </div>
                             <span className="rs-pill bg-hover text-muted">{drive.filesystem}</span>
                           </div>
@@ -825,6 +869,37 @@ export function MigrationFlowModal({
                       {fullTargetPath || '—'}
                     </span>
                   </div>
+                  {targetDiskHealthWarning && (
+                    <div
+                      className={`flex items-start gap-2 rounded-card border px-3 py-2 text-[11px] ${
+                        targetDiskHealthWarning.status === 'Critical'
+                          ? 'border-danger/40 bg-danger/10 text-danger'
+                          : 'border-warn/40 bg-warn/10 text-warn'
+                      }`}
+                      role={targetDiskHealthWarning.status === 'Critical' ? 'alert' : 'status'}
+                    >
+                      {targetDiskHealthWarning.status === 'Critical' ? (
+                        <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+                      ) : (
+                        <TriangleAlert size={13} className="mt-0.5 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1 text-fg">
+                        <span>{targetDiskHealthWarning.message}</span>
+                        {onOpenDiskSmart && (
+                          <button
+                            type="button"
+                            className="ml-2 font-medium text-accent underline underline-offset-2 hover:opacity-80"
+                            onClick={() => {
+                              onClose();
+                              onOpenDiskSmart();
+                            }}
+                          >
+                            前往「硬盘体检」查看
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {showBareDriveWarning && (
                     <div className="flex items-start gap-2 rounded-card border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn">
                       <TriangleAlert size={13} className="mt-0.5 shrink-0" />
