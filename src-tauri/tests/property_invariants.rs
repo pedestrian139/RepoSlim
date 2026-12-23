@@ -620,6 +620,15 @@ proptest! {
             if nvme.critical_warning.raw != 0 || nvme.media_errors > 0 {
                 let eval = evaluate_disk_health(&ParsedSmartPayload::Nvme(nvme));
                 prop_assert_eq!(eval.status, DiskHealthStatus::Critical);
+            } else if (nvme.available_spare_threshold == 0
+                || nvme.available_spare >= nvme.available_spare_threshold)
+                && nvme.health_percent > 20
+                && nvme.temperature_celsius.is_none_or(|t| t < 70)
+            {
+                // High unsafe_shutdowns alone must never downgrade an otherwise healthy NVMe SSD.
+                let eval = evaluate_disk_health(&ParsedSmartPayload::Nvme(nvme));
+                prop_assert_eq!(eval.status, DiskHealthStatus::Healthy);
+                prop_assert!(eval.warnings.is_empty());
             }
         }
         if let Ok(ata) = parse_ata_smart_attributes(&buf) {

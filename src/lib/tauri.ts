@@ -593,6 +593,7 @@ export interface SpaceTrashResult {
 export const startSpaceScan = (targetPath: string) =>
   tauriStrict<SpaceScanSummary>('当前为浏览器预览模式，无法执行空间扫描', 'start_space_scan', { targetPath });
 export const cancelSpaceScan = () => tauriOr<void>(undefined, 'cancel_space_scan');
+export const clearSpaceScan = () => tauriOr<void>(undefined, 'clear_space_scan');
 export const getSpaceChildren = (dirPath?: string | null) =>
   tauriStrict<SpaceChildrenView>('当前为浏览器预览模式，无法读取空间分析目录', 'get_space_children', {
     dirPath: dirPath?.trim() || null,

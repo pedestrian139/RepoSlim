@@ -51,6 +51,10 @@ type Props = {
   onNotify: (toast: ToastInput) => void;
 };
 
+const GROUPS_PAGE_SIZE = 50;
+
+type DuplicateScanMeta = Omit<DuplicateScanResult, 'groups'>;
+
 const CATEGORY_TABS: ReadonlyArray<'all' | DuplicateCategory> = [
   'all',
   'video',
@@ -69,8 +73,9 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
   const [skipDevDirs, setSkipDevDirs] = useState<boolean>(true);
   const [scanning, setScanning] = useState(false);
   const [progress, setProgress] = useState<DuplicateScanProgress | null>(null);
-  const [scanResult, setScanResult] = useState<DuplicateScanResult | null>(null);
+  const [scanMeta, setScanMeta] = useState<DuplicateScanMeta | null>(null);
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
+  const [visibleGroupLimit, setVisibleGroupLimit] = useState(GROUPS_PAGE_SIZE);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [categoryFilter, setCategoryFilter] = useState<'all' | DuplicateCategory>('all');
   const [error, setError] = useState<string | null>(null);
@@ -168,12 +173,14 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         minSizeBytes,
         skipDevDirs,
       });
-      setScanResult(res);
+      const { groups: nextGroups, ...meta } = res;
+      setScanMeta(meta);
       if (res.cancelled) {
         onNotify({ type: 'info', message: '已取消重复文件扫描' });
         return;
       }
-      setGroups(res.groups);
+      setGroups(nextGroups);
+      setVisibleGroupLimit(GROUPS_PAGE_SIZE);
       setSelectedPaths(new Set());
       setCategoryFilter('all');
       if (res.totalGroups === 0) {
@@ -231,6 +238,11 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
   const filteredGroups = useMemo(
     () => filterDuplicateGroups(groups, categoryFilter),
     [groups, categoryFilter],
+  );
+
+  const visibleGroups = useMemo(
+    () => filteredGroups.slice(0, visibleGroupLimit),
+    [filteredGroups, visibleGroupLimit],
   );
 
   const pendingPayload = useMemo(
@@ -294,7 +306,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         <div>
           <h1 className="text-xl font-semibold tracking-tight">重复文件查找与安全清理</h1>
           <p className="mt-1 text-sm text-muted">
-            3 级漏斗精准哈希引擎（体积分桶 → 首尾采样 → 全量 SHA-256），自动跳过硬链接与联接，仅移入回收站。
+            3 级漏斗精准哈希引擎（体积分桶 → 首中尾三点采样 → 全量 SHA-256），自动跳过硬链接与联接，仅移入回收站。
           </p>
         </div>
       </header>
@@ -482,9 +494,9 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         <div className="rs-card p-3.5">
           <div className="text-xs text-muted">重复组数</div>
           <div className="mt-1.5 text-xl font-semibold tabular-nums">{summary.groupCount}</div>
-          {scanResult && scanResult.hardlinkDedupedCount > 0 && (
+          {scanMeta && scanMeta.hardlinkDedupedCount > 0 && (
             <div className="mt-0.5 text-[11px] text-muted">
-              已排除硬链接 {scanResult.hardlinkDedupedCount} 个
+              已排除硬链接 {scanMeta.hardlinkDedupedCount} 个
             </div>
           )}
         </div>
@@ -493,9 +505,9 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
           <div className="mt-1.5 text-xl font-semibold tabular-nums">
             {summary.redundantFileCount}
           </div>
-          {scanResult && (
+          {scanMeta && (
             <div className="mt-0.5 text-[11px] text-muted">
-              耗时 {formatDuration(scanResult.elapsedMs)}
+              耗时 {formatDuration(scanMeta.elapsedMs)}
             </div>
           )}
         </div>
@@ -575,7 +587,10 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                   role="tab"
                   aria-selected={categoryFilter === cat}
                   className={categoryFilter === cat ? 'bg-card text-fg shadow-xs' : 'hover:text-fg'}
-                  onClick={() => setCategoryFilter(cat)}
+                  onClick={() => {
+                    setCategoryFilter(cat);
+                    setVisibleGroupLimit(GROUPS_PAGE_SIZE);
+                  }}
                 >
                   {DUPLICATE_CATEGORY_LABELS[cat]} ({categoryCounts[cat]})
                 </button>
@@ -589,8 +604,9 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                 当前分类下没有重复文件组
               </div>
             ) : (
-              filteredGroups.map((group) => (
-                <article key={group.id} className="rs-card overflow-hidden">
+              <>
+                {visibleGroups.map((group) => (
+                  <article key={group.id} className="rs-card overflow-hidden">
                   <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-hover/30 px-4 py-2.5 text-xs">
                     <div className="flex flex-wrap items-center gap-2">
                       <Files size={14} className="text-accent" />
@@ -669,7 +685,19 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                     })}
                   </ul>
                 </article>
-              ))
+                ))}
+                {visibleGroups.length < filteredGroups.length && (
+                  <div className="flex items-center justify-center pt-1">
+                    <button
+                      type="button"
+                      className="rs-btn rs-btn-sm"
+                      onClick={() => setVisibleGroupLimit((prev) => prev + GROUPS_PAGE_SIZE)}
+                    >
+                      加载更多（已显示 {visibleGroups.length} / {filteredGroups.length} 组）
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </>
@@ -679,7 +707,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         <div className="rs-card flex flex-col items-center justify-center gap-2 p-10 text-center text-sm text-muted">
           <Files size={24} className="opacity-60" />
           <span>
-            {scanResult
+            {scanMeta
               ? '未发现符合当前筛选条件的重复文件'
               : '添加 1 个或多个目录/盘符后点击「开始扫描」查找重复文件'}
           </span>

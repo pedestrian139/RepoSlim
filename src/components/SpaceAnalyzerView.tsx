@@ -19,6 +19,7 @@ import { formatBytes, formatDuration, pathKey, stripExtendedPrefix, toErrorMessa
 import {
   calcSpaceSharePercent,
   cancelSpaceScan,
+  clearSpaceScan,
   getParentDirPath,
   getSpaceChildren,
   getSpaceItemActionState,
@@ -56,6 +57,8 @@ type Props = {
   onNotify: (input: ToastInput) => void;
 };
 
+const DIR_ITEMS_PAGE_SIZE = 100;
+
 function formatPercent(pct: number): string {
   if (pct <= 0) return '0%';
   if (pct < 0.1) return '<0.1%';
@@ -77,6 +80,7 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
   const [error, setError] = useState<string | null>(null);
 
   const [dirView, setDirView] = useState<SpaceChildrenView | null>(null);
+  const [visibleItemLimit, setVisibleItemLimit] = useState(DIR_ITEMS_PAGE_SIZE);
   const [loadingDir, setLoadingDir] = useState(false);
   const [topFiles, setTopFiles] = useState<TopFileEntry[]>([]);
 
@@ -180,6 +184,10 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
     setScanning(true);
     setCancelling(false);
     setError(null);
+    setDirView(null);
+    setSummary(null);
+    setTopFiles([]);
+    setVisibleItemLimit(DIR_ITEMS_PAGE_SIZE);
     setProgress({
       scannedFiles: 0,
       scannedBytes: 0,
@@ -196,6 +204,7 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
       setSummary(res);
       const [rootView, files] = await Promise.all([getSpaceChildren(null), getSpaceTopFiles()]);
       setDirView(rootView);
+      setVisibleItemLimit(DIR_ITEMS_PAGE_SIZE);
       setTopFiles(files);
       setSubView('dirs');
     } catch (e) {
@@ -217,6 +226,21 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
     }
   }, [cancelling, onNotify]);
 
+  const handleClearResults = useCallback(async () => {
+    if (scanningRef.current || trashingRef.current) return;
+    try {
+      await clearSpaceScan();
+      setDirView(null);
+      setSummary(null);
+      setTopFiles([]);
+      setProgress(null);
+      setVisibleItemLimit(DIR_ITEMS_PAGE_SIZE);
+      onNotify({ type: 'info', message: '已清空空间扫描结果并释放内存缓存' });
+    } catch (e) {
+      onNotify({ type: 'error', message: `清空结果失败：${toErrorMessage(e)}` });
+    }
+  }, [onNotify]);
+
   const handleDrillInto = useCallback(
     async (nextDirPath: string) => {
       if (loadingDir || scanningRef.current) return;
@@ -224,6 +248,7 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
       try {
         const nextView = await getSpaceChildren(nextDirPath);
         setDirView(nextView);
+        setVisibleItemLimit(DIR_ITEMS_PAGE_SIZE);
       } catch (e) {
         onNotify({ type: 'error', message: `读取目录失败：${toErrorMessage(e)}` });
       } finally {
@@ -571,6 +596,17 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                 {summary.skippedCount > 0 && (
                   <span>已跳过 {summary.skippedCount.toLocaleString()} 项</span>
                 )}
+                {!scanning && (
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-ghost rs-btn-sm"
+                    title="清空扫描结果并释放内存"
+                    onClick={() => void handleClearResults()}
+                  >
+                    <X size={12} />
+                    清空结果
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -634,7 +670,21 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                 ) : dirView.items.length === 0 ? (
                   <div className="py-12 text-center text-xs text-muted">当前目录为空</div>
                 ) : (
-                  dirView.items.map(renderDirRow)
+                  <>
+                    {dirView.items.slice(0, visibleItemLimit).map(renderDirRow)}
+                    {visibleItemLimit < dirView.items.length && (
+                      <div className="flex items-center justify-center border-t border-line py-3">
+                        <button
+                          type="button"
+                          className="rs-btn rs-btn-sm"
+                          onClick={() => setVisibleItemLimit((prev) => prev + DIR_ITEMS_PAGE_SIZE)}
+                        >
+                          加载更多（已显示 {Math.min(visibleItemLimit, dirView.items.length)} /{' '}
+                          {dirView.items.length} 项）
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>

@@ -218,8 +218,7 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                       : 0;
                   const hasAnomaly =
                     (disk.mediaErrors ?? 0) > 0 ||
-                    (disk.badSectors ?? 0) > 0 ||
-                    (disk.unsafeShutdowns ?? 0) >= 50;
+                    (disk.badSectors ?? 0) > 0;
 
                   return (
                     <article key={disk.id} className="rs-card flex flex-col gap-3.5 p-4">
@@ -332,7 +331,7 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
 
                           <div className="rounded-card border border-line px-3 py-2 sm:col-span-3 lg:col-span-6">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="text-muted">异常计数</span>
+                              <span className="text-muted">错误与断电计数</span>
                               <span
                                 className={`font-medium tabular-nums ${
                                   hasAnomaly ? 'text-danger' : 'text-fg'

@@ -29,7 +29,6 @@ pub struct SpaceAnalyzerState {
 pub struct SpaceNode {
     pub parent: Option<usize>,
     pub children: Vec<usize>,
-    pub path: PathBuf,
     pub name: String,
     pub size: u64,
     pub file_count: u64,
@@ -126,7 +125,6 @@ impl Drop for ScanGuard {
 }
 
 struct RawNode {
-    path: PathBuf,
     name: String,
     size: u64,
     file_count: u64,
@@ -523,7 +521,6 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
             ctx.skipped_count.fetch_add(1, Ordering::Relaxed);
         }
         return RawNode {
-            path: dir_path,
             name,
             size: 0,
             file_count: 0,
@@ -541,7 +538,6 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
         Err(_) => {
             ctx.skipped_count.fetch_add(1, Ordering::Relaxed);
             return RawNode {
-                path: dir_path,
                 name,
                 size: 0,
                 file_count: 0,
@@ -568,7 +564,6 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
         };
 
         let child_name = entry.file_name().to_string_lossy().into_owned();
-        let child_path = dir_path.join(&child_name);
 
         // Zero-extra-syscall on Windows via cached WIN32_FIND_DATAW (never follows symlinks).
         let meta = match entry_symlink_metadata(&entry) {
@@ -582,7 +577,6 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
         if is_symlink_or_reparse(&meta) {
             // Never follow symlinks or Windows NTFS junctions (reparse points).
             leaf_children.push(RawNode {
-                path: child_path,
                 name: child_name,
                 size: 0,
                 file_count: 0,
@@ -594,14 +588,13 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
         }
 
         if meta.file_type().is_dir() {
-            subdirs.push(child_path);
+            subdirs.push(dir_path.join(&child_name));
         } else {
             let size = meta.len();
             ctx.scanned_files.fetch_add(1, Ordering::Relaxed);
             ctx.scanned_bytes.fetch_add(size, Ordering::Relaxed);
-            ctx.maybe_emit_progress(&child_path);
+            ctx.maybe_emit_progress(&dir_path);
             leaf_children.push(RawNode {
-                path: child_path,
                 name: child_name,
                 size,
                 file_count: 1,
@@ -625,7 +618,6 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
     }
 
     RawNode {
-        path: dir_path,
         name,
         size: 0,
         file_count: 0,
@@ -635,22 +627,48 @@ fn scan_dir_raw(dir_path: PathBuf, depth: usize, ctx: &ScanContext<'_>) -> RawNo
     }
 }
 
+fn count_raw_nodes(raw: &RawNode) -> (usize, usize) {
+    let mut nodes = 1usize;
+    let mut dirs = usize::from(raw.is_dir);
+    for child in &raw.children {
+        let (cn, cd) = count_raw_nodes(child);
+        nodes += cn;
+        dirs += cd;
+    }
+    (nodes, dirs)
+}
+
+fn reconstruct_node_path(root_path: &Path, nodes: &[SpaceNode], idx: usize) -> PathBuf {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cursor = idx;
+    while let Some(parent) = nodes[cursor].parent {
+        parts.push(&nodes[cursor].name);
+        cursor = parent;
+    }
+    let mut out = root_path.to_path_buf();
+    for part in parts.into_iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
 fn flatten_into_arena(
     raw: RawNode,
     parent: Option<usize>,
+    cur_path: &mut PathBuf,
     nodes: &mut Vec<SpaceNode>,
     path_index: &mut HashMap<String, usize>,
 ) -> usize {
     let idx = nodes.len();
     if raw.is_dir {
-        let key = canonical_path_key(&raw.path);
+        let key = canonical_path_key(cur_path);
         path_index.insert(key, idx);
     }
 
+    let child_count = raw.children.len();
     nodes.push(SpaceNode {
         parent,
-        children: Vec::with_capacity(raw.children.len()),
-        path: raw.path,
+        children: Vec::new(),
         name: raw.name,
         size: raw.size,
         file_count: raw.file_count,
@@ -658,12 +676,16 @@ fn flatten_into_arena(
         is_link: raw.is_link,
     });
 
-    let mut child_indices = Vec::with_capacity(raw.children.len());
-    for child in raw.children {
-        let c_idx = flatten_into_arena(child, Some(idx), nodes, path_index);
-        child_indices.push(c_idx);
+    if child_count > 0 {
+        let mut child_indices = Vec::with_capacity(child_count);
+        for child in raw.children {
+            cur_path.push(&child.name);
+            let c_idx = flatten_into_arena(child, Some(idx), cur_path, nodes, path_index);
+            cur_path.pop();
+            child_indices.push(c_idx);
+        }
+        nodes[idx].children = child_indices;
     }
-    nodes[idx].children = child_indices;
     idx
 }
 
@@ -684,13 +706,13 @@ pub fn aggregate_arena(nodes: &mut [SpaceNode]) {
     }
 }
 
-fn build_top_files(nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
+fn build_top_files(root_path: &Path, nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
     if limit == 0 {
         return Vec::new();
     }
 
     // Min-heap of `(size, idx)` keeping only the largest `limit` regular files so
-    // `normalize_display_path` is deferred strictly to the final <= `limit` winners.
+    // path reconstruction & `normalize_display_path` run strictly on the final <= `limit` winners.
     let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(limit + 1);
 
     for (idx, node) in nodes.iter().enumerate() {
@@ -708,23 +730,27 @@ fn build_top_files(nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
         }
     }
 
-    let mut entries: Vec<(u64, String, usize)> = heap
+    let mut entries: Vec<(u64, String, PathBuf, usize)> = heap
         .into_iter()
-        .map(|Reverse((size, idx))| (size, normalize_display_path(&nodes[idx].path), idx))
+        .map(|Reverse((size, idx))| {
+            let full_path = reconstruct_node_path(root_path, nodes, idx);
+            let display = normalize_display_path(&full_path);
+            (size, display, full_path, idx)
+        })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let user_home = current_user_home_env();
     entries
         .into_iter()
-        .map(|(size, display_path, idx)| {
+        .map(|(size, display_path, full_path, idx)| {
             let node = &nodes[idx];
-            let parent_path = node
-                .path
+            let parent_path = full_path
                 .parent()
                 .map(normalize_display_path)
                 .unwrap_or_default();
-            let can_trash = !is_protected_path_with_env(&node.path, user_home.as_deref()) && !node.is_link;
+            let can_trash =
+                !is_protected_path_with_env(&full_path, user_home.as_deref()) && !node.is_link;
             TopFileEntry {
                 path: display_path,
                 name: node.name.clone(),
@@ -738,11 +764,13 @@ fn build_top_files(nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
 
 impl SpaceScanTree {
     fn from_raw(root_path: PathBuf, raw: RawNode, skipped_count: u64) -> Self {
-        let mut nodes = Vec::new();
-        let mut path_index = HashMap::new();
-        flatten_into_arena(raw, None, &mut nodes, &mut path_index);
+        let (total_nodes, total_dirs) = count_raw_nodes(&raw);
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut path_index = HashMap::with_capacity(total_dirs);
+        let mut cur_path = root_path.clone();
+        flatten_into_arena(raw, None, &mut cur_path, &mut nodes, &mut path_index);
         aggregate_arena(&mut nodes);
-        let top_files = build_top_files(&nodes, TOP_FILES_LIMIT);
+        let top_files = build_top_files(&root_path, &nodes, TOP_FILES_LIMIT);
         Self {
             root_path,
             nodes,
@@ -750,6 +778,10 @@ impl SpaceScanTree {
             skipped_count,
             path_index,
         }
+    }
+
+    pub fn node_path(&self, idx: usize) -> PathBuf {
+        reconstruct_node_path(&self.root_path, &self.nodes, idx)
     }
 
     pub fn build_children_view(&self, dir_idx: usize) -> Result<SpaceChildrenView, String> {
@@ -761,18 +793,27 @@ impl SpaceScanTree {
             return Err("目标路径不是目录".to_string());
         }
 
-        // Walk parent chain to build breadcrumbs from root -> current.
-        let mut breadcrumbs = Vec::new();
+        // Walk parent chain to build breadcrumbs from root -> current without storing full paths per node.
+        let mut chain = Vec::new();
         let mut cursor = Some(dir_idx);
         while let Some(idx) = cursor {
+            chain.push(idx);
+            cursor = self.nodes[idx].parent;
+        }
+        chain.reverse();
+
+        let mut breadcrumbs = Vec::with_capacity(chain.len());
+        let mut cur_path = self.root_path.clone();
+        for (pos, &idx) in chain.iter().enumerate() {
             let n = &self.nodes[idx];
+            if pos > 0 {
+                cur_path.push(&n.name);
+            }
             breadcrumbs.push(SpaceBreadcrumb {
                 name: n.name.clone(),
-                path: normalize_display_path(&n.path),
+                path: normalize_display_path(&cur_path),
             });
-            cursor = n.parent;
         }
-        breadcrumbs.reverse();
 
         let user_home = current_user_home_env();
         let mut items: Vec<SpaceItemEntry> = current
@@ -780,12 +821,13 @@ impl SpaceScanTree {
             .iter()
             .filter_map(|&c_idx| self.nodes.get(c_idx))
             .map(|child| {
-                let is_protected = is_protected_path_with_env(&child.path, user_home.as_deref());
+                let child_path = cur_path.join(&child.name);
+                let is_protected = is_protected_path_with_env(&child_path, user_home.as_deref());
                 let can_trash = !is_protected && !child.is_link;
                 let can_migrate =
                     cfg!(windows) && child.is_dir && !child.is_link && !is_protected;
                 SpaceItemEntry {
-                    path: normalize_display_path(&child.path),
+                    path: normalize_display_path(&child_path),
                     name: child.name.clone(),
                     size: child.size,
                     file_count: child.file_count,
@@ -807,7 +849,7 @@ impl SpaceScanTree {
 
         Ok(SpaceChildrenView {
             root_path: normalize_display_path(&self.root_path),
-            current_path: normalize_display_path(&current.path),
+            current_path: normalize_display_path(&cur_path),
             current_size: current.size,
             current_file_count: current.file_count,
             breadcrumbs,
@@ -826,12 +868,13 @@ impl SpaceScanTree {
         let parent = target_path.parent()?;
         let parent_key = canonical_path_key(parent);
         let &parent_idx = self.path_index.get(&parent_key)?;
+        let parent_path = self.node_path(parent_idx);
         self.nodes
             .get(parent_idx)?
             .children
             .iter()
             .copied()
-            .find(|&c_idx| canonical_path_key(&self.nodes[c_idx].path) == key)
+            .find(|&c_idx| canonical_path_key(&parent_path.join(&self.nodes[c_idx].name)) == key)
     }
 
     /// Removes the subtree at `target_path`, deducts its size and file_count from all ancestors,
@@ -849,6 +892,7 @@ impl SpaceScanTree {
 
         let freed_bytes = self.nodes[node_idx].size;
         let removed_files = self.nodes[node_idx].file_count;
+        let start_path = self.node_path(node_idx);
 
         // Detach from immediate parent.
         self.nodes[parent_idx].children.retain(|&c| c != node_idx);
@@ -862,17 +906,21 @@ impl SpaceScanTree {
             cursor = self.nodes[anc_idx].parent;
         }
 
-        // Collect all indices in the removed subtree to purge path_index and top_files.
-        let mut stack = vec![node_idx];
+        // Collect all indices in the removed subtree to purge path_index, top_files, and free strings.
+        let mut stack = vec![(node_idx, start_path)];
         let mut removed_keys = HashSet::new();
-        while let Some(curr) = stack.pop() {
-            let k = canonical_path_key(&self.nodes[curr].path);
+        while let Some((curr, curr_path)) = stack.pop() {
+            let k = canonical_path_key(&curr_path);
             if self.nodes[curr].is_dir {
                 self.path_index.remove(&k);
             }
             removed_keys.insert(k);
             let children = std::mem::take(&mut self.nodes[curr].children);
-            stack.extend(children);
+            for c_idx in children {
+                let c_path = curr_path.join(&self.nodes[c_idx].name);
+                stack.push((c_idx, c_path));
+            }
+            self.nodes[curr].name = String::new();
         }
 
         self.top_files.retain(|entry| {
@@ -884,15 +932,7 @@ impl SpaceScanTree {
     }
 }
 
-/// Core synchronous scan entry point (runs inside `spawn_blocking` or unit tests).
-pub fn scan_directory_tree<F>(
-    target_path: &str,
-    cancel_flag: &AtomicBool,
-    on_progress: F,
-) -> Result<(Option<SpaceScanTree>, SpaceScanSummary), String>
-where
-    F: Fn(SpaceScanProgress) + Sync,
-{
+fn validate_scan_root(target_path: &str) -> Result<PathBuf, String> {
     let root_path = normalize_target_input(target_path)?;
     let fs_root = to_fs_path(&root_path);
     match crate::rules::path_norm::has_reparse_ancestor(&fs_root) {
@@ -913,6 +953,19 @@ where
     if !meta.file_type().is_dir() {
         return Err("目标路径不是有效目录".to_string());
     }
+    Ok(root_path)
+}
+
+/// Core synchronous scan entry point (runs inside `spawn_blocking` or unit tests).
+pub fn scan_directory_tree<F>(
+    target_path: &str,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<(Option<SpaceScanTree>, SpaceScanSummary), String>
+where
+    F: Fn(SpaceScanProgress) + Sync,
+{
+    let root_path = validate_scan_root(target_path)?;
 
     let start = Instant::now();
     let ctx = ScanContext {
@@ -984,6 +1037,17 @@ where
     let _guard = ScanGuard(Arc::clone(&state.scanning));
     state.cancel_flag.store(false, Ordering::SeqCst);
 
+    // Validate before releasing the previous arena tree so invalid input never clears existing results,
+    // then drop the previous tree before scanning to avoid holding 2x-3x peak memory during re-scans.
+    let _ = validate_scan_root(target_path)?;
+    {
+        let mut lock = state
+            .tree
+            .lock()
+            .map_err(|_| "空间扫描状态锁异常".to_string())?;
+        *lock = None;
+    }
+
     let (maybe_tree, summary) = scan_directory_tree(target_path, &state.cancel_flag, on_progress)?;
     if let Some(tree) = maybe_tree {
         let mut lock = state
@@ -993,6 +1057,18 @@ where
         *lock = Some(tree);
     }
     Ok(summary)
+}
+
+pub fn clear_scan_tree(state: &SpaceAnalyzerState) -> Result<(), String> {
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("空间扫描正在进行中，无法清空结果".to_string());
+    }
+    let mut lock = state
+        .tree
+        .lock()
+        .map_err(|_| "空间扫描状态锁异常".to_string())?;
+    *lock = None;
+    Ok(())
 }
 
 pub fn cancel_scan(state: &SpaceAnalyzerState) {
@@ -1068,7 +1144,7 @@ pub fn trash_item(
         if node.is_link {
             return Err("该项为符号链接或目录联接，已禁止移入回收站".to_string());
         }
-        node.path.clone()
+        tree.node_path(node_idx)
     };
 
     // Phase 2: Re-verify on filesystem (TOCTOU guard) and move to Recycle Bin without external commands.
@@ -1342,10 +1418,18 @@ mod tests {
 
     #[test]
     fn top_files_breaks_size_ties_by_display_path_ascending_and_handles_zero_limit() {
-        let make_file = |path: &str, name: &str, size: u64| SpaceNode {
+        let root = SpaceNode {
+            parent: None,
+            children: vec![1, 2, 3],
+            name: "tmp".to_string(),
+            size: 2000,
+            file_count: 3,
+            is_dir: true,
+            is_link: false,
+        };
+        let make_file = |name: &str, size: u64| SpaceNode {
             parent: Some(0),
             children: Vec::new(),
-            path: PathBuf::from(path),
             name: name.to_string(),
             size,
             file_count: 1,
@@ -1353,16 +1437,31 @@ mod tests {
             is_link: false,
         };
         let nodes = vec![
-            make_file("/tmp/z.bin", "z.bin", 500),
-            make_file("/tmp/a.bin", "a.bin", 500),
-            make_file("/tmp/m.bin", "m.bin", 1000),
+            root,
+            make_file("z.bin", 500),
+            make_file("a.bin", 500),
+            make_file("m.bin", 1000),
         ];
+        let root_path = Path::new("/tmp");
 
-        assert!(build_top_files(&nodes, 0).is_empty());
+        assert!(build_top_files(root_path, &nodes, 0).is_empty());
 
-        let top = build_top_files(&nodes, 3);
+        let top = build_top_files(root_path, &nodes, 3);
         let names: Vec<&str> = top.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["m.bin", "a.bin", "z.bin"]);
+    }
+
+    #[test]
+    fn clear_scan_tree_releases_cached_arena_state() {
+        let tmp = TempDir::new().unwrap();
+        write_sized_file(&tmp.path().join("a.bin"), 128);
+        let state = SpaceAnalyzerState::default();
+        run_space_scan_with_state(&state, &tmp.path().to_string_lossy(), |_| {}).unwrap();
+        assert!(state.tree.lock().unwrap().is_some());
+
+        clear_scan_tree(&state).unwrap();
+        assert!(state.tree.lock().unwrap().is_none());
+        assert!(get_children_view(&state, None).is_err());
     }
 
     #[test]

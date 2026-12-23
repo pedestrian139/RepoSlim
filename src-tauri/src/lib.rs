@@ -89,6 +89,7 @@ pub fn run() {
             commands::memory_cleaner_ipc::trim_memory,
             commands::space_analyzer_ipc::start_space_scan,
             commands::space_analyzer_ipc::cancel_space_scan,
+            commands::space_analyzer_ipc::clear_space_scan,
             commands::space_analyzer_ipc::get_space_children,
             commands::space_analyzer_ipc::get_space_top_files,
             commands::space_analyzer_ipc::trash_space_item,

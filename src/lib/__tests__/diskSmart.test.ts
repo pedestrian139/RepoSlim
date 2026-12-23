@@ -234,6 +234,31 @@ describe('DiskSmartView rendering', () => {
     expect(html).not.toContain('SECRET99887766');
   });
 
+  it('treats high unsafeShutdowns on a healthy NVMe disk as neutral info without danger highlight', () => {
+    const disk = makeDisk({
+      id: 'nvme-fast-startup',
+      model: 'WD_BLACK SN850X',
+      driveLetters: ['D:'],
+      status: 'Healthy',
+      mediaErrors: 0,
+      unsafeShutdowns: 180,
+      warnings: [],
+    });
+    const report = makeReport([disk]);
+    expect(getMigrationTargetHealthWarning(report, 'D:\\Apps')).toBeNull();
+
+    const html = renderToStaticMarkup(
+      createElement(DiskSmartView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialReport: report,
+      }),
+    );
+    expect(html).toContain('异常断电 180');
+    expect(html).not.toContain('font-medium tabular-nums text-danger');
+  });
+
   it('renders unsupported notice on non-Windows platforms', () => {
     const html = renderToStaticMarkup(
       createElement(DiskSmartView, {

@@ -789,6 +789,12 @@ pub mod space_analyzer_ipc {
         Ok(())
     }
 
+    /// Releases the in-memory space scan arena tree to free backend RAM.
+    #[tauri::command]
+    pub fn clear_space_scan(state: tauri::State<'_, SpaceAnalyzerState>) -> Result<(), String> {
+        space_analyzer::clear_scan_tree(state.inner())
+    }
+
     /// Returns immediate children and breadcrumbs for `dir_path` (or root when `None`).
     #[tauri::command]
     pub async fn get_space_children(

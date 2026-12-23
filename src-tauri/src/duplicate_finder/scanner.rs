@@ -1,10 +1,10 @@
 //! 3-stage funnel duplicate file scanner:
 //! 1. Exact byte size grouping + hardlink physical identity deduplication
-//! 2. Head 4KB + tail 4KB partial SHA-256 fingerprint
-//! 3. Full-file streaming SHA-256 verification
+//! 2. Head 4KB + middle 4KB + tail 4KB partial SHA-256 fingerprint (single-pass full hash <= 64KB)
+//! 3. Parallel streaming full-file SHA-256 verification with reusable 256 KiB buffers
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +25,8 @@ use crate::rules::path_norm::{entry_symlink_metadata, has_reparse_ancestor};
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
 
 const PARTIAL_SAMPLE_BYTES: usize = 4096;
-const FULL_HASH_BUF_BYTES: usize = 64 * 1024;
+const SINGLE_PASS_FULL_HASH_MAX_BYTES: u64 = 64 * 1024;
+const FULL_HASH_BUF_BYTES: usize = 256 * 1024;
 const PROGRESS_THROTTLE_MS: u64 = 150;
 const MAX_SCAN_DEPTH: usize = 256;
 
@@ -158,6 +159,22 @@ fn metadata_modified_ms(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+fn open_sequential_read(fs_path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(fs_path)
+    }
+    #[cfg(not(windows))]
+    {
+        OpenOptions::new().read(true).open(fs_path)
+    }
+}
+
 fn sha256_to_array(hasher: Sha256) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&hasher.finalize());
@@ -169,39 +186,48 @@ struct PartialHashOutcome {
     full_hex: Option<String>,
 }
 
-/// Computes a fast head-4KB + tail-4KB partial SHA-256 fingerprint.
-/// For small files (<= 8KB), computes both the partial fingerprint and the exact full-file
-/// SHA-256 in a single open+read so Stage 3 skips re-reading the file.
-fn compute_partial_hash(fs_path: &Path, size_bytes: u64) -> std::io::Result<PartialHashOutcome> {
-    let mut file = File::open(fs_path)?;
-    let mut partial_hasher = Sha256::new();
-    partial_hasher.update(size_bytes.to_le_bytes());
-
-    if size_bytes <= (PARTIAL_SAMPLE_BYTES * 2) as u64 {
+/// Computes a fast head-4KB + middle-4KB + tail-4KB partial SHA-256 fingerprint.
+/// For small/medium files (<= 64KB), reads the entire file once sequentially and computes
+/// the exact full-file SHA-256 in a single pass so Stage 3 skips re-opening the file.
+fn compute_partial_hash(
+    fs_path: &Path,
+    size_bytes: u64,
+    single_pass_buf: &mut [u8],
+) -> std::io::Result<PartialHashOutcome> {
+    if size_bytes <= SINGLE_PASS_FULL_HASH_MAX_BYTES {
+        let mut file = open_sequential_read(fs_path)?;
         let mut full_hasher = Sha256::new();
-        let mut buf = [0u8; PARTIAL_SAMPLE_BYTES * 2];
         loop {
-            let n = file.read(&mut buf)?;
+            let n = file.read(single_pass_buf)?;
             if n == 0 {
                 break;
             }
-            partial_hasher.update(&buf[..n]);
-            full_hasher.update(&buf[..n]);
+            full_hasher.update(&single_pass_buf[..n]);
         }
+        let digest = sha256_to_array(full_hasher);
         Ok(PartialHashOutcome {
-            partial: sha256_to_array(partial_hasher),
-            full_hex: Some(hex_lower(&sha256_to_array(full_hasher))),
+            partial: digest,
+            full_hex: Some(hex_lower(&digest)),
         })
     } else {
-        let mut head = [0u8; PARTIAL_SAMPLE_BYTES];
-        file.read_exact(&mut head)?;
-        partial_hasher.update(head);
+        let mut file = File::open(fs_path)?;
+        let mut partial_hasher = Sha256::new();
+        partial_hasher.update(size_bytes.to_le_bytes());
+
+        let mut sample = [0u8; PARTIAL_SAMPLE_BYTES];
+        file.read_exact(&mut sample)?;
+        partial_hasher.update(sample);
+
+        let mid_offset = (size_bytes / 2).saturating_sub((PARTIAL_SAMPLE_BYTES / 2) as u64);
+        file.seek(SeekFrom::Start(mid_offset))?;
+        file.read_exact(&mut sample)?;
+        partial_hasher.update(sample);
 
         let tail_offset = size_bytes - PARTIAL_SAMPLE_BYTES as u64;
         file.seek(SeekFrom::Start(tail_offset))?;
-        let mut tail = [0u8; PARTIAL_SAMPLE_BYTES];
-        file.read_exact(&mut tail)?;
-        partial_hasher.update(tail);
+        file.read_exact(&mut sample)?;
+        partial_hasher.update(sample);
+
         Ok(PartialHashOutcome {
             partial: sha256_to_array(partial_hasher),
             full_hex: None,
@@ -209,14 +235,14 @@ fn compute_partial_hash(fs_path: &Path, size_bytes: u64) -> std::io::Result<Part
     }
 }
 
-/// Computes a streaming full-file SHA-256 hex digest, returning `Ok(None)` if cancelled mid-stream.
-pub(crate) fn compute_full_sha256(
+/// Streaming full-file SHA-256 helper reusing a caller-supplied read buffer.
+fn compute_full_sha256_with_buf(
     fs_path: &Path,
     cancel_flag: Option<&AtomicBool>,
+    buf: &mut [u8],
 ) -> std::io::Result<Option<String>> {
-    let mut file = File::open(fs_path)?;
+    let mut file = open_sequential_read(fs_path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; FULL_HASH_BUF_BYTES];
 
     loop {
         if let Some(flag) = cancel_flag {
@@ -224,7 +250,7 @@ pub(crate) fn compute_full_sha256(
                 return Ok(None);
             }
         }
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -234,12 +260,26 @@ pub(crate) fn compute_full_sha256(
     Ok(Some(hex_lower(&sha256_to_array(hasher))))
 }
 
+/// Computes a streaming full-file SHA-256 hex digest, returning `Ok(None)` if cancelled mid-stream.
+pub(crate) fn compute_full_sha256(
+    fs_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> std::io::Result<Option<String>> {
+    let mut buf = vec![0u8; FULL_HASH_BUF_BYTES];
+    compute_full_sha256_with_buf(fs_path, cancel_flag, &mut buf)
+}
+
 #[derive(Clone)]
 struct CandidateFile {
     fs_path: PathBuf,
-    display_path: String,
     size_bytes: u64,
     modified_ms: i64,
+}
+
+fn candidate_display_path(fs_path: &Path) -> String {
+    strip_verbatim_prefix(fs_path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn validate_and_dedup_roots(
@@ -353,11 +393,12 @@ fn cancelled_result(
 }
 
 fn build_file_entry(cand: &CandidateFile) -> DuplicateFileEntry {
-    let p = Path::new(&cand.display_path);
+    let display_path = candidate_display_path(&cand.fs_path);
+    let p = Path::new(&display_path);
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cand.display_path.clone());
+        .unwrap_or_else(|| display_path.clone());
     let parent_dir = p
         .parent()
         .map(|d| d.to_string_lossy().into_owned())
@@ -365,7 +406,7 @@ fn build_file_entry(cand: &CandidateFile) -> DuplicateFileEntry {
     let extension = file_extension_lower(p);
 
     DuplicateFileEntry {
-        path: cand.display_path.clone(),
+        path: display_path,
         name,
         parent_dir,
         extension,
@@ -487,9 +528,6 @@ where
             continue;
         }
 
-        let display_path = strip_verbatim_prefix(&child_path)
-            .to_string_lossy()
-            .into_owned();
         if let Ok(mut last) = ctx.progress_gate.try_lock() {
             if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
                 *last = Instant::now();
@@ -508,7 +546,7 @@ where
                         candidate_files: 0,
                         matched_groups: 0,
                         skipped_count: skipped_now,
-                        current_path: display_path.clone(),
+                        current_path: candidate_display_path(&child_path),
                     });
                 }
             }
@@ -516,7 +554,6 @@ where
 
         candidates.push(CandidateFile {
             fs_path: child_path,
-            display_path,
             size_bytes: size,
             modified_ms: metadata_modified_ms(&meta),
         });
@@ -681,35 +718,38 @@ where
 
     let partial_results: Vec<Option<(PartialHashOutcome, CandidateFile)>> = stage1_candidates
         .into_par_iter()
-        .map(|cand| {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return None;
-            }
-            match compute_partial_hash(&cand.fs_path, cand.size_bytes) {
-                Ok(outcome) => {
-                    if let Ok(mut last) = progress_gate.try_lock() {
-                        if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
-                            *last = Instant::now();
-                            if let Ok(mut cb) = progress_cb.try_lock() {
-                                cb(DuplicateScanProgress {
-                                    phase: DuplicateScanPhase::PartialHashing,
-                                    scanned_files,
-                                    candidate_files: stage1_total,
-                                    matched_groups: 0,
-                                    skipped_count: skipped_atomic.load(Ordering::Relaxed),
-                                    current_path: cand.display_path.clone(),
-                                });
+        .map_init(
+            || vec![0u8; SINGLE_PASS_FULL_HASH_MAX_BYTES as usize],
+            |buf, cand| {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match compute_partial_hash(&cand.fs_path, cand.size_bytes, buf) {
+                    Ok(outcome) => {
+                        if let Ok(mut last) = progress_gate.try_lock() {
+                            if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                                *last = Instant::now();
+                                if let Ok(mut cb) = progress_cb.try_lock() {
+                                    cb(DuplicateScanProgress {
+                                        phase: DuplicateScanPhase::PartialHashing,
+                                        scanned_files,
+                                        candidate_files: stage1_total,
+                                        matched_groups: 0,
+                                        skipped_count: skipped_atomic.load(Ordering::Relaxed),
+                                        current_path: candidate_display_path(&cand.fs_path),
+                                    });
+                                }
                             }
                         }
+                        Some((outcome, cand))
                     }
-                    Some((outcome, cand))
+                    Err(_) => {
+                        skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
                 }
-                Err(_) => {
-                    skipped_atomic.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-            }
-        })
+            },
+        )
         .collect();
 
     if cancel_flag.load(Ordering::Relaxed) {
@@ -739,7 +779,8 @@ where
     }
 
     // ------------------------------------------------------------------
-    // Stage 3: Full-file streaming SHA-256 verification (reuses single-pass small-file digests).
+    // Stage 3: Full-file streaming SHA-256 verification (reuses single-pass small-file digests
+    // and one 256 KiB sequential-read buffer per Rayon worker thread).
     // ------------------------------------------------------------------
     let stage2_total = stage2_candidates.len() as u64;
     if let Ok(mut cb) = progress_cb.lock() {
@@ -753,42 +794,55 @@ where
         });
     }
 
-    let full_results: Vec<Option<(String, CandidateFile)>> = stage2_candidates
-        .into_par_iter()
-        .map(|(precomputed_hash, cand)| {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return None;
-            }
-            if let Some(full_hash) = precomputed_hash {
-                return Some((full_hash, cand));
-            }
-            match compute_full_sha256(&cand.fs_path, Some(cancel_flag)) {
-                Ok(Some(full_hash)) => {
-                    if let Ok(mut last) = progress_gate.try_lock() {
-                        if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
-                            *last = Instant::now();
-                            if let Ok(mut cb) = progress_cb.try_lock() {
-                                cb(DuplicateScanProgress {
-                                    phase: DuplicateScanPhase::FullHashing,
-                                    scanned_files,
-                                    candidate_files: stage2_total,
-                                    matched_groups: 0,
-                                    skipped_count: skipped_atomic.load(Ordering::Relaxed),
-                                    current_path: cand.display_path.clone(),
-                                });
+    let mut full_results: Vec<(String, CandidateFile)> = Vec::with_capacity(stage2_candidates.len());
+    let mut pending_full: Vec<CandidateFile> = Vec::new();
+    for (precomputed_hash, cand) in stage2_candidates {
+        if let Some(full_hash) = precomputed_hash {
+            full_results.push((full_hash, cand));
+        } else {
+            pending_full.push(cand);
+        }
+    }
+
+    if !pending_full.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
+        let computed: Vec<Option<(String, CandidateFile)>> = pending_full
+            .into_par_iter()
+            .map_init(
+                || vec![0u8; FULL_HASH_BUF_BYTES],
+                |buf, cand| {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    match compute_full_sha256_with_buf(&cand.fs_path, Some(cancel_flag), buf) {
+                        Ok(Some(full_hash)) => {
+                            if let Ok(mut last) = progress_gate.try_lock() {
+                                if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                                    *last = Instant::now();
+                                    if let Ok(mut cb) = progress_cb.try_lock() {
+                                        cb(DuplicateScanProgress {
+                                            phase: DuplicateScanPhase::FullHashing,
+                                            scanned_files,
+                                            candidate_files: stage2_total,
+                                            matched_groups: 0,
+                                            skipped_count: skipped_atomic.load(Ordering::Relaxed),
+                                            current_path: candidate_display_path(&cand.fs_path),
+                                        });
+                                    }
+                                }
                             }
+                            Some((full_hash, cand))
+                        }
+                        Ok(None) => None,
+                        Err(_) => {
+                            skipped_atomic.fetch_add(1, Ordering::Relaxed);
+                            None
                         }
                     }
-                    Some((full_hash, cand))
-                }
-                Ok(None) => None,
-                Err(_) => {
-                    skipped_atomic.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-            }
-        })
-        .collect();
+                },
+            )
+            .collect();
+        full_results.extend(computed.into_iter().flatten());
+    }
 
     let final_skipped = skipped_atomic.load(Ordering::Relaxed);
     if cancel_flag.load(Ordering::Relaxed) {
@@ -802,7 +856,7 @@ where
     }
 
     let mut final_buckets: HashMap<(u64, String), Vec<CandidateFile>> = HashMap::new();
-    for (full_hash, cand) in full_results.into_iter().flatten() {
+    for (full_hash, cand) in full_results {
         final_buckets
             .entry((cand.size_bytes, full_hash))
             .or_default()
@@ -817,7 +871,7 @@ where
         bucket.sort_by(|a, b| {
             comparable_path_key(&a.fs_path)
                 .cmp(&comparable_path_key(&b.fs_path))
-                .then_with(|| a.display_path.cmp(&b.display_path))
+                .then_with(|| a.fs_path.cmp(&b.fs_path))
         });
         let reclaimable_bytes = size_bytes.saturating_mul((bucket.len() as u64).saturating_sub(1));
         let short_hash = &full_hash[..full_hash.len().min(16)];
@@ -946,6 +1000,28 @@ mod tests {
         assert!(
             res.groups.is_empty(),
             "stage 3 must reject files that differ in the middle"
+        );
+    }
+
+    #[test]
+    fn large_files_with_same_head_mid_tail_but_different_quarter_rejected_by_stage3() {
+        let dir = tempdir().unwrap();
+        let mut a = vec![0x22u8; 160 * 1024];
+        let mut b = a.clone();
+        // Keep head 4KB, middle 4KB, and tail 4KB identical; flip a byte at 1/4 offset.
+        a[40 * 1024] = 0xAA;
+        b[40 * 1024] = 0xBB;
+
+        write_bytes(&dir.path().join("quarter_a.bin"), &a);
+        write_bytes(&dir.path().join("quarter_b.bin"), &b);
+
+        let cancel = AtomicBool::new(false);
+        let res = scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+            .unwrap();
+
+        assert!(
+            res.groups.is_empty(),
+            "stage 3 full SHA-256 must reject large files that match all 3 sample points"
         );
     }
 

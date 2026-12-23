@@ -424,10 +424,15 @@ pub fn evaluate_disk_health(payload: &ParsedSmartPayload) -> SmartEvaluation {
                 _ => {}
             }
 
-            if data.unsafe_shutdowns >= 50 {
-                upgrade_status(&mut status, DiskHealthStatus::Warning);
+            // NVMe `unsafe_shutdowns` frequently increments under Windows Fast Startup,
+            // Modern Standby (S0ix), or APST transitions even on healthy drives (matching
+            // CrystalDiskInfo / DiskGenius policy). Never escalate status from it alone;
+            // only surface it as correlated context when real hardware errors exist.
+            if data.unsafe_shutdowns >= 50
+                && (data.media_errors > 0 || data.critical_warning.raw != 0)
+            {
                 warnings.push(format!(
-                    "异常断电/不安全关机次数较多（{} 次）",
+                    "异常断电/不安全关机次数较多（{} 次），且已伴随底层告警或媒体错误，建议检查供电并备份",
                     data.unsafe_shutdowns
                 ));
             }
@@ -689,6 +694,28 @@ mod tests {
         assert!(eval.warnings.iter().any(|w| w.contains("剩余寿命 ≤ 10%")));
         assert!(eval.warnings.iter().any(|w| w.contains("83°C")));
         assert!(eval.warnings.iter().any(|w| w.contains("异常断电")));
+    }
+
+    #[test]
+    fn nvme_high_unsafe_shutdowns_alone_stays_healthy() {
+        let buf = build_nvme_fixture(NvmeFixture {
+            critical_warning: 0x00,
+            temp_kelvin: 312, // 39 C
+            spare: 100,
+            spare_threshold: 10,
+            percentage_used: 3, // 97% health
+            data_units_read: 1_000_000,
+            data_units_written: 800_000,
+            power_cycles: 300,
+            power_on_hours: 1500,
+            unsafe_shutdowns: 260,
+            media_errors: 0,
+        });
+        let parsed = parse_nvme_health_log(&buf).expect("valid NVMe log");
+        let eval = evaluate_disk_health(&ParsedSmartPayload::Nvme(parsed));
+        assert_eq!(eval.status, DiskHealthStatus::Healthy);
+        assert!(eval.warnings.is_empty());
+        assert_eq!(eval.unsafe_shutdowns, Some(260));
     }
 
     #[test]
