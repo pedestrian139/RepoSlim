@@ -7,9 +7,9 @@ import {
   FolderPlus,
   HardDrive,
   LoaderCircle,
-  Lock,
   Plus,
   Search,
+  Shield,
   Square,
   SquareX,
   Trash2,
@@ -25,13 +25,17 @@ import {
   buildTrashPayload,
   cancelDuplicateScan,
   countGroupsByCategory,
+  countSmartSkippedGroups,
   filterDuplicateGroups,
   formatPhaseLabel,
-  isLastUnselectedInGroup,
+  getFileSafetyTier,
+  getGroupSafetyTier,
+  isAllSelectedInGroup,
   onDuplicateScanProgress,
   pruneTrashedFromGroups,
   scanDuplicateFiles,
   summarizeDuplicates,
+  summarizeSelectionRisk,
   toggleFileSelection,
   trashDuplicateFiles,
   type DuplicateCategory,
@@ -71,6 +75,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
   const [drives, setDrives] = useState<string[]>([]);
   const [minSizeBytes, setMinSizeBytes] = useState<number>(DEFAULT_MIN_SIZE_BYTES);
   const [skipDevDirs, setSkipDevDirs] = useState<boolean>(true);
+  const [skipSoftwareDirs, setSkipSoftwareDirs] = useState<boolean>(true);
   const [scanning, setScanning] = useState(false);
   const [progress, setProgress] = useState<DuplicateScanProgress | null>(null);
   const [scanMeta, setScanMeta] = useState<DuplicateScanMeta | null>(null);
@@ -172,6 +177,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         roots,
         minSizeBytes,
         skipDevDirs,
+        skipSoftwareDirs,
       });
       const { groups: nextGroups, ...meta } = res;
       setScanMeta(meta);
@@ -196,7 +202,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
     } finally {
       setScanning(false);
     }
-  }, [roots, minSizeBytes, skipDevDirs, onNotify]);
+  }, [roots, minSizeBytes, skipDevDirs, skipSoftwareDirs, onNotify]);
 
   const handleStopScan = useCallback(async () => {
     try {
@@ -208,9 +214,22 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
 
   const handleStrategy = useCallback(
     (strategy: SelectionStrategy) => {
-      setSelectedPaths(applySelectionStrategy(groups, strategy));
+      const next = applySelectionStrategy(groups, strategy);
+      setSelectedPaths(next);
+      if (strategy !== 'clear') {
+        const skipped = countSmartSkippedGroups(groups);
+        if (skipped > 0) {
+          onNotify({
+            type: 'info',
+            message:
+              next.size > 0
+                ? `已智能勾选 ${next.size} 个安全冗余文件，自动跳过 ${skipped} 组程序组件或需确认文件`
+                : `未发现可自动勾选的安全个人冗余，已跳过 ${skipped} 组程序组件或需确认文件（可按需手动勾选）`,
+          });
+        }
+      }
     },
-    [groups],
+    [groups, onNotify],
   );
 
   const handleToggleFile = useCallback((group: DuplicateGroup, filePath: string) => {
@@ -249,6 +268,12 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
     () => buildTrashPayload(groups, selectedPaths),
     [groups, selectedPaths],
   );
+
+  const selectionRisk = useMemo(
+    () => summarizeSelectionRisk(groups, selectedPaths),
+    [groups, selectedPaths],
+  );
+  const riskySelectedCount = selectionRisk.protectedFileCount + selectionRisk.cautionFileCount;
 
   const handleConfirmTrash = useCallback(async () => {
     if (pendingPayload.length === 0) {
@@ -422,6 +447,20 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                 onChange={(e) => setSkipDevDirs(e.target.checked)}
               />
               <span>跳过开发依赖目录（.git / node_modules / target）</span>
+            </label>
+
+            <label
+              className="flex cursor-pointer items-center gap-2 select-none"
+              title="自动跳过 Program Files、Steam/游戏库、RepoSlim 已搬家软件目录及 .dll/.asar 等运行库"
+            >
+              <input
+                type="checkbox"
+                className="rs-check"
+                checked={skipSoftwareDirs}
+                disabled={scanning}
+                onChange={(e) => setSkipSoftwareDirs(e.target.checked)}
+              />
+              <span>跳过已安装软件与运行库</span>
             </label>
           </div>
 
@@ -605,87 +644,108 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
               </div>
             ) : (
               <>
-                {visibleGroups.map((group) => (
-                  <article key={group.id} className="rs-card overflow-hidden">
-                  <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-hover/30 px-4 py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Files size={14} className="text-accent" />
-                      <span className="font-medium text-fg">
-                        {group.files[0]?.name ?? group.id}
-                      </span>
-                      <span className="rs-pill bg-hover text-muted">
-                        单份 {formatBytes(group.sizeBytes)}
-                      </span>
-                      <span className="rs-pill bg-hover text-muted">{group.files.length} 份</span>
-                    </div>
-                    <div className="flex items-center gap-3 tabular-nums">
-                      <span className="font-medium text-coral">
-                        可释放 {formatBytes(group.reclaimableBytes)}
-                      </span>
-                      <span className="font-mono text-[11px] text-muted" title={group.fullHash}>
-                        SHA-256: {group.fullHash.slice(0, 10)}…
-                      </span>
-                    </div>
-                  </header>
-
-                  <ul className="divide-y divide-line">
-                    {group.files.map((file) => {
-                      const checked = selectedPaths.has(file.path);
-                      const locked = isLastUnselectedInGroup(group, file.path, selectedPaths);
-                      return (
-                        <li
-                          key={file.path}
-                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-hover/30"
-                        >
-                          <label
-                            className={`flex min-w-0 flex-1 items-center gap-2.5 ${
-                              locked ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'
-                            }`}
-                            title={locked ? '至少保留 1 份' : undefined}
-                          >
-                            <input
-                              type="checkbox"
-                              className="rs-check shrink-0"
-                              checked={checked}
-                              disabled={locked}
-                              onChange={() => handleToggleFile(group, file.path)}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate font-medium text-fg">{file.name}</span>
-                                {locked && (
-                                  <span className="rs-pill inline-flex shrink-0 items-center gap-1 bg-success/12 text-[11px] text-success">
-                                    <Lock size={10} />
-                                    至少保留 1 份
-                                  </span>
-                                )}
-                              </div>
-                              <div
-                                className="truncate font-mono text-[11px] text-muted"
-                                title={stripExtendedPrefix(file.path)}
-                              >
-                                {stripExtendedPrefix(file.path)}
-                              </div>
-                            </div>
-                          </label>
-
-                          <div className="flex shrink-0 items-center gap-3 text-muted">
-                            <span className="tabular-nums">{formatTimestamp(file.modifiedMs)}</span>
-                            <button
-                              type="button"
-                              className="rs-btn rs-btn-ghost rs-btn-sm"
-                              onClick={() => void handleOpenParent(file.parentDir)}
+                {visibleGroups.map((group) => {
+                  const groupTier = getGroupSafetyTier(group);
+                  const allSelected = isAllSelectedInGroup(group, selectedPaths);
+                  const groupReason = group.files.find((f) => f.safetyReason)?.safetyReason;
+                  return (
+                    <article key={group.id} className="rs-card overflow-hidden">
+                      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-hover/30 px-4 py-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Files size={14} className="text-accent" />
+                          <span className="font-medium text-fg">
+                            {group.files[0]?.name ?? group.id}
+                          </span>
+                          <span className="rs-pill bg-hover text-muted">
+                            单份 {formatBytes(group.sizeBytes)}
+                          </span>
+                          <span className="rs-pill bg-hover text-muted">{group.files.length} 份</span>
+                          {groupTier === 'protected' && (
+                            <span
+                              className="rs-pill inline-flex items-center gap-1 bg-hover text-muted"
+                              title={groupReason ?? '程序组件或软件目录内文件，智能勾选已自动跳过'}
                             >
-                              <FolderOpen size={13} />
-                              打开目录
-                            </button>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </article>
-                ))}
+                              <Shield size={10} />
+                              程序组件
+                            </span>
+                          )}
+                          {groupTier === 'caution' && (
+                            <span
+                              className="rs-pill bg-hover text-muted"
+                              title={groupReason ?? '智能勾选默认跳过，可按需手动勾选'}
+                            >
+                              需确认
+                            </span>
+                          )}
+                          {allSelected && (
+                            <span className="rs-pill bg-warn/12 text-warn">将清空整组</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 tabular-nums">
+                          <span className="font-medium text-coral">
+                            可释放 {formatBytes(group.reclaimableBytes)}
+                          </span>
+                          <span className="font-mono text-[11px] text-muted" title={group.fullHash}>
+                            SHA-256: {group.fullHash.slice(0, 10)}…
+                          </span>
+                        </div>
+                      </header>
+
+                      <ul className="divide-y divide-line">
+                        {group.files.map((file) => {
+                          const checked = selectedPaths.has(file.path);
+                          const fileTier = getFileSafetyTier(file);
+                          return (
+                            <li
+                              key={file.path}
+                              className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-hover/30"
+                            >
+                              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                                <input
+                                  type="checkbox"
+                                  className="rs-check shrink-0"
+                                  checked={checked}
+                                  onChange={() => handleToggleFile(group, file.path)}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2">
+                                    <span className="truncate font-medium text-fg">{file.name}</span>
+                                    {groupTier !== fileTier && fileTier !== 'safe' && (
+                                      <span
+                                        className="rs-pill shrink-0 bg-hover text-[11px] text-muted"
+                                        title={file.safetyReason ?? undefined}
+                                      >
+                                        {fileTier === 'protected' ? '程序组件' : '需确认'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="truncate font-mono text-[11px] text-muted"
+                                    title={stripExtendedPrefix(file.path)}
+                                  >
+                                    {stripExtendedPrefix(file.path)}
+                                  </div>
+                                </div>
+                              </label>
+
+                              <div className="flex shrink-0 items-center gap-3 text-muted">
+                                <span className="tabular-nums">{formatTimestamp(file.modifiedMs)}</span>
+                                <button
+                                  type="button"
+                                  className="rs-btn rs-btn-ghost rs-btn-sm"
+                                  onClick={() => void handleOpenParent(file.parentDir)}
+                                >
+                                  <FolderOpen size={13} />
+                                  打开目录
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </article>
+                  );
+                })}
                 {visibleGroups.length < filteredGroups.length && (
                   <div className="flex items-center justify-center pt-1">
                     <button
@@ -734,7 +794,10 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                   确认移入回收站
                 </h2>
                 <p className="mt-0.5 text-xs text-muted">
-                  所有文件均仅移入系统回收站，可随时还原；后端将再次强制校验每组至少保留 1 份完整副本。
+                  所有文件均仅移入系统回收站，可随时还原。
+                  {selectionRisk.deleteAllGroupCount > 0
+                    ? `其中 ${selectionRisk.deleteAllGroupCount} 组已手动全选，移入后原位置不再保留副本。`
+                    : '未全选的分组将由后端再次校验至少保留 1 份完整副本。'}
                 </p>
               </div>
               <button
@@ -763,6 +826,20 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                   {formatBytes(summary.selectedBytes)}
                 </span>
               </div>
+              {selectionRisk.deleteAllGroupCount > 0 && (
+                <div className="flex items-center justify-between border-t border-line pt-2 text-warn">
+                  <span>整组清空（不留副本）</span>
+                  <span className="font-medium tabular-nums">
+                    {selectionRisk.deleteAllGroupCount} 组
+                  </span>
+                </div>
+              )}
+              {riskySelectedCount > 0 && (
+                <div className="flex items-center justify-between text-warn">
+                  <span>含程序组件 / 需确认文件</span>
+                  <span className="font-medium tabular-nums">{riskySelectedCount} 个</span>
+                </div>
+              )}
             </div>
 
             <footer className="flex justify-end gap-2 border-t border-line px-5 py-3">

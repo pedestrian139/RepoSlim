@@ -5,13 +5,16 @@ import {
   canToggleFileSelection,
   classifyDuplicateCategory,
   countGroupsByCategory,
+  countSmartSkippedGroups,
   filterDuplicateGroups,
-  isLastUnselectedInGroup,
+  isAllSelectedInGroup,
   pruneTrashedFromGroups,
   summarizeDuplicates,
+  summarizeSelectionRisk,
   toggleFileSelection,
   type DuplicateFileEntry,
   type DuplicateGroup,
+  type DuplicateSafetyTier,
 } from '../duplicateFinder';
 
 const MB = 1024 * 1024;
@@ -35,12 +38,14 @@ function makeGroup(
   id: string,
   sizeBytes: number,
   files: DuplicateFileEntry[],
+  safetyTier: DuplicateSafetyTier = 'safe',
 ): DuplicateGroup {
   return {
     id,
     fullHash: 'a'.repeat(64),
     sizeBytes,
     reclaimableBytes: sizeBytes * Math.max(0, files.length - 1),
+    safetyTier,
     files,
   };
 }
@@ -109,24 +114,86 @@ describe('duplicateFinder pure helpers', () => {
     expect(selOldest.has('D:\\b\\same.zip')).toBe(true);
   });
 
-  it('locks the last unselected file in each group so users cannot wipe all copies', () => {
+  it('allows manual full-group selection and sets explicit allowDeleteAll per group', () => {
     const initial = new Set(['D:\\Videos\\Archive\\very_deep_copy_demo.mp4', 'D:\\v.mp4']);
     const lastPath = 'D:\\Videos\\latest_copy.mp4';
 
-    expect(isLastUnselectedInGroup(videoGroup, lastPath, initial)).toBe(true);
-    expect(canToggleFileSelection(videoGroup, lastPath, initial)).toBe(false);
-    expect(canToggleFileSelection(videoGroup, 'D:\\v.mp4', initial)).toBe(true);
+    expect(canToggleFileSelection(videoGroup, lastPath, initial)).toBe(true);
+    expect(isAllSelectedInGroup(videoGroup, initial)).toBe(false);
 
-    // Trying to check the last remaining file is a no-op
-    const attempted = toggleFileSelection(videoGroup, lastPath, initial);
-    expect(attempted.has(lastPath)).toBe(false);
-    expect(attempted.size).toBe(2);
+    // Manual toggle unlocks selecting the last remaining file in a group
+    const allSelected = toggleFileSelection(videoGroup, lastPath, initial);
+    expect(allSelected.has(lastPath)).toBe(true);
+    expect(allSelected.size).toBe(3);
+    expect(isAllSelectedInGroup(videoGroup, allSelected)).toBe(true);
 
-    // Unchecking one copy unlocks the previously locked file
-    const afterUncheck = toggleFileSelection(videoGroup, 'D:\\v.mp4', initial);
-    expect(afterUncheck.size).toBe(1);
-    expect(isLastUnselectedInGroup(videoGroup, lastPath, afterUncheck)).toBe(false);
-    expect(canToggleFileSelection(videoGroup, lastPath, afterUncheck)).toBe(true);
+    const payload = buildTrashPayload([videoGroup, docGroup], allSelected);
+    expect(payload).toHaveLength(1);
+    expect(payload[0].keepPaths).toEqual([]);
+    expect(payload[0].deletePaths).toHaveLength(3);
+    expect(payload[0].allowDeleteAll).toBe(true);
+
+    // Unchecking one copy restores keep-at-least-one payload (`allowDeleteAll: false`)
+    const partial = toggleFileSelection(videoGroup, 'D:\\v.mp4', allSelected);
+    expect(isAllSelectedInGroup(videoGroup, partial)).toBe(false);
+    const partialPayload = buildTrashPayload([videoGroup], partial);
+    expect(partialPayload[0].keepPaths).toEqual(['D:\\v.mp4']);
+    expect(partialPayload[0].allowDeleteAll).toBe(false);
+  });
+
+  it('never auto-selects protected or caution files and summarizes manual selection risk', () => {
+    const protectedGroup = makeGroup(
+      'g-quark',
+      10 * MB,
+      [
+        makeFile({ path: 'D:\\Quark\\app.asar', safetyTier: 'protected', safetyReason: '程序组件' }),
+        makeFile({
+          path: 'D:\\Quark\\app_asar.dll',
+          safetyTier: 'protected',
+          safetyReason: '程序组件',
+        }),
+      ],
+      'protected',
+    );
+    const cautionGroup = makeGroup(
+      'g-setup',
+      50 * MB,
+      [
+        makeFile({ path: 'D:\\Downloads\\AppSetup.exe', safetyTier: 'caution' }),
+        makeFile({ path: 'D:\\Downloads\\AppSetup (1).exe', safetyTier: 'caution' }),
+      ],
+      'caution',
+    );
+    const mixedGroup = makeGroup(
+      'g-mixed',
+      2 * MB,
+      [
+        makeFile({ path: 'D:\\Tools\\App\\logo.png', safetyTier: 'protected' }),
+        makeFile({ path: 'D:\\Desktop\\logo.png', safetyTier: 'safe' }),
+      ],
+      'protected',
+    );
+
+    const allGroups = [videoGroup, protectedGroup, cautionGroup, mixedGroup];
+    const smart = applySelectionStrategy(allGroups, 'keep_oldest');
+    // Only videoGroup (3 safe copies) yields 2 selections; protected/caution/1-safe mixed are skipped.
+    expect(smart.size).toBe(2);
+    expect(smart.has('D:\\Quark\\app.asar')).toBe(false);
+    expect(smart.has('D:\\Downloads\\AppSetup (1).exe')).toBe(false);
+    expect(smart.has('D:\\Desktop\\logo.png')).toBe(false);
+    expect(countSmartSkippedGroups(allGroups)).toBe(3);
+
+    // Manual selection across all copies of protectedGroup + one caution file reports exact risk counts.
+    const manual = new Set([
+      'D:\\Quark\\app.asar',
+      'D:\\Quark\\app_asar.dll',
+      'D:\\Downloads\\AppSetup (1).exe',
+    ]);
+    expect(summarizeSelectionRisk(allGroups, manual)).toEqual({
+      deleteAllGroupCount: 1,
+      protectedFileCount: 2,
+      cautionFileCount: 1,
+    });
   });
 
   it('classifies categories, filters groups, summarizes space, and prunes trashed items', () => {
@@ -165,9 +232,18 @@ describe('duplicateFinder pure helpers', () => {
     expect(payload[0].keepPaths).toEqual(['D:\\Videos\\Archive\\very_deep_copy_demo.mp4']);
     expect(payload[0].deletePaths).toHaveLength(2);
 
-    // Unsafe all-selected set is filtered out by buildTrashPayload too
+    // Full-group manual selection explicitly sets allowDeleteAll: true
     const allSelected = new Set(docGroup.files.map((f) => f.path));
-    expect(buildTrashPayload([docGroup], allSelected)).toEqual([]);
+    expect(buildTrashPayload([docGroup], allSelected)).toEqual([
+      {
+        groupId: 'g-doc',
+        expectedSizeBytes: 5 * MB,
+        expectedHash: 'a'.repeat(64),
+        keepPaths: [],
+        deletePaths: docGroup.files.map((f) => f.path),
+        allowDeleteAll: true,
+      },
+    ]);
 
     const pruned = pruneTrashedFromGroups(groups, [
       'D:\\v.mp4',

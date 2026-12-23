@@ -14,10 +14,13 @@ export const MIN_SIZE_PRESETS = [
 
 export type DuplicateScanPhase = 'traversing' | 'partialHashing' | 'fullHashing' | 'done';
 
+export type DuplicateSafetyTier = 'safe' | 'caution' | 'protected';
+
 export interface DuplicateScanRequest {
   roots: string[];
   minSizeBytes?: number;
   skipDevDirs?: boolean;
+  skipSoftwareDirs?: boolean;
   ignoreExtensions?: string[];
   ignoreDirs?: string[];
 }
@@ -38,6 +41,8 @@ export interface DuplicateFileEntry {
   extension: string;
   sizeBytes: number;
   modifiedMs: number;
+  safetyTier?: DuplicateSafetyTier;
+  safetyReason?: string | null;
 }
 
 export interface DuplicateGroup {
@@ -45,6 +50,7 @@ export interface DuplicateGroup {
   fullHash: string;
   sizeBytes: number;
   reclaimableBytes: number;
+  safetyTier?: DuplicateSafetyTier;
   files: DuplicateFileEntry[];
 }
 
@@ -67,6 +73,7 @@ export interface TrashDuplicateGroupPayload {
   expectedHash: string;
   keepPaths: string[];
   deletePaths: string[];
+  allowDeleteAll?: boolean;
 }
 
 export interface TrashDuplicateFailure {
@@ -234,6 +241,21 @@ function pickKeeper(
   return sorted[0];
 }
 
+export function getFileSafetyTier(file: DuplicateFileEntry): DuplicateSafetyTier {
+  return file.safetyTier ?? 'safe';
+}
+
+export function getGroupSafetyTier(group: DuplicateGroup): DuplicateSafetyTier {
+  if (group.safetyTier) return group.safetyTier;
+  let tier: DuplicateSafetyTier = 'safe';
+  for (const file of group.files) {
+    const fTier = getFileSafetyTier(file);
+    if (fTier === 'protected') return 'protected';
+    if (fTier === 'caution') tier = 'caution';
+  }
+  return tier;
+}
+
 export function applySelectionStrategy(
   groups: readonly DuplicateGroup[],
   strategy: SelectionStrategy,
@@ -242,15 +264,37 @@ export function applySelectionStrategy(
   if (strategy === 'clear') return selected;
 
   for (const group of groups) {
-    if (group.files.length < 2) continue;
-    const keeper = pickKeeper(group.files, strategy);
-    for (const file of group.files) {
+    // Only auto-select files explicitly verified as `safe`, and require >= 2 safe copies
+    // so Smart Select never touches program/caution files and always keeps >= 1 safe personal copy.
+    const safeFiles = group.files.filter((f) => getFileSafetyTier(f) === 'safe');
+    if (safeFiles.length < 2) continue;
+    const keeper = pickKeeper(safeFiles, strategy);
+    for (const file of safeFiles) {
       if (file.path !== keeper.path) {
         selected.add(file.path);
       }
     }
   }
   return selected;
+}
+
+export function countSmartSkippedGroups(groups: readonly DuplicateGroup[]): number {
+  let skipped = 0;
+  for (const group of groups) {
+    const safeCount = group.files.filter((f) => getFileSafetyTier(f) === 'safe').length;
+    if (safeCount < 2) {
+      skipped += 1;
+    }
+  }
+  return skipped;
+}
+
+export function isAllSelectedInGroup(
+  group: DuplicateGroup,
+  selectedPaths: ReadonlySet<string>,
+): boolean {
+  if (group.files.length === 0) return false;
+  return group.files.every((file) => selectedPaths.has(file.path));
 }
 
 export function isLastUnselectedInGroup(
@@ -269,29 +313,60 @@ export function isLastUnselectedInGroup(
 }
 
 export function canToggleFileSelection(
-  group: DuplicateGroup,
-  filePath: string,
-  selectedPaths: ReadonlySet<string>,
+  _group: DuplicateGroup,
+  _filePath: string,
+  _selectedPaths: ReadonlySet<string>,
 ): boolean {
-  if (selectedPaths.has(filePath)) return true;
-  return !isLastUnselectedInGroup(group, filePath, selectedPaths);
+  return true;
 }
 
 export function toggleFileSelection(
-  group: DuplicateGroup,
+  _group: DuplicateGroup,
   filePath: string,
   selectedPaths: ReadonlySet<string>,
 ): Set<string> {
   const next = new Set(selectedPaths);
   if (next.has(filePath)) {
     next.delete(filePath);
-    return next;
+  } else {
+    next.add(filePath);
   }
-  if (isLastUnselectedInGroup(group, filePath, selectedPaths)) {
-    return next;
-  }
-  next.add(filePath);
   return next;
+}
+
+export interface DuplicateSelectionRiskSummary {
+  deleteAllGroupCount: number;
+  protectedFileCount: number;
+  cautionFileCount: number;
+}
+
+export function summarizeSelectionRisk(
+  groups: readonly DuplicateGroup[],
+  selectedPaths: ReadonlySet<string>,
+): DuplicateSelectionRiskSummary {
+  let deleteAllGroupCount = 0;
+  let protectedFileCount = 0;
+  let cautionFileCount = 0;
+
+  for (const group of groups) {
+    let selectedInGroup = 0;
+    for (const file of group.files) {
+      if (!selectedPaths.has(file.path)) continue;
+      selectedInGroup += 1;
+      const tier = getFileSafetyTier(file);
+      if (tier === 'protected') protectedFileCount += 1;
+      else if (tier === 'caution') cautionFileCount += 1;
+    }
+    if (group.files.length > 0 && selectedInGroup === group.files.length) {
+      deleteAllGroupCount += 1;
+    }
+  }
+
+  return {
+    deleteAllGroupCount,
+    protectedFileCount,
+    cautionFileCount,
+  };
 }
 
 export interface DuplicateSummary {
@@ -347,13 +422,16 @@ export function buildTrashPayload(
         keepPaths.push(file.path);
       }
     }
-    if (deletePaths.length === 0 || keepPaths.length === 0) continue;
+    if (deletePaths.length === 0) continue;
+    const allowDeleteAll = keepPaths.length === 0 && deletePaths.length === group.files.length;
+    if (keepPaths.length === 0 && !allowDeleteAll) continue;
     payloads.push({
       groupId: group.id,
       expectedSizeBytes: group.sizeBytes,
       expectedHash: group.fullHash,
       keepPaths,
       deletePaths,
+      allowDeleteAll,
     });
   }
   return payloads;
@@ -386,7 +464,7 @@ export function formatPhaseLabel(phase: DuplicateScanPhase): string {
     case 'traversing':
       return '遍历文件中…';
     case 'partialHashing':
-      return '首尾指纹快速比对…';
+      return '首中尾指纹快速比对…';
     case 'fullHashing':
       return '全量 SHA-256 校验…';
     case 'done':

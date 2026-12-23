@@ -183,61 +183,82 @@ where
 
         let expected_hash_lower = group.expected_hash.trim().to_ascii_lowercase();
 
-        // Guard 1 (fail-closed): prove at least one untouched survivor exists outside global deletes.
+        // Guard 1 (fail-closed): unless the caller explicitly sets per-group `allow_delete_all: true`
+        // (with an empty `keep_paths` and non-empty `delete_paths`), prove at least one untouched
+        // survivor exists outside global deletes.
         let mut verified_keep_keys: HashSet<String> = HashSet::new();
         let mut baseline: Option<VerifiedFile> = None;
-        let mut last_keep_err: Option<String> = None;
 
-        for keep_raw in &group.keep_paths {
-            let trimmed = keep_raw.trim();
-            if trimmed.is_empty() {
+        if group.allow_delete_all {
+            if group.delete_paths.is_empty() || !group.keep_paths.is_empty() {
+                let reason = "整组清空授权参数不一致（保留列表须为空且待删列表非空），已拒绝整组清理"
+                    .to_string();
+                audit_errors.push(format!("{}: {reason}", group.group_id));
+                push_group_fail_closed(group, reason, &mut failed_items, &mut group_failed);
+                group_outcomes.push(TrashDuplicateGroupOutcome {
+                    group_id: group.group_id.clone(),
+                    trashed_paths: group_trashed,
+                    kept_baseline_path: None,
+                    freed_bytes: 0,
+                    failed_items: group_failed,
+                });
                 continue;
             }
-            let keep_key = comparable_path_key(&to_fs_path(Path::new(trimmed)));
-            if global_delete_keys.contains(&keep_key) {
-                last_keep_err = Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
-                continue;
+        } else {
+            let mut last_keep_err: Option<String> = None;
+
+            for keep_raw in &group.keep_paths {
+                let trimmed = keep_raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let keep_key = comparable_path_key(&to_fs_path(Path::new(trimmed)));
+                if global_delete_keys.contains(&keep_key) {
+                    last_keep_err = Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
+                    continue;
+                }
+                match verify_candidate_file(
+                    trimmed,
+                    group.expected_size_bytes,
+                    &expected_hash_lower,
+                    app_data_dir,
+                ) {
+                    Ok(v) => {
+                        if global_delete_keys.contains(&v.key) {
+                            last_keep_err =
+                                Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
+                            continue;
+                        }
+                        verified_keep_keys.insert(v.key.clone());
+                        if baseline.is_none() {
+                            baseline = Some(v);
+                        }
+                    }
+                    Err(err) => {
+                        last_keep_err = Some(err);
+                    }
+                }
             }
-            match verify_candidate_file(
-                trimmed,
-                group.expected_size_bytes,
-                &expected_hash_lower,
-                app_data_dir,
-            ) {
-                Ok(v) => {
-                    if global_delete_keys.contains(&v.key) {
-                        last_keep_err = Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
-                        continue;
-                    }
-                    verified_keep_keys.insert(v.key.clone());
-                    if baseline.is_none() {
-                        baseline = Some(v);
-                    }
-                }
-                Err(err) => {
-                    last_keep_err = Some(err);
-                }
+
+            if baseline.is_none() {
+                let detail = last_keep_err
+                    .map(|e| format!("（{e}）"))
+                    .unwrap_or_default();
+                let reason = format!(
+                    "至少保留 1 份铁律：未找到真实存在且未在删除列表中的同哈希保留副本，已拒绝整组清理{detail}"
+                );
+                audit_errors.push(format!("{}: {reason}", group.group_id));
+                push_group_fail_closed(group, reason, &mut failed_items, &mut group_failed);
+                group_outcomes.push(TrashDuplicateGroupOutcome {
+                    group_id: group.group_id.clone(),
+                    trashed_paths: group_trashed,
+                    kept_baseline_path: None,
+                    freed_bytes: 0,
+                    failed_items: group_failed,
+                });
+                continue;
             }
         }
-
-        let Some(kept_baseline) = baseline else {
-            let detail = last_keep_err
-                .map(|e| format!("（{e}）"))
-                .unwrap_or_default();
-            let reason = format!(
-                "至少保留 1 份铁律：未找到真实存在且未在删除列表中的同哈希保留副本，已拒绝整组清理{detail}"
-            );
-            audit_errors.push(format!("{}: {reason}", group.group_id));
-            push_group_fail_closed(group, reason, &mut failed_items, &mut group_failed);
-            group_outcomes.push(TrashDuplicateGroupOutcome {
-                group_id: group.group_id.clone(),
-                trashed_paths: group_trashed,
-                kept_baseline_path: None,
-                freed_bytes: 0,
-                failed_items: group_failed,
-            });
-            continue;
-        };
 
         let mut seen_group_deletes: HashSet<String> = HashSet::new();
         for del_raw in &group.delete_paths {
@@ -250,7 +271,9 @@ where
                 continue;
             }
 
-            if del_key == kept_baseline.key || verified_keep_keys.contains(&del_key) {
+            if baseline.as_ref().is_some_and(|b| del_key == b.key)
+                || verified_keep_keys.contains(&del_key)
+            {
                 let reason = "该路径属于保留基准副本，已禁止移入回收站".to_string();
                 let f = TrashDuplicateFailure {
                     group_id: group.group_id.clone(),
@@ -284,7 +307,9 @@ where
                 }
             };
 
-            if verified_target.key == kept_baseline.key
+            if baseline
+                .as_ref()
+                .is_some_and(|b| verified_target.key == b.key)
                 || verified_keep_keys.contains(&verified_target.key)
             {
                 let reason = "该路径属于保留基准副本，已禁止移入回收站".to_string();
@@ -304,20 +329,23 @@ where
                 continue;
             }
 
-            if let (Some(base_pid), Some(target_pid)) =
-                (kept_baseline.physical_id, verified_target.physical_id)
-            {
-                if base_pid == target_pid {
-                    let reason = "目标与保留基准副本指向同一物理文件（硬链接），已跳过".to_string();
-                    let f = TrashDuplicateFailure {
-                        group_id: group.group_id.clone(),
-                        path: verified_target.display_path.clone(),
-                        reason: reason.clone(),
-                    };
-                    audit_errors.push(format!("{}: {reason}", verified_target.display_path));
-                    group_failed.push(f.clone());
-                    failed_items.push(f);
-                    continue;
+            if let Some(ref kept_baseline) = baseline {
+                if let (Some(base_pid), Some(target_pid)) =
+                    (kept_baseline.physical_id, verified_target.physical_id)
+                {
+                    if base_pid == target_pid {
+                        let reason =
+                            "目标与保留基准副本指向同一物理文件（硬链接），已跳过".to_string();
+                        let f = TrashDuplicateFailure {
+                            group_id: group.group_id.clone(),
+                            path: verified_target.display_path.clone(),
+                            reason: reason.clone(),
+                        };
+                        audit_errors.push(format!("{}: {reason}", verified_target.display_path));
+                        group_failed.push(f.clone());
+                        failed_items.push(f);
+                        continue;
+                    }
                 }
             }
 
@@ -328,10 +356,17 @@ where
                     succeeded_count = succeeded_count.saturating_add(1);
                     group_freed = group_freed.saturating_add(group.expected_size_bytes);
                     freed_bytes = freed_bytes.saturating_add(group.expected_size_bytes);
-                    audit_cleaned_items.push(format!(
-                        "{}（保留：{}）",
-                        verified_target.display_path, kept_baseline.display_path
-                    ));
+                    if let Some(ref kept_baseline) = baseline {
+                        audit_cleaned_items.push(format!(
+                            "{}（保留：{}）",
+                            verified_target.display_path, kept_baseline.display_path
+                        ));
+                    } else {
+                        audit_cleaned_items.push(format!(
+                            "{}（整组清空至回收站）",
+                            verified_target.display_path
+                        ));
+                    }
                     trashed_paths.push(verified_target.display_path.clone());
                     group_trashed.push(verified_target.display_path);
                 }
@@ -349,13 +384,15 @@ where
         }
 
         if !group_trashed.is_empty() {
-            audit_kept_roots.push(kept_baseline.display_path.clone());
+            if let Some(ref kept_baseline) = baseline {
+                audit_kept_roots.push(kept_baseline.display_path.clone());
+            }
         }
 
         group_outcomes.push(TrashDuplicateGroupOutcome {
             group_id: group.group_id.clone(),
             trashed_paths: group_trashed,
-            kept_baseline_path: Some(kept_baseline.display_path),
+            kept_baseline_path: baseline.map(|b| b.display_path),
             freed_bytes: group_freed,
             failed_items: group_failed,
         });
@@ -501,6 +538,7 @@ mod tests {
                 a.to_string_lossy().into_owned(),
                 b.to_string_lossy().into_owned(),
             ],
+            allow_delete_all: false,
         }];
         let res1 = trash_duplicate_groups_with_trasher(&empty_keep, None, None, |p| {
             move_to_mock_trash(&mock_trash, p, &seq)
@@ -517,6 +555,7 @@ mod tests {
                 expected_hash: hash.clone(),
                 keep_paths: vec![a.to_string_lossy().into_owned()],
                 delete_paths: vec![b.to_string_lossy().into_owned()],
+                allow_delete_all: false,
             },
             TrashDuplicateGroupPayload {
                 group_id: "g2".to_string(),
@@ -524,6 +563,7 @@ mod tests {
                 expected_hash: hash,
                 keep_paths: vec![b.to_string_lossy().into_owned()],
                 delete_paths: vec![a.to_string_lossy().into_owned()],
+                allow_delete_all: false,
             },
         ];
         let res2 = trash_duplicate_groups_with_trasher(&cross_wipe, None, None, |p| {
@@ -565,6 +605,7 @@ mod tests {
                 "/System/Library/CoreServices/Finder".to_string(),
                 r"\\.\PhysicalDrive0".to_string(),
             ],
+            allow_delete_all: false,
         }];
 
         let res =
@@ -588,5 +629,71 @@ mod tests {
         assert_eq!(logs[0].status, AuditStatus::Partial);
         assert_eq!(logs[0].cleaned_items.len(), 1);
         assert!(logs[0].cleaned_items[0].contains("保留："));
+    }
+
+    #[test]
+    fn explicit_allow_delete_all_trashes_all_verified_copies_while_still_blocking_forbidden_paths()
+    {
+        let dir = tempdir().unwrap();
+        let mock_trash = dir.path().join("trash");
+        let audit_file = dir.path().join("audit_logs.json");
+        let data = vec![b'Q'; 512];
+
+        let a = dir.path().join("copy_a.jpg");
+        let b = dir.path().join("copy_b.jpg");
+        let env_secret = dir.path().join(".env");
+        let hash = write_and_hash(&a, &data);
+        write_and_hash(&b, &data);
+        write_and_hash(&env_secret, &data);
+
+        let seq = AtomicU64::new(0);
+
+        // Inconsistent payload (`allow_delete_all: true` + non-empty `keep_paths`) fails closed.
+        let bad_payload = vec![TrashDuplicateGroupPayload {
+            group_id: "g-bad".to_string(),
+            expected_size_bytes: data.len() as u64,
+            expected_hash: hash.clone(),
+            keep_paths: vec![a.to_string_lossy().into_owned()],
+            delete_paths: vec![b.to_string_lossy().into_owned()],
+            allow_delete_all: true,
+        }];
+        let bad_res = trash_duplicate_groups_with_trasher(&bad_payload, None, None, |p| {
+            move_to_mock_trash(&mock_trash, p, &seq)
+        });
+        assert_eq!(bad_res.succeeded_count, 0);
+        assert!(a.exists() && b.exists());
+
+        // Authorized full-group delete trashes both normal copies via Recycle Bin, while still
+        // rejecting `.env` via C1-C7 blacklist.
+        let ok_payload = vec![TrashDuplicateGroupPayload {
+            group_id: "g-all".to_string(),
+            expected_size_bytes: data.len() as u64,
+            expected_hash: hash,
+            keep_paths: vec![],
+            delete_paths: vec![
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+                env_secret.to_string_lossy().into_owned(),
+            ],
+            allow_delete_all: true,
+        }];
+        let res = trash_duplicate_groups_with_trasher(
+            &ok_payload,
+            None,
+            Some(&audit_file),
+            |p| move_to_mock_trash(&mock_trash, p, &seq),
+        );
+        assert_eq!(res.succeeded_count, 2);
+        assert_eq!(res.failed_items.len(), 1);
+        assert!(!a.exists() && !b.exists());
+        assert!(env_secret.exists(), ".env must still be protected");
+        assert_eq!(res.group_outcomes[0].kept_baseline_path, None);
+
+        let logs = audit::read_audit_logs(&audit_file, Some(10)).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0]
+            .cleaned_items
+            .iter()
+            .all(|line| line.contains("整组清空至回收站")));
     }
 }

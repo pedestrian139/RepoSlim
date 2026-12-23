@@ -2,7 +2,10 @@
 //! and fail-closed Recycle-Bin-only duplicate cleaner.
 
 pub mod cleaner;
+pub mod safety;
 pub mod scanner;
+
+pub use safety::DuplicateSafetyTier;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +45,8 @@ pub struct DuplicateScanRequest {
     #[serde(default)]
     pub skip_dev_dirs: Option<bool>,
     #[serde(default)]
+    pub skip_software_dirs: Option<bool>,
+    #[serde(default)]
     pub ignore_extensions: Option<Vec<String>>,
     #[serde(default)]
     pub ignore_dirs: Option<Vec<String>>,
@@ -79,6 +84,10 @@ pub struct DuplicateFileEntry {
     pub extension: String,
     pub size_bytes: u64,
     pub modified_ms: i64,
+    #[serde(default)]
+    pub safety_tier: DuplicateSafetyTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_reason: Option<String>,
 }
 
 /// Verified group of byte-identical distinct physical files.
@@ -89,6 +98,8 @@ pub struct DuplicateGroup {
     pub full_hash: String,
     pub size_bytes: u64,
     pub reclaimable_bytes: u64,
+    #[serde(default)]
+    pub safety_tier: DuplicateSafetyTier,
     pub files: Vec<DuplicateFileEntry>,
 }
 
@@ -117,6 +128,8 @@ pub struct TrashDuplicateGroupPayload {
     pub expected_hash: String,
     pub keep_paths: Vec<String>,
     pub delete_paths: Vec<String>,
+    #[serde(default)]
+    pub allow_delete_all: bool,
 }
 
 /// Per-item failure detail returned by `trash_duplicate_files`.

@@ -20,7 +20,14 @@ use reposlim_lib::disk_smart::parser::{
     ParsedSmartPayload, ATA_SMART_DATA_LEN, NVME_HEALTH_LOG_LEN,
 };
 use reposlim_lib::duplicate_finder::cleaner::trash_duplicate_groups_with_trasher;
-use reposlim_lib::duplicate_finder::TrashDuplicateGroupPayload;
+use reposlim_lib::duplicate_finder::safety::{
+    classify_duplicate_groups, is_runtime_component_ext, SoftwareDirContext,
+};
+use reposlim_lib::duplicate_finder::scanner::scan_duplicate_files_with_progress;
+use reposlim_lib::duplicate_finder::{
+    DuplicateFileEntry, DuplicateGroup, DuplicateSafetyTier, DuplicateScanRequest,
+    TrashDuplicateGroupPayload,
+};
 use reposlim_lib::heavy_storage::chat_apps::{
     parse_qq_userdata_info_ini, parse_wechat_3ebffe94_ini, parse_wechat_4_config,
 };
@@ -566,6 +573,7 @@ proptest! {
             expected_hash: hash,
             keep_paths,
             delete_paths,
+            allow_delete_all: false,
         };
 
         let mut trashed = Vec::new();
@@ -640,6 +648,183 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn p21_runtime_extensions_and_software_paths_are_never_classified_safe(
+        ext in prop::sample::select(vec![
+            "dll", "sys", "drv", "ocx", "so", "dylib", "asar", "pak", "pyd", "node", "jar",
+            "wasm", "exe", "com", "scr", "bat", "ps1", "sh",
+        ]),
+        folder in prop::sample::select(vec![
+            r"D:\Downloads",
+            r"C:\Program Files\VendorApp",
+            r"D:\Steam\steamapps\common\Game\bin",
+            r"D:\MovedApps\MiKTeX\bin\x64",
+            "/Applications/Demo.app/Contents/MacOS",
+        ]),
+        stem in "[a-zA-Z0-9_-]{1,12}",
+    ) {
+        let sep = if folder.starts_with('/') { "/" } else { "\\" };
+        let name = format!("{stem}.{ext}");
+        let full = format!("{folder}{sep}{name}");
+        let entry = DuplicateFileEntry {
+            path: full,
+            name,
+            parent_dir: folder.to_string(),
+            extension: ext.to_string(),
+            size_bytes: 4096,
+            modified_ms: 1_700_000_000_000,
+            safety_tier: DuplicateSafetyTier::Safe,
+            safety_reason: None,
+        };
+        let mut groups = vec![DuplicateGroup {
+            id: "g".into(),
+            full_hash: "a".repeat(64),
+            size_bytes: 4096,
+            reclaimable_bytes: 4096,
+            safety_tier: DuplicateSafetyTier::Safe,
+            files: vec![entry.clone(), entry],
+        }];
+        let ctx = SoftwareDirContext::new(None);
+        classify_duplicate_groups(&mut groups, &ctx);
+        prop_assert_ne!(groups[0].safety_tier, DuplicateSafetyTier::Safe);
+        if is_runtime_component_ext(ext) || folder != r"D:\Downloads" {
+            prop_assert_eq!(groups[0].safety_tier, DuplicateSafetyTier::Protected);
+        }
+    }
+}
+
+#[test]
+fn p22_duplicate_safety_real_world_adversarial_and_anti_over_defense() {
+    let tmp = TempDir::new().unwrap();
+    let write = |rel: &str, data: &[u8]| {
+        let p = tmp.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+        p
+    };
+
+    // 1. Real-world trap: Quark app.asar + app_asar.dll
+    let quark_bytes = vec![0x11u8; 3000];
+    write("Quark/resources/app.asar", &quark_bytes);
+    write("Quark/resources/app_asar.dll", &quark_bytes);
+
+    // 2. Real-world trap: Wallpaper Engine libcef.dll across subdirs
+    let cef_bytes = vec![0x22u8; 3100];
+    write("Steam/steamapps/common/wallpaper_engine/bin/libcef.dll", &cef_bytes);
+    write("Steam/steamapps/common/wallpaper_engine/distribution/bin/libcef.dll", &cef_bytes);
+
+    // 3. Real-world trap: MiKTeX 10 BusyBox-style distinct-name .exe launchers
+    let miktex_bytes = vec![0x33u8; 3200];
+    for name in [
+        "pdflatex.exe", "xelatex.exe", "lualatex.exe", "bibtex.exe", "makeindex.exe",
+        "dvipdfm.exe", "epstopdf.exe", "kpsewhich.exe", "texdoc.exe", "initexmf.exe",
+    ] {
+        write(&format!("MovedApps/miktex/bin/x64/{name}"), &miktex_bytes);
+    }
+
+    // 4. Real-world trap: Portable software internal PNG assets (no well-known root name)
+    let app_png = vec![0x44u8; 3300];
+    write("MyToolbox/FastViewer/viewer.exe", b"mz");
+    write("MyToolbox/FastViewer/qt6core.dll", b"dll");
+    write("MyToolbox/FastViewer/skins/dark/logo.png", &app_png);
+    write("MyToolbox/FastViewer/skins/light/logo.png", &app_png);
+
+    // 5. Anti-over-defense: Downloads containing standalone .exe installers + personal files
+    write("Downloads/ChromeSetup.exe", b"installer-1");
+    write("Downloads/VSCodeSetup.exe", b"installer-2");
+    let photo_bytes = vec![0x55u8; 3400];
+    let p_a = write("Downloads/IMG_001.jpg", &photo_bytes);
+    let p_b = write("Photos/封面备份.jpg", &photo_bytes);
+    let raw_bytes = vec![0x66u8; 3500];
+    write("Downloads/DSC_0001.cr3", &raw_bytes);
+    write("Downloads/DSC_0001 (1).cr3", &raw_bytes);
+    let doc_bytes = vec![0x77u8; 3600];
+    write("Downloads/论文终稿.pdf", &doc_bytes);
+    write("Documents/论文备份.pdf", &doc_bytes);
+    let arc_bytes = vec![0x88u8; 3700];
+    write("Downloads/materials.7z", &arc_bytes);
+    write("Downloads/materials_backup.7z", &arc_bytes);
+
+    // Scan with skip_software_dirs = false to prove Defense Line 2 works standalone.
+    let req = DuplicateScanRequest {
+        roots: vec![tmp.path().to_string_lossy().into_owned()],
+        min_size_bytes: Some(1024),
+        skip_dev_dirs: Some(true),
+        skip_software_dirs: Some(false),
+        ignore_extensions: None,
+        ignore_dirs: None,
+    };
+    let res =
+        scan_duplicate_files_with_progress(&req, &AtomicBool::new(false), None, |_| {}).unwrap();
+    assert_eq!(res.total_groups, 8);
+
+    // All 4 program traps MUST be Protected.
+    for size in [3000u64, 3100, 3200, 3300] {
+        let g = res.groups.iter().find(|g| g.size_bytes == size).unwrap();
+        assert_eq!(
+            g.safety_tier,
+            DuplicateSafetyTier::Protected,
+            "program trap size={size} must be Protected"
+        );
+    }
+    // All 4 personal groups (including renamed JPG, RAW CR3, PDF, 7Z in mixed Downloads) MUST be Safe.
+    for size in [3400u64, 3500, 3600, 3700] {
+        let g = res.groups.iter().find(|g| g.size_bytes == size).unwrap();
+        assert_eq!(
+            g.safety_tier,
+            DuplicateSafetyTier::Safe,
+            "personal group size={size} must stay Safe"
+        );
+    }
+
+    // Manual delete-all: default allow_delete_all=false rejects deleting all copies;
+    // explicit allow_delete_all=true trashes both verified copies.
+    let photo_hash = sha256_hex(&photo_bytes);
+    let mut trashed = Vec::new();
+    let blocked = trash_duplicate_groups_with_trasher(
+        &[TrashDuplicateGroupPayload {
+            group_id: "g-photo".into(),
+            expected_size_bytes: photo_bytes.len() as u64,
+            expected_hash: photo_hash.clone(),
+            keep_paths: vec![],
+            delete_paths: vec![
+                p_a.to_string_lossy().into_owned(),
+                p_b.to_string_lossy().into_owned(),
+            ],
+            allow_delete_all: false,
+        }],
+        None,
+        None,
+        |p| {
+            trashed.push(p.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(blocked.succeeded_count, 0);
+    assert!(trashed.is_empty());
+
+    let allowed = trash_duplicate_groups_with_trasher(
+        &[TrashDuplicateGroupPayload {
+            group_id: "g-photo".into(),
+            expected_size_bytes: photo_bytes.len() as u64,
+            expected_hash: photo_hash,
+            keep_paths: vec![],
+            delete_paths: vec![
+                p_a.to_string_lossy().into_owned(),
+                p_b.to_string_lossy().into_owned(),
+            ],
+            allow_delete_all: true,
+        }],
+        None,
+        None,
+        |p| {
+            trashed.push(p.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(allowed.succeeded_count, 2);
+    assert_eq!(trashed.len(), 2);
 }
 
 #[test]

@@ -14,6 +14,9 @@ use std::time::{Instant, UNIX_EPOCH};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use super::safety::{
+    classify_duplicate_groups, is_runtime_component_ext, DuplicateSafetyTier, SoftwareDirContext,
+};
 use super::{
     comparable_path_key, hex_lower, is_allowed_scan_root, DuplicateFileEntry, DuplicateGroup,
     DuplicateScanPhase, DuplicateScanProgress, DuplicateScanRequest, DuplicateScanResult,
@@ -412,14 +415,18 @@ fn build_file_entry(cand: &CandidateFile) -> DuplicateFileEntry {
         extension,
         size_bytes: cand.size_bytes,
         modified_ms: cand.modified_ms,
+        safety_tier: DuplicateSafetyTier::Safe,
+        safety_reason: None,
     }
 }
 
 struct TraversalContext<'a, F> {
     cancel_flag: &'a AtomicBool,
     forbidden: &'a ForbiddenContext,
+    software_ctx: &'a SoftwareDirContext,
     min_size_bytes: u64,
     skip_dev_dirs: bool,
+    skip_software_dirs: bool,
     ignore_exts: &'a HashSet<String>,
     ignore_dirs: &'a HashSet<String>,
     scanned_files: &'a AtomicU64,
@@ -493,6 +500,10 @@ where
                 local_skipped += 1;
                 continue;
             }
+            if ctx.skip_software_dirs && ctx.software_ctx.should_skip_dir_on_scan(&child_path) {
+                local_skipped += 1;
+                continue;
+            }
             if ctx.ignore_dirs.contains(&dir_name.to_ascii_lowercase()) {
                 local_skipped += 1;
                 continue;
@@ -523,8 +534,12 @@ where
         }
 
         let child_path = entry.path();
-        if !ctx.ignore_exts.is_empty() && ctx.ignore_exts.contains(&file_extension_lower(&child_path))
-        {
+        let ext_lower = file_extension_lower(&child_path);
+        if ctx.skip_software_dirs && is_runtime_component_ext(&ext_lower) {
+            local_skipped += 1;
+            continue;
+        }
+        if !ctx.ignore_exts.is_empty() && ctx.ignore_exts.contains(&ext_lower) {
             continue;
         }
 
@@ -600,9 +615,11 @@ where
 
     let min_size_bytes = request.min_size_bytes.unwrap_or(DEFAULT_MIN_SIZE_BYTES);
     let skip_dev_dirs = request.skip_dev_dirs.unwrap_or(true);
+    let skip_software_dirs = request.skip_software_dirs.unwrap_or(true);
     let ignore_exts = normalize_ignore_extensions(request.ignore_extensions.as_deref());
     let ignore_dirs = normalize_ignore_dirs(request.ignore_dirs.as_deref());
     let forbidden = ForbiddenContext::new(app_data_dir);
+    let software_ctx = SoftwareDirContext::new(app_data_dir);
 
     let scanned_atomic = AtomicU64::new(0);
     let skipped_atomic = AtomicU64::new(0);
@@ -615,8 +632,10 @@ where
     let t_ctx = TraversalContext {
         cancel_flag,
         forbidden: &forbidden,
+        software_ctx: &software_ctx,
         min_size_bytes,
         skip_dev_dirs,
+        skip_software_dirs,
         ignore_exts: &ignore_exts,
         ignore_dirs: &ignore_dirs,
         scanned_files: &scanned_atomic,
@@ -881,9 +900,14 @@ where
             full_hash,
             size_bytes,
             reclaimable_bytes,
+            safety_tier: DuplicateSafetyTier::Safe,
             files,
         });
     }
+
+    // Defense Line 2 (always active even when `skip_software_dirs = false`):
+    // classify every duplicate file & group with directory-cached software runtime probing.
+    classify_duplicate_groups(&mut groups, &software_ctx);
 
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
@@ -943,6 +967,7 @@ mod tests {
             roots: vec![root.to_string_lossy().into_owned()],
             min_size_bytes: Some(1),
             skip_dev_dirs: Some(true),
+            skip_software_dirs: Some(true),
             ignore_extensions: None,
             ignore_dirs: None,
         }
@@ -1085,5 +1110,54 @@ mod tests {
             "symlinks/junctions must not cause duplicate detection"
         );
         assert!(res.skipped_count >= 1);
+    }
+
+    #[test]
+    fn skip_software_dirs_filters_on_scan_and_second_defense_protects_when_disabled() {
+        let dir = tempdir().unwrap();
+        let dll_payload = vec![0x4Du8; 2048];
+        let photo_payload = vec![0xFFu8; 4096];
+
+        // Software runtime pair (Quark-style) + Steam DLL pair + personal photo pair
+        write_bytes(&dir.path().join("Quark/resources/app.asar"), &dll_payload);
+        write_bytes(
+            &dir.path().join("Quark/resources/app_asar.dll"),
+            &dll_payload,
+        );
+        write_bytes(
+            &dir.path().join("Steam/steamapps/common/app/libcef.dll"),
+            &dll_payload,
+        );
+        write_bytes(&dir.path().join("Downloads/IMG_001.jpg"), &photo_payload);
+        write_bytes(&dir.path().join("Photos/封面备份.jpg"), &photo_payload);
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Default skip_software_dirs = true filters out Steam & .asar/.dll while keeping photos.
+        let res_filtered =
+            scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
+                .unwrap();
+        assert_eq!(res_filtered.total_groups, 1);
+        assert_eq!(res_filtered.groups[0].safety_tier, DuplicateSafetyTier::Safe);
+        assert_eq!(res_filtered.groups[0].files.len(), 2);
+
+        // 2. With skip_software_dirs = false, software groups appear but Defense Line 2 marks them Protected.
+        let mut req_all = req_for(dir.path());
+        req_all.skip_software_dirs = Some(false);
+        let res_all =
+            scan_duplicate_files_with_progress(&req_all, &cancel, None, |_| {}).unwrap();
+        assert_eq!(res_all.total_groups, 2);
+        let photo_group = res_all
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == 4096)
+            .expect("photo group present");
+        let prog_group = res_all
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == 2048)
+            .expect("program group present");
+        assert_eq!(photo_group.safety_tier, DuplicateSafetyTier::Safe);
+        assert_eq!(prog_group.safety_tier, DuplicateSafetyTier::Protected);
     }
 }
