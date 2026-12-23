@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -259,17 +259,54 @@ pub fn is_safe_personal_ext(ext_lower: &str) -> bool {
     SAFE_PERSONAL_EXTS.contains(&ext_lower)
 }
 
-/// Pure path-segment matcher for known installed software, game library, and macOS bundle paths.
-pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
-    let raw = crate::rules::strip_verbatim_prefix(path);
-    let segments: Vec<String> = raw
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
+/// Platform-independent path segment splitter that normalizes `\` to `/`, strips Windows
+/// extended/device prefixes (`\\?\`, `//?/`, `\??\`, `\\.\`, `\\?\UNC\`) and drive letters,
+/// and returns `(is_posix_root, lowercase_segments)` so Windows and macOS paths match identically
+/// on every host OS.
+fn normalized_path_segments(path: &Path) -> (bool, Vec<String>) {
+    let raw = path.to_string_lossy();
+    let unified = raw.trim().replace('\\', "/");
+    if unified.is_empty() {
+        return (false, Vec::new());
+    }
+
+    let lower = unified.to_ascii_lowercase();
+    let (had_win_prefix, body) = if let Some(rest) = lower.strip_prefix("//?/unc/") {
+        (true, rest)
+    } else if let Some(rest) = lower
+        .strip_prefix("//?/")
+        .or_else(|| lower.strip_prefix("/??/"))
+        .or_else(|| lower.strip_prefix("//./"))
+    {
+        (true, rest)
+    } else {
+        (false, lower.as_str())
+    };
+
+    let bytes = body.as_bytes();
+    let has_drive_letter =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_unc = !had_win_prefix && body.starts_with("//");
+    let is_posix_root = !had_win_prefix && !has_drive_letter && !is_unc && body.starts_with('/');
+
+    let trimmed_body = if has_drive_letter {
+        &body[2..]
+    } else {
+        body
+    };
+
+    let segments = trimmed_body
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_string)
         .collect();
 
+    (is_posix_root, segments)
+}
+
+/// Pure path-segment matcher for known installed software, game library, and macOS bundle paths.
+pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
+    let (is_posix_root, segments) = normalized_path_segments(path);
     if segments.is_empty() {
         return None;
     }
@@ -296,7 +333,7 @@ pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
         }
 
         // macOS application bundles (`*.app`) and `/Applications`
-        if seg.ends_with(".app") || (idx == 0 && seg == "applications") {
+        if seg.ends_with(".app") || (is_posix_root && idx == 0 && seg == "applications") {
             return Some("位于应用程序包目录");
         }
 
@@ -459,7 +496,8 @@ fn classify_file_entry(
     let parent_path = if file.parent_dir.is_empty() {
         Path::new(&file.path)
             .parent()
-            .unwrap_or_else(|| Path::new(""))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(&file.path))
     } else {
         Path::new(&file.parent_dir)
     };
@@ -767,5 +805,54 @@ mod tests {
         let mut groups = vec![make_group(vec![make_entry(&f1), make_entry(&f2)])];
         classify_duplicate_groups(&mut groups, &ctx);
         assert_eq!(groups[0].safety_tier, DuplicateSafetyTier::Protected);
+    }
+
+    #[test]
+    fn mixed_slash_and_backslash_software_paths_are_protected_on_every_os() {
+        let cases = [
+            (r"C:\Program Files\VendorApp", "a.exe", "exe"),
+            (r"\\?\C:\Program Files (x86)\Tool", "helper.exe", "exe"),
+            (r"//?/D:/Steam/steamapps/common/game", "a.png", "png"),
+            (r"D:\Steam\steamapps\common\game", "a.png", "png"),
+            (r"D:\MovedApps\MiKTeX\bin/x64", "pdflatex.exe", "exe"),
+            ("/Applications/Foo.app/Contents/MacOS", "foo", ""),
+            ("/Applications/Foo.app/Contents/Resources", "icon.png", "png"),
+            ("/Users/dev/Library/Application Support/MyApp", "data.png", "png"),
+        ];
+
+        let ctx = SoftwareDirContext::new(None);
+        for (parent, name, ext) in cases {
+            assert!(
+                known_software_path_pattern(Path::new(parent)).is_some(),
+                "expected software pattern match for {parent}"
+            );
+            let sep = if parent.starts_with('/') && !parent.starts_with("//?/") {
+                "/"
+            } else {
+                "\\"
+            };
+            let full = format!("{parent}{sep}{name}");
+            let entry = DuplicateFileEntry {
+                path: full,
+                name: name.to_string(),
+                parent_dir: parent.to_string(),
+                extension: ext.to_string(),
+                size_bytes: 4096,
+                modified_ms: 1_700_000_000_000,
+                safety_tier: DuplicateSafetyTier::Safe,
+                safety_reason: None,
+            };
+            let mut groups = vec![make_group(vec![entry.clone(), entry])];
+            classify_duplicate_groups(&mut groups, &ctx);
+            assert_eq!(
+                groups[0].safety_tier,
+                DuplicateSafetyTier::Protected,
+                "path {parent} / {name} must classify as Protected on every OS"
+            );
+        }
+
+        // Non-software paths with mixed slashes must remain None in pattern matcher.
+        assert!(known_software_path_pattern(Path::new(r"D:\Downloads\Holiday")).is_none());
+        assert!(known_software_path_pattern(Path::new("/Users/dev/Downloads")).is_none());
     }
 }
