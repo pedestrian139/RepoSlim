@@ -53,10 +53,14 @@ pub struct PersistentEnvValue {
     pub source: PersistentEnvSource,
 }
 
-/// Normalizes a `PATH` entry for case-insensitive, slash-normalized, trailing-slash-free comparison.
-/// Preserves a bare drive root such as `C:\` as `c:\`.
+/// Normalizes a `PATH` entry for case-insensitive, quote-stripped, slash-normalized,
+/// trailing-slash-free comparison. Preserves a bare drive root such as `C:\` as `c:\`.
 pub fn normalize_path_entry_key(entry: &str) -> String {
-    let trimmed = entry.trim().replace('/', r"\");
+    let trimmed = entry
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .replace('/', r"\");
     if trimmed.is_empty() {
         return String::new();
     }
@@ -76,7 +80,11 @@ pub fn normalize_path_entry_key(entry: &str) -> String {
 ///
 /// Returns `(new_path_value, added)`.
 pub fn upsert_path_entry(existing: Option<&str>, new_entry: &str) -> (String, bool) {
-    let clean_new = new_entry.trim().replace('/', r"\");
+    let clean_new = new_entry
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .replace('/', r"\");
     let clean_new_trimmed = {
         let b = clean_new.as_bytes();
         if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
@@ -354,6 +362,43 @@ mod win32 {
         Ok(Some(RegKeyGuard(hkey)))
     }
 
+    pub(super) fn query_value_with_retry<F>(
+        name: &str,
+        initial_len: u32,
+        mut query_fn: F,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, String>
+    where
+        F: FnMut(&mut [u8]) -> (u32, u32, u32),
+    {
+        const MAX_MORE_DATA_RETRIES: usize = 3;
+        let mut buf_size = (initial_len as usize).saturating_add(2);
+        let mut buf = vec![0u8; buf_size];
+
+        for attempt in 0..=MAX_MORE_DATA_RETRIES {
+            if buf.len() < buf_size {
+                buf.resize(buf_size, 0);
+            }
+            let (status, val_type, actual_len) = query_fn(&mut buf);
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if status == ERROR_MORE_DATA && attempt < MAX_MORE_DATA_RETRIES {
+                let needed = (actual_len as usize).saturating_add(2);
+                buf_size = needed.max(buf.len().saturating_mul(2).max(2));
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!("读取环境变量 {name} 数据失败（错误码 {status}）"));
+            }
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                return Ok(None);
+            }
+            return Ok(Some((buf, val_type, actual_len)));
+        }
+
+        unreachable!("retry loop always returns on the final attempt")
+    }
+
     pub(super) fn read_env_value(hive: Hive, name: &str) -> Result<Option<RegEnvValue>, String> {
         let Some(key) = open_env_key(hive, KEY_READ)? else {
             return Ok(None);
@@ -382,26 +427,26 @@ mod win32 {
             return Ok(None);
         }
 
-        let mut buf = vec![0u8; (data_len as usize).saturating_add(2)];
-        let mut actual_len = buf.len() as u32;
-        let second = unsafe {
-            RegQueryValueExW(
-                key.0,
-                wide_name.as_ptr(),
-                ptr::null(),
-                &mut val_type,
-                buf.as_mut_ptr(),
-                &mut actual_len,
-            )
-        };
-        if second == ERROR_FILE_NOT_FOUND {
+        let Some((buf, val_type, actual_len)) = query_value_with_retry(name, data_len, |buf| {
+            let mut vtype: u32 = 0;
+            let mut out_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    wide_name.as_ptr(),
+                    ptr::null(),
+                    &mut vtype,
+                    buf.as_mut_ptr(),
+                    &mut out_len,
+                )
+            };
+            (status, vtype, out_len)
+        })?
+        else {
             return Ok(None);
-        }
-        if second != ERROR_SUCCESS {
-            return Err(format!("读取环境变量 {name} 数据失败（错误码 {second}）"));
-        }
+        };
 
-        let u16_count = (actual_len as usize) / 2;
+        let u16_count = (actual_len as usize).min(buf.len()) / 2;
         let mut wide: Vec<u16> = Vec::with_capacity(u16_count);
         for i in 0..u16_count {
             wide.push(u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]));
@@ -550,5 +595,67 @@ mod tests {
 
         let both_empty = read_persistent_env_with("NPM_CONFIG_CACHE", |_| None, |_| Some("".to_string()));
         assert_eq!(both_empty, None);
+    }
+
+    #[test]
+    fn path_upsert_and_remove_deduplicate_quoted_entries() {
+        assert_eq!(
+            normalize_path_entry_key(r#""D:\Tools\bin""#),
+            normalize_path_entry_key(r"d:/tools/bin\")
+        );
+        assert_eq!(normalize_path_entry_key(r#""C:\""#), r"c:\");
+
+        let (p1, added1) =
+            upsert_path_entry(Some(r#"C:\Windows;"D:\Tools\bin\";E:\Other"#), r"D:\Tools\bin");
+        assert!(!added1, "quoted existing PATH entry must not be duplicated");
+        assert_eq!(p1, r#"C:\Windows;"D:\Tools\bin\";E:\Other"#);
+
+        let (p2, added2) = upsert_path_entry(Some(r"D:\Tools\bin"), r#""d:\tools\bin""#);
+        assert!(!added2);
+        assert_eq!(p2, r"D:\Tools\bin");
+
+        let (rem, removed) =
+            remove_path_entry(Some(r#"C:\Keep;"D:\Tools\bin";E:\Stay"#), r"D:\Tools\bin");
+        assert!(removed);
+        assert_eq!(rem.as_deref(), Some(r"C:\Keep;E:\Stay"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reg_query_retries_on_error_more_data_and_caps_at_three_retries() {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::REG_SZ;
+
+        // Succeeds on the 2nd retry after buffer grows to match concurrent registry expansion.
+        let mut calls = 0usize;
+        let payload: Vec<u8> = "D:\\Expanded\\Path"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let res = win32::query_value_with_retry("Path", 4, |buf| {
+            calls += 1;
+            if calls <= 2 || buf.len() < payload.len() {
+                (ERROR_MORE_DATA, REG_SZ, payload.len() as u32)
+            } else {
+                buf[..payload.len()].copy_from_slice(&payload);
+                (ERROR_SUCCESS, REG_SZ, payload.len() as u32)
+            }
+        })
+        .expect("should succeed within 3 retries")
+        .expect("should return value");
+        assert_eq!(calls, 3);
+        assert_eq!(res.1, REG_SZ);
+        assert_eq!(res.2 as usize, payload.len());
+
+        // Fails cleanly after 1 initial attempt + 3 retries (4 total calls).
+        let mut fail_calls = 0usize;
+        let err = win32::query_value_with_retry("Path", 4, |buf| {
+            fail_calls += 1;
+            (ERROR_MORE_DATA, REG_SZ, (buf.len() + 16) as u32)
+        })
+        .expect_err("must fail after exhausting 3 retries");
+        assert_eq!(fail_calls, 4);
+        assert!(err.contains(&ERROR_MORE_DATA.to_string()));
     }
 }

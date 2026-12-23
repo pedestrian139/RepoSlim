@@ -456,6 +456,45 @@ fn try_probe_ata(device_path: &str, physical_index: u32) -> (Option<ParsedSmartP
     }
 }
 
+fn resolve_nvme_probe_payload(
+    res: Option<ParsedSmartPayload>,
+    probe_denied: bool,
+    read_access_denied: bool,
+) -> ParsedSmartPayload {
+    if let Some(p) = res {
+        return p;
+    }
+    let requires_elevation = probe_denied || read_access_denied;
+    ParsedSmartPayload::Unavailable {
+        requires_elevation,
+        reason: Some(if requires_elevation {
+            "读取 NVMe S.M.A.R.T. 健康日志需管理员权限".to_string()
+        } else {
+            "该 NVMe 设备未返回有效的健康日志页".to_string()
+        }),
+    }
+}
+
+fn resolve_unknown_probe_fallback(
+    nvme_denied: bool,
+    ata_denied: bool,
+    read_access_denied: bool,
+) -> ParsedSmartPayload {
+    if nvme_denied || ata_denied || read_access_denied {
+        ParsedSmartPayload::Unavailable {
+            requires_elevation: true,
+            reason: Some(
+                "需以管理员身份运行 RepoSlim 探测该存储控制器的 S.M.A.R.T. 数据".to_string(),
+            ),
+        }
+    } else {
+        ParsedSmartPayload::Unavailable {
+            requires_elevation: false,
+            reason: Some("该总线/控制器不支持或未透传原生 S.M.A.R.T. 数据".to_string()),
+        }
+    }
+}
+
 fn build_entry(
     physical_index: u32,
     device_path: String,
@@ -551,7 +590,11 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             protocol: DiskProtocol::Unknown,
         });
 
-        let read_handle = open_device(&device_path, GENERIC_READ).ok();
+        let (read_handle, read_access_denied) = match open_device(&device_path, GENERIC_READ) {
+            Ok(h) => (Some(h), false),
+            Err(ERROR_ACCESS_DENIED) => (None, true),
+            Err(_) => (None, false),
+        };
         let capacity_bytes = read_handle
             .as_ref()
             .and_then(|h| query_disk_capacity(h.0).ok())
@@ -563,18 +606,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             DiskProtocol::Nvme => {
                 let probe_handle = read_handle.as_ref().map_or(meta_handle.0, |h| h.0);
                 let (res, denied) = try_probe_nvme(probe_handle);
-                if let Some(p) = res {
-                    p
-                } else {
-                    ParsedSmartPayload::Unavailable {
-                        requires_elevation: denied,
-                        reason: Some(if denied {
-                            "读取 NVMe S.M.A.R.T. 健康日志需管理员权限".to_string()
-                        } else {
-                            "该 NVMe 设备未返回有效的健康日志页".to_string()
-                        }),
-                    }
-                }
+                resolve_nvme_probe_payload(res, denied, read_access_denied)
             }
             DiskProtocol::Sata => {
                 let (res, denied) = try_probe_ata(&device_path, idx);
@@ -610,16 +642,8 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
                     if let Some(p) = ata_res {
                         resolved_protocol = DiskProtocol::Sata;
                         p
-                    } else if nvme_denied || ata_denied {
-                        ParsedSmartPayload::Unavailable {
-                            requires_elevation: true,
-                            reason: Some("需以管理员身份运行 RepoSlim 探测该存储控制器的 S.M.A.R.T. 数据".to_string()),
-                        }
                     } else {
-                        ParsedSmartPayload::Unavailable {
-                            requires_elevation: false,
-                            reason: Some("该总线/控制器不支持或未透传原生 S.M.A.R.T. 数据".to_string()),
-                        }
+                        resolve_unknown_probe_fallback(nvme_denied, ata_denied, read_access_denied)
                     }
                 }
             }
@@ -647,5 +671,50 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
         disks,
         requires_elevation_hint,
         scanned_at_ms: current_unix_ms(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvme_probe_preserves_read_access_denied_as_requires_elevation() {
+        // When GENERIC_READ failed with ERROR_ACCESS_DENIED and fallback access=0 probe
+        // returned a non-5 error, status must still be RequiresElevation rather than Unsupported.
+        let denied_payload = resolve_nvme_probe_payload(None, false, true);
+        let eval = evaluate_disk_health(&denied_payload);
+        assert_eq!(eval.status, DiskHealthStatus::RequiresElevation);
+
+        let unsupported_payload = resolve_nvme_probe_payload(None, false, false);
+        assert_eq!(
+            evaluate_disk_health(&unsupported_payload).status,
+            DiskHealthStatus::Unsupported
+        );
+
+        // If the access=0 probe still yielded a valid NVMe health log, preserve it.
+        let mut raw = [0u8; NVME_HEALTH_LOG_LEN];
+        raw[1..3].copy_from_slice(&310u16.to_le_bytes());
+        raw[3] = 100;
+        raw[4] = 10;
+        raw[5] = 2;
+        let parsed = parse_nvme_health_log(&raw).expect("valid synthetic NVMe log");
+        let ok_payload = resolve_nvme_probe_payload(Some(ParsedSmartPayload::Nvme(parsed)), false, true);
+        assert_eq!(evaluate_disk_health(&ok_payload).status, DiskHealthStatus::Healthy);
+    }
+
+    #[test]
+    fn unknown_protocol_fallback_preserves_read_access_denied_as_requires_elevation() {
+        let denied = resolve_unknown_probe_fallback(false, false, true);
+        assert_eq!(
+            evaluate_disk_health(&denied).status,
+            DiskHealthStatus::RequiresElevation
+        );
+
+        let unsupported = resolve_unknown_probe_fallback(false, false, false);
+        assert_eq!(
+            evaluate_disk_health(&unsupported).status,
+            DiskHealthStatus::Unsupported
+        );
     }
 }

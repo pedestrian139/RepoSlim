@@ -540,6 +540,13 @@ where
             } else {
                 let _ = remove_dir_all_safe(&staging, 3, 150);
                 if is_existing_real_dir(&source) && path_exists_no_follow(&target) {
+                    if !trees_content_equal(&source, &target)? {
+                        return Err(MigratorError::JournalError(format!(
+                            "检测到交换阶段崩溃且无备份目录，原目录 {} 与目标目录 {} 内容不一致；为防止丢失数据，已完整保留两份目录与 WAL 日志，请先手动核对处理",
+                            clean_display_path(&source),
+                            clean_display_path(&target)
+                        )));
+                    }
                     let _ = remove_dir_all_safe(&target, 3, 150);
                 }
                 remove_journal(app_data_dir)?;

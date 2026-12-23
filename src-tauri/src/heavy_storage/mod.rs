@@ -193,19 +193,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
+pub use crate::rules::is_symlink_or_reparse;
 
 /// Apply `\\?\` extended-length prefix for deep Windows paths while keeping callers clean.
 pub fn to_long_fs_path(path: &Path) -> PathBuf {
@@ -231,41 +219,7 @@ pub fn symlink_meta_no_follow(path: &Path) -> std::io::Result<fs::Metadata> {
 
 /// Iteratively compute disk usage for a file or directory without following symlinks or junctions.
 pub fn calculate_path_size_no_follow(path: &Path) -> u64 {
-    let Ok(root_meta) = symlink_meta_no_follow(path) else {
-        return 0;
-    };
-    if is_symlink_or_reparse(&root_meta) {
-        return 0;
-    }
-    if root_meta.is_file() {
-        return root_meta.len();
-    }
-    if !root_meta.is_dir() {
-        return 0;
-    }
-
-    let mut total: u64 = 0;
-    let mut stack = vec![to_long_fs_path(path)];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let entry_path = to_long_fs_path(&entry.path());
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                stack.push(entry_path);
-            }
-        }
-    }
-    total
+    crate::rules::path_norm::measure_dir_tree_no_follow(path).0
 }
 
 /// Pick the non-system fixed drive with the largest free space.

@@ -3,16 +3,42 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+use reposlim_lib::cli_paths::config_files::{
+    decode_utf8_strict, read_maven_local_repository_from_bytes, rollback_ini_key_in_bytes,
+    set_ini_key_in_bytes, set_maven_local_repository_in_bytes, strip_jsonc, ConfigRollbackAction,
+};
+use reposlim_lib::cli_paths::validate_target_path_pure;
+use reposlim_lib::disk_smart::parser::{
+    evaluate_disk_health, parse_ata_smart_attributes, parse_nvme_health_log, DiskHealthStatus,
+    ParsedSmartPayload, ATA_SMART_DATA_LEN, NVME_HEALTH_LOG_LEN,
+};
+use reposlim_lib::duplicate_finder::cleaner::trash_duplicate_groups_with_trasher;
+use reposlim_lib::duplicate_finder::TrashDuplicateGroupPayload;
+use reposlim_lib::heavy_storage::chat_apps::{
+    parse_qq_userdata_info_ini, parse_wechat_3ebffe94_ini, parse_wechat_4_config,
+};
+use reposlim_lib::heavy_storage::wsl::{evaluate_migration_space, quote_wsl_arg};
+use reposlim_lib::heavy_storage::StorageDriveFreeSpace;
+#[cfg(windows)]
+use reposlim_lib::in_place_updater::cleanup_stale_old_files_for_exe;
 use reposlim_lib::memory_cleaner::{
     compute_freed_bytes, wait_for_settled_snapshot, MemorySnapshot, SettleConfig,
 };
 use reposlim_lib::migrator::elevated::{is_program_files_path, path_requires_admin};
-use reposlim_lib::migrator::{run_preflight, MigrationOptions, MigrationRequest};
+use reposlim_lib::migrator::journal::{
+    read_journal, recover_incomplete_journal, write_journal_atomic, JournalStage, MigrationJournal,
+};
+use reposlim_lib::migrator::{
+    run_preflight, MigrationOptions, MigrationRequest, PreflightErrorCode, BACKUP_DIR_SUFFIX,
+    RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
+};
 use reposlim_lib::rules::path_norm::has_reparse_ancestor;
 use reposlim_lib::rules::{
     default_rules, is_blacklisted_with_home, match_directory, normalize_windows_long_path_str,
@@ -22,6 +48,8 @@ use reposlim_lib::scanner::{scan_directory, v05::scan_workspace};
 #[cfg(not(windows))]
 use reposlim_lib::space_analyzer::is_protected_path_macos;
 use reposlim_lib::space_analyzer::{is_protected_path_windows, scan_directory_tree};
+
+static RECOVERY_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 fn rand_case(s: &str, mut seed: u64) -> String {
     s.chars()
@@ -74,6 +102,7 @@ proptest! {
     #[test]
     fn p1_path_helpers_never_panic_on_arbitrary_utf8(raw in utf8_path(), base in utf8_path()) {
         let home = Path::new(r"C:\Users\alice");
+        let docs = Path::new(r"C:\Users\alice\Documents");
         let _ = normalize_windows_long_path_str(&raw, &base);
         let _ = strip_verbatim_prefix_str(&raw);
         let _ = is_blacklisted_with_home(Path::new(&raw), Some(home));
@@ -82,15 +111,23 @@ proptest! {
         let _ = is_protected_path_macos(&raw, Some("/Users/alice"));
         let _ = is_program_files_path(Path::new(&raw));
         let _ = path_requires_admin(Path::new(&raw));
+        let _ = validate_target_path_pure(&raw, true, "C:", &[]);
+        let _ = decode_utf8_strict(raw.as_bytes());
+        let _ = strip_jsonc(&raw);
+        let _ = read_maven_local_repository_from_bytes(raw.as_bytes());
+        let _ = quote_wsl_arg(&raw);
+        let _ = parse_wechat_3ebffe94_ini(&raw, docs);
+        let _ = parse_wechat_4_config(&raw, docs);
+        let _ = parse_qq_userdata_info_ini(&raw, docs);
     }
 
     #[test]
     fn p2_blacklist_invariant_under_case_slash_prefix_and_traversal(
         seed in any::<u64>(),
         fwd in any::<bool>(),
-        prefix in prop_oneof![Just(""), Just(r"\\?\"), Just(r"\\.\")],
-        sens in prop_oneof![Just(".git"), Just(".env"), Just(".ssh")],
-        sys in prop_oneof![Just("Windows"), Just("Program Files"), Just("Program Files (x86)"), Just("ProgramData")],
+        prefix in prop_oneof![Just(""), Just(r"\\?\"), Just(r"\\.\"), Just(r"\??\")],
+        sens in prop_oneof![Just(".git"), Just(".env"), Just(".ssh"), Just(".git."), Just(".env ")],
+        sys in prop_oneof![Just("Windows"), Just("Windows."), Just("Program Files"), Just("Program Files (x86)"), Just("ProgramData")],
         drive in prop_oneof![Just("C"), Just("c"), Just("D"), Just("d")],
         tail in prop_oneof![Just(""), Just(r"\sub\node_modules"), Just(r"\a\..\b")],
     ) {
@@ -100,10 +137,21 @@ proptest! {
             format!("{prefix}{drive}:{sep}w{sep}{}{tail}", rand_case(sens, seed)).replace('\\', sep),
             format!("{prefix}{drive}:{sep}t{sep}..{sep}{}{tail}", rand_case(sys, seed)).replace('\\', sep),
             format!(r"\\?\GLOBALROOT\Device\HarddiskVolume3\{}{tail}", rand_case(sys, seed)),
+            format!(r"\??\GLOBALROOT\Device\HarddiskVolume3\{}{tail}", rand_case(sys, seed)),
             format!(r"\\?\Volume{{12345678-0000-0000-0000-000000000000}}\{}{tail}", rand_case(sys, seed)),
+            format!(r"\??\Volume{{12345678-0000-0000-0000-000000000000}}\{}{tail}", rand_case(sys, seed)),
             format!("{prefix}C:{sep}Users{sep}.{sep}{}{sep}p{sep}..", rand_case("alice", seed)).replace('\\', sep),
         ] {
             prop_assert!(is_blacklisted_with_home(Path::new(&p), home), "missed {p}");
+        }
+        // CE-4: macOS APFS / Windows case-insensitive home root match.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let mac_home = format!("/Users/{}", rand_case("alice", seed));
+            prop_assert!(is_blacklisted_with_home(
+                Path::new(&mac_home),
+                Some(Path::new("/Users/alice")),
+            ));
         }
     }
 
@@ -131,17 +179,28 @@ proptest! {
     #[test]
     fn p4_space_analyzer_protection_invariants(
         seed in any::<u64>(),
-        sens in prop_oneof![Just(".git"), Just(".env"), Just(".ssh")],
+        sens in prop_oneof![Just(".git"), Just(".env"), Just(".ssh"), Just(".git."), Just(".env ")],
         tail in "[a-zA-Z0-9_-]{1,8}",
         drive in prop_oneof![Just("C"), Just("D")],
     ) {
         let prof = Some(r"C:\Users\Alice");
         let p_sens = format!(r"{drive}:\r\{}\{tail}", rand_case(sens, seed));
+        let p_unc_sens = format!(r"\\server\share\repo\{}\{tail}", rand_case(sens, seed));
         let p_trav = format!(r"{drive}:\Users\..\{}\System32", rand_case("windows", seed));
+        let p_dot = format!(r"{drive}:\{}.\System32", rand_case("windows", seed));
         prop_assert!(is_protected_path_windows(&p_sens, prof));
+        prop_assert!(is_protected_path_windows(&p_unc_sens, prof));
         prop_assert!(is_protected_path_windows(&p_trav, prof));
+        prop_assert!(is_protected_path_windows(&p_dot, prof));
         prop_assert!(is_protected_path_windows(r"\\.\C:\Windows", prof));
+        prop_assert!(is_protected_path_windows(r"\??\C:\Windows", prof));
         prop_assert!(is_protected_path_windows(r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows", prof));
+        let p_svi = format!(r"{drive}:\System Volume Information\x");
+        let p_recycle = format!(r"{drive}:\$Recycle.Bin\x");
+        let p_winapps = format!(r"{drive}:\Program Files\WindowsApps\x");
+        prop_assert!(is_protected_path_windows(&p_svi, prof));
+        prop_assert!(is_protected_path_windows(&p_recycle, prof));
+        prop_assert!(is_protected_path_windows(&p_winapps, prof));
         prop_assert!(!is_protected_path_windows(r"C:\Program Files\MyApp", prof));
     }
 
@@ -350,4 +409,329 @@ fn bench_hot_paths_smoke() {
         "[bench] CPU: {:.0} ns/op ({iters} in {cpu_ms:.2}ms) | scan_workspace: {ws_ms:.2}ms | space_analyzer: {sa_ms:.2}ms (index={}/{})",
         cpu_ms * 1_000_000.0 / iters as f64, tree.path_index.len(), tree.nodes.len()
     );
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn p12_preflight_blocks_preexisting_temp_dirs(
+        app in "[a-zA-Z0-9_-]{1,10}",
+        block_staging in any::<bool>(),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join(format!("{app}_src"));
+        let dst = tmp.path().join(format!("{app}_dst"));
+        let app_data = tmp.path().join("appdata");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), b"ok").unwrap();
+
+        let leftover = if block_staging {
+            PathBuf::from(format!("{}{}", dst.display(), STAGING_DIR_SUFFIX))
+        } else {
+            PathBuf::from(format!("{}{}", src.display(), BACKUP_DIR_SUFFIX))
+        };
+        fs::create_dir_all(&leftover).unwrap();
+
+        let pre = run_preflight(&MigrationRequest {
+            app_name: app,
+            source_path: src,
+            target_path: dst,
+            app_data_dir: app_data,
+            requires_admin: false,
+            allow_high_risk: false,
+            options: MigrationOptions {
+                allow_same_volume_for_test: true,
+                override_target_free_bytes_for_test: Some(1024 * 1024 * 1024),
+                ..MigrationOptions::default()
+            },
+        });
+        prop_assert!(!pre.passed);
+        prop_assert!(
+            pre.issues.iter().any(|i| i.code == PreflightErrorCode::TargetAlreadyExists),
+            "expected TargetAlreadyExists, got {:?}", pre.issues
+        );
+    }
+
+    #[test]
+    fn p15_cli_paths_rejects_namespaces_and_bare_drives(
+        prefix in prop_oneof![Just(r"\\.\"), Just(r"\??\"), Just("//./"), Just("/??/")],
+        drive in prop_oneof![Just("C"), Just("c"), Just("D"), Just("d")],
+        tail in "[a-zA-Z0-9_-]{0,8}",
+    ) {
+        let ns_path = format!("{prefix}{drive}:\\{tail}");
+        let (_, errs, _) = validate_target_path_pure(&ns_path, true, "C:", &[]);
+        prop_assert!(!errs.is_empty(), "expected namespace path rejected: {ns_path}");
+
+        let bare_drive = format!("{drive}:\\");
+        // Single-tool target (`is_root = false`) rejects every bare drive; batch root (`is_root = true`)
+        // rejects system bare drive and warns on non-system bare drive (e.g. `D:\`).
+        let (_, tool_bare_errs, _) = validate_target_path_pure(&bare_drive, false, "C:", &[]);
+        prop_assert!(!tool_bare_errs.is_empty(), "expected tool bare drive rejected: {}", bare_drive);
+        let (_, root_bare_errs, root_bare_warns) = validate_target_path_pure(&bare_drive, true, "C:", &[]);
+        if drive.eq_ignore_ascii_case("C") {
+            prop_assert!(!root_bare_errs.is_empty(), "expected system bare drive rejected: {}", bare_drive);
+        } else {
+            prop_assert!(
+                !root_bare_errs.is_empty() || !root_bare_warns.is_empty(),
+                "expected non-system bare drive warned or rejected: {}",
+                bare_drive
+            );
+        }
+    }
+
+    #[test]
+    fn p17_config_files_xml_ini_jsonc_invariants(
+        raw in ".{0,40}",
+        val in "[a-zA-Z0-9_/\\\\:.\\-&<>中文]{1,20}",
+        key in "[a-z][a-z0-9\\-]{1,10}",
+    ) {
+        prop_assume!(key != "registry");
+        // CE-2 regression: multi-byte UTF-8 right after `<?` must never panic.
+        let _ = read_maven_local_repository_from_bytes("<?a中?><settings/>".as_bytes());
+        let _ = read_maven_local_repository_from_bytes(raw.as_bytes());
+        let _ = strip_jsonc(&raw);
+        let _ = decode_utf8_strict(raw.as_bytes());
+
+        // INI rejects CR/LF injection.
+        prop_assert!(set_ini_key_in_bytes(None, &key, "a\nb").is_err());
+        prop_assert!(set_ini_key_in_bytes(None, &key, "a\rb").is_err());
+
+        // INI set + rollback preserves unrelated keys.
+        let orig_ini = b"registry=https://registry.npmjs.org/\n";
+        let updated = set_ini_key_in_bytes(Some(orig_ini), &key, &val).unwrap();
+        match rollback_ini_key_in_bytes(&updated, &key, None, false).unwrap() {
+            ConfigRollbackAction::Write(bytes) => {
+                let text = String::from_utf8(bytes).unwrap();
+                prop_assert!(text.contains("registry=https://registry.npmjs.org/"));
+            }
+            other => prop_assert!(false, "expected Write rollback, got {:?}", other),
+        }
+
+        // Maven XML round-trip escapes &, <, >, and non-ASCII cleanly.
+        let xml_bytes = set_maven_local_repository_in_bytes(None, &val).unwrap();
+        let read_back = read_maven_local_repository_from_bytes(&xml_bytes).unwrap();
+        prop_assert_eq!(read_back.as_deref(), Some(val.as_str()));
+    }
+
+    #[test]
+    fn p18_duplicate_cleaner_keep_at_least_one_invariant(
+        keep_mask in 0u8..8u8,
+        del_mask in 0u8..8u8,
+        use_dotdot_alias in any::<bool>(),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let data = b"identical-duplicate-payload-for-proptest";
+        let hash = sha256_hex(data);
+        let paths = [
+            tmp.path().join("f0.bin"),
+            tmp.path().join("f1.bin"),
+            tmp.path().join("f2.bin"),
+        ];
+        for p in &paths {
+            fs::write(p, data).unwrap();
+        }
+
+        let fmt_path = |idx: usize, alias: bool| {
+            if alias {
+                sub.join("..").join(format!("f{idx}.bin")).to_string_lossy().into_owned()
+            } else {
+                paths[idx].to_string_lossy().into_owned()
+            }
+        };
+
+        let keep_paths: Vec<String> = (0..3)
+            .filter(|i| (keep_mask & (1 << i)) != 0)
+            .map(|i| fmt_path(i, false))
+            .collect();
+        let delete_paths: Vec<String> = (0..3)
+            .filter(|i| (del_mask & (1 << i)) != 0)
+            .map(|i| fmt_path(i, use_dotdot_alias))
+            .collect();
+
+        let group = TrashDuplicateGroupPayload {
+            group_id: "grp-1".into(),
+            expected_size_bytes: data.len() as u64,
+            expected_hash: hash,
+            keep_paths,
+            delete_paths,
+        };
+
+        let mut trashed = Vec::new();
+        let _ = trash_duplicate_groups_with_trasher(&[group], None, None, |p| {
+            trashed.push(p.to_path_buf());
+            Ok(())
+        });
+        prop_assert!(
+            trashed.len() < paths.len(),
+            "must never trash all {} copies (trashed={:?})",
+            paths.len(),
+            trashed
+        );
+    }
+
+    #[test]
+    fn p19_wsl_quote_and_space_invariants(
+        raw in ".{0,40}",
+        vhdx_bytes in any::<u64>(),
+        free_bytes in any::<u64>(),
+    ) {
+        let q = quote_wsl_arg(&raw);
+        prop_assert!(!q.contains('\r') && !q.contains('\n') && !q.contains('\0'));
+        if q.len() >= 2 && q.starts_with('"') && q.ends_with('"') {
+            let inner = &q[1..q.len() - 1];
+            let trailing_slashes = inner.bytes().rev().take_while(|&b| b == b'\\').count();
+            prop_assert_eq!(
+                trailing_slashes % 2,
+                0,
+                "odd trailing backslashes escape closing quote in {} (raw={:?})",
+                q,
+                raw
+            );
+        }
+
+        let drive = StorageDriveFreeSpace {
+            drive: "D:".into(),
+            is_system_drive: false,
+            free_bytes,
+            total_bytes: free_bytes,
+        };
+        let (req, _) = evaluate_migration_space(vhdx_bytes, Some(&drive));
+        prop_assert_eq!(req, vhdx_bytes.saturating_mul(2));
+    }
+
+    #[test]
+    fn p20_disk_smart_parser_total_and_monotonic(
+        buf in proptest::collection::vec(any::<u8>(), 0..600),
+    ) {
+        if let Ok(nvme) = parse_nvme_health_log(&buf) {
+            prop_assert!(nvme.health_percent <= 100);
+            if nvme.critical_warning.raw != 0 || nvme.media_errors > 0 {
+                let eval = evaluate_disk_health(&ParsedSmartPayload::Nvme(nvme));
+                prop_assert_eq!(eval.status, DiskHealthStatus::Critical);
+            }
+        }
+        if let Ok(ata) = parse_ata_smart_attributes(&buf) {
+            if ata.current_pending_sectors.is_some_and(|v| v > 0)
+                || ata.uncorrectable_sectors.is_some_and(|v| v > 0)
+            {
+                let eval = evaluate_disk_health(&ParsedSmartPayload::Ata(ata));
+                prop_assert_eq!(eval.status, DiskHealthStatus::Critical);
+            }
+        }
+    }
+}
+
+#[test]
+fn p13_wal_recovery_never_deletes_unequal_target() {
+    let _serial = RECOVERY_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("appdata");
+    let src = tmp.path().join("swap_src");
+    let dst = tmp.path().join("swap_dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("a.bin"), b"source-newer").unwrap();
+    fs::write(dst.join("a.bin"), b"target-different").unwrap();
+
+    // CE-10: Swapping with no backup and unequal source/target MUST fail closed.
+    let j_swap = MigrationJournal {
+        tx_id: "tx-ce10".into(),
+        app_name: "CE10".into(),
+        source_path: src.to_string_lossy().into_owned(),
+        target_path: dst.to_string_lossy().into_owned(),
+        staging_path: format!("{}{}", dst.display(), STAGING_DIR_SUFFIX),
+        backup_path: format!("{}{}", src.display(), BACKUP_DIR_SUFFIX),
+        restore_path: None,
+        stage: JournalStage::Swapping,
+        started_at: 1,
+        total_files: 1,
+        total_bytes: 12,
+        requires_admin: false,
+    };
+    write_journal_atomic(&app_data, &j_swap).unwrap();
+    assert!(recover_incomplete_journal(&app_data).is_err());
+    assert!(dst.join("a.bin").exists());
+    assert!(read_journal(&app_data).unwrap().is_some());
+
+    // RestoringSwapping with a real directory at source MUST fail closed.
+    let j_rst = MigrationJournal {
+        restore_path: Some(format!("{}{}", src.display(), RESTORE_DIR_SUFFIX)),
+        stage: JournalStage::RestoringSwapping,
+        ..j_swap
+    };
+    write_journal_atomic(&app_data, &j_rst).unwrap();
+    assert!(recover_incomplete_journal(&app_data).is_err());
+    assert!(dst.join("a.bin").exists());
+}
+
+#[test]
+fn p14_wal_journal_suffix_tampering_rejected() {
+    let _serial = RECOVERY_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("appdata");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let victim = tmp.path().join("victim_do_not_delete");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("precious.txt"), b"keep").unwrap();
+
+    let tampered = MigrationJournal {
+        tx_id: "tx-tamper".into(),
+        app_name: "Tamper".into(),
+        source_path: src.to_string_lossy().into_owned(),
+        target_path: dst.to_string_lossy().into_owned(),
+        staging_path: victim.to_string_lossy().into_owned(),
+        backup_path: format!("{}{}", src.display(), BACKUP_DIR_SUFFIX),
+        restore_path: None,
+        stage: JournalStage::Copying,
+        started_at: 1,
+        total_files: 1,
+        total_bytes: 4,
+        requires_admin: false,
+    };
+    write_journal_atomic(&app_data, &tampered).unwrap();
+    assert!(recover_incomplete_journal(&app_data).is_err());
+    assert!(victim.join("precious.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn p16_portable_updater_only_removes_own_old_file() {
+    let tmp = TempDir::new().unwrap();
+    let own_old = tmp.path().join("RepoSlim.exe.old");
+    let other_old = tmp.path().join("backup.old");
+    let upper_old = tmp.path().join("notes.OLD");
+    let exe = tmp.path().join("RepoSlim.exe");
+    for p in [&own_old, &other_old, &upper_old, &exe] {
+        fs::write(p, b"data").unwrap();
+    }
+    let (removed, failed) = cleanup_stale_old_files_for_exe(tmp.path(), "RepoSlim.exe");
+    assert_eq!(removed, 1);
+    assert_eq!(failed, 0);
+    assert!(!own_old.exists());
+    assert!(other_old.exists());
+    assert!(upper_old.exists());
+    assert!(exe.exists());
+}
+
+#[test]
+fn p20_disk_smart_rejects_uniform_buffers() {
+    for fill in [0x00u8, 0xFFu8] {
+        let nvme = vec![fill; NVME_HEALTH_LOG_LEN];
+        let ata = vec![fill; ATA_SMART_DATA_LEN];
+        assert!(parse_nvme_health_log(&nvme).is_err());
+        assert!(parse_ata_smart_attributes(&ata).is_err());
+    }
 }

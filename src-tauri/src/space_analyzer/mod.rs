@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::rules::path_norm::entry_symlink_metadata;
@@ -272,6 +272,55 @@ fn display_node_name(path: &Path) -> String {
     normalize_display_path(path)
 }
 
+fn space_scan_pool() -> Result<&'static rayon::ThreadPool, String> {
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let res = POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .map_err(|err| format!("初始化空间扫描线程池失败：{err}"))
+    });
+    match res {
+        Ok(pool) => Ok(pool),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+fn current_user_home_env() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE").ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME").ok()
+    }
+}
+
+fn is_protected_path_with_env(path: &Path, user_home: Option<&str>) -> bool {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        is_protected_path_windows(&raw, user_home)
+    }
+    #[cfg(not(windows))]
+    {
+        is_protected_path_macos(&raw, user_home)
+    }
+}
+
+fn trim_win_segment(seg: &str) -> &str {
+    if seg == "." || seg == ".." {
+        seg
+    } else {
+        seg.trim_end_matches(['.', ' '])
+    }
+}
+
 fn collapse_slash_segments(rest: &str, sep: char) -> String {
     let mut stack: Vec<&str> = Vec::new();
     for seg in rest.split(sep) {
@@ -280,17 +329,36 @@ fn collapse_slash_segments(rest: &str, sep: char) -> String {
             ".." => {
                 stack.pop();
             }
-            other => stack.push(other),
+            other => {
+                let cleaned = trim_win_segment(other);
+                if !cleaned.is_empty() {
+                    stack.push(cleaned);
+                }
+            }
         }
     }
     let sep_str = if sep == '\\' { "\\" } else { "/" };
     stack.join(sep_str)
 }
 
-/// Pure Windows protected-path check (case-insensitive, handles `\\?\`, `\\.\`, and `/` separators).
+fn contains_sensitive_segment_any(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| {
+        let trimmed = trim_win_segment(seg);
+        trimmed.eq_ignore_ascii_case(".git")
+            || trimmed.eq_ignore_ascii_case(".env")
+            || trimmed.eq_ignore_ascii_case(".ssh")
+    })
+}
+
+/// Pure Windows protected-path check (case-insensitive, handles `\\?\`, `\\.\`, `\??\`, UNC, and `/` separators).
 pub fn is_protected_path_windows(path: &str, user_profile: Option<&str>) -> bool {
     let trimmed = path.trim();
     if crate::rules::blacklist::is_blocked_windows_namespace(trimmed) {
+        return true;
+    }
+
+    // Check sensitive components (`.git`, `.env`, `.ssh`) on any path including UNC shares.
+    if contains_sensitive_segment_any(trimmed) {
         return true;
     }
 
@@ -309,10 +377,22 @@ pub fn is_protected_path_windows(path: &str, user_profile: Option<&str>) -> bool
         return true;
     }
 
-    let windows_dir = format!("{drive}windows");
-    let windows_prefix = format!("{drive}windows\\");
-    if key == windows_dir || key.starts_with(&windows_prefix) {
-        return true;
+    let rest = &key[3..];
+    for subtree in [
+        "windows",
+        "system volume information",
+        "$recycle.bin",
+        "recovery",
+        r"program files\windowsapps",
+        r"programdata\microsoft",
+    ] {
+        if rest == subtree
+            || rest
+                .strip_prefix(subtree)
+                .is_some_and(|tail| tail.starts_with('\\'))
+        {
+            return true;
+        }
     }
 
     let exact_protected = [
@@ -343,8 +423,7 @@ pub fn is_protected_path_windows(path: &str, user_profile: Option<&str>) -> bool
     }
 
     // Iron rule blacklist: never allow trashing/migrating `.git`, `.env`, `.ssh` or their contents.
-    key.split('\\')
-        .any(|seg| matches!(seg, ".git" | ".env" | ".ssh"))
+    contains_sensitive_segment_any(&key)
 }
 
 /// Pure macOS / POSIX protected-path check (case-insensitive for APFS compatibility).
@@ -606,27 +685,36 @@ pub fn aggregate_arena(nodes: &mut [SpaceNode]) {
 }
 
 fn build_top_files(nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
-    // Min-heap of `(size, path)` keeping only the largest `limit` regular files.
-    let mut heap: BinaryHeap<Reverse<(u64, String, usize)>> = BinaryHeap::with_capacity(limit + 1);
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    // Min-heap of `(size, idx)` keeping only the largest `limit` regular files so
+    // `normalize_display_path` is deferred strictly to the final <= `limit` winners.
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(limit + 1);
 
     for (idx, node) in nodes.iter().enumerate() {
         if node.is_dir || node.is_link {
             continue;
         }
-        let display = normalize_display_path(&node.path);
         if heap.len() < limit {
-            heap.push(Reverse((node.size, display, idx)));
-        } else if let Some(&Reverse((min_size, _, _))) = heap.peek() {
-            if node.size > min_size {
-                heap.pop();
-                heap.push(Reverse((node.size, display, idx)));
+            heap.push(Reverse((node.size, idx)));
+        } else if let Some(&Reverse((min_size, _))) = heap.peek() {
+            if node.size <= min_size {
+                continue;
             }
+            heap.pop();
+            heap.push(Reverse((node.size, idx)));
         }
     }
 
-    let mut entries: Vec<(u64, String, usize)> = heap.into_iter().map(|Reverse(v)| v).collect();
+    let mut entries: Vec<(u64, String, usize)> = heap
+        .into_iter()
+        .map(|Reverse((size, idx))| (size, normalize_display_path(&nodes[idx].path), idx))
+        .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
+    let user_home = current_user_home_env();
     entries
         .into_iter()
         .map(|(size, display_path, idx)| {
@@ -636,7 +724,7 @@ fn build_top_files(nodes: &[SpaceNode], limit: usize) -> Vec<TopFileEntry> {
                 .parent()
                 .map(normalize_display_path)
                 .unwrap_or_default();
-            let can_trash = !is_protected_path(&node.path) && !node.is_link;
+            let can_trash = !is_protected_path_with_env(&node.path, user_home.as_deref()) && !node.is_link;
             TopFileEntry {
                 path: display_path,
                 name: node.name.clone(),
@@ -686,12 +774,13 @@ impl SpaceScanTree {
         }
         breadcrumbs.reverse();
 
+        let user_home = current_user_home_env();
         let mut items: Vec<SpaceItemEntry> = current
             .children
             .iter()
             .filter_map(|&c_idx| self.nodes.get(c_idx))
             .map(|child| {
-                let is_protected = is_protected_path(&child.path);
+                let is_protected = is_protected_path_with_env(&child.path, user_home.as_deref());
                 let can_trash = !is_protected && !child.is_link;
                 let can_migrate =
                     cfg!(windows) && child.is_dir && !child.is_link && !is_protected;
@@ -836,16 +925,7 @@ where
         on_progress: &on_progress,
     };
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .stack_size(8 * 1024 * 1024)
-        .build()
-        .map_err(|err| format!("初始化空间扫描线程池失败：{err}"))?;
-
+    let pool = space_scan_pool()?;
     let raw = pool.install(|| scan_dir_raw(root_path.clone(), 0, &ctx));
     let cancelled = cancel_flag.load(Ordering::Relaxed);
     let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1258,6 +1338,31 @@ mod tests {
             .top_files
             .windows(2)
             .all(|w| w[0].size >= w[1].size));
+    }
+
+    #[test]
+    fn top_files_breaks_size_ties_by_display_path_ascending_and_handles_zero_limit() {
+        let make_file = |path: &str, name: &str, size: u64| SpaceNode {
+            parent: Some(0),
+            children: Vec::new(),
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            size,
+            file_count: 1,
+            is_dir: false,
+            is_link: false,
+        };
+        let nodes = vec![
+            make_file("/tmp/z.bin", "z.bin", 500),
+            make_file("/tmp/a.bin", "a.bin", 500),
+            make_file("/tmp/m.bin", "m.bin", 1000),
+        ];
+
+        assert!(build_top_files(&nodes, 0).is_empty());
+
+        let top = build_top_files(&nodes, 3);
+        let names: Vec<&str> = top.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["m.bin", "a.bin", "z.bin"]);
     }
 
     #[test]

@@ -15,9 +15,9 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::{
-    comparable_path_key, hex_lower, is_allowed_scan_root, is_forbidden_path,
-    DuplicateFileEntry, DuplicateGroup, DuplicateScanPhase, DuplicateScanProgress,
-    DuplicateScanRequest, DuplicateScanResult, DEFAULT_MIN_SIZE_BYTES,
+    comparable_path_key, hex_lower, is_allowed_scan_root, DuplicateFileEntry, DuplicateGroup,
+    DuplicateScanPhase, DuplicateScanProgress, DuplicateScanRequest, DuplicateScanResult,
+    ForbiddenContext, DEFAULT_MIN_SIZE_BYTES,
 };
 use crate::fs_browser;
 use crate::migrator::path_is_same_or_descendant;
@@ -164,34 +164,49 @@ fn sha256_to_array(hasher: Sha256) -> [u8; 32] {
     out
 }
 
-/// Computes a fast head-4KB + tail-4KB partial SHA-256 fingerprint (reads full file if <= 8KB).
-fn compute_partial_hash(fs_path: &Path, size_bytes: u64) -> std::io::Result<[u8; 32]> {
+struct PartialHashOutcome {
+    partial: [u8; 32],
+    full_hex: Option<String>,
+}
+
+/// Computes a fast head-4KB + tail-4KB partial SHA-256 fingerprint.
+/// For small files (<= 8KB), computes both the partial fingerprint and the exact full-file
+/// SHA-256 in a single open+read so Stage 3 skips re-reading the file.
+fn compute_partial_hash(fs_path: &Path, size_bytes: u64) -> std::io::Result<PartialHashOutcome> {
     let mut file = File::open(fs_path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(size_bytes.to_le_bytes());
+    let mut partial_hasher = Sha256::new();
+    partial_hasher.update(size_bytes.to_le_bytes());
 
     if size_bytes <= (PARTIAL_SAMPLE_BYTES * 2) as u64 {
+        let mut full_hasher = Sha256::new();
         let mut buf = [0u8; PARTIAL_SAMPLE_BYTES * 2];
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
+            partial_hasher.update(&buf[..n]);
+            full_hasher.update(&buf[..n]);
         }
+        Ok(PartialHashOutcome {
+            partial: sha256_to_array(partial_hasher),
+            full_hex: Some(hex_lower(&sha256_to_array(full_hasher))),
+        })
     } else {
         let mut head = [0u8; PARTIAL_SAMPLE_BYTES];
         file.read_exact(&mut head)?;
-        hasher.update(head);
+        partial_hasher.update(head);
 
         let tail_offset = size_bytes - PARTIAL_SAMPLE_BYTES as u64;
         file.seek(SeekFrom::Start(tail_offset))?;
         let mut tail = [0u8; PARTIAL_SAMPLE_BYTES];
         file.read_exact(&mut tail)?;
-        hasher.update(tail);
+        partial_hasher.update(tail);
+        Ok(PartialHashOutcome {
+            partial: sha256_to_array(partial_hasher),
+            full_hex: None,
+        })
     }
-
-    Ok(sha256_to_array(hasher))
 }
 
 /// Computes a streaming full-file SHA-256 hex digest, returning `Ok(None)` if cancelled mid-stream.
@@ -359,6 +374,176 @@ fn build_file_entry(cand: &CandidateFile) -> DuplicateFileEntry {
     }
 }
 
+struct TraversalContext<'a, F> {
+    cancel_flag: &'a AtomicBool,
+    forbidden: &'a ForbiddenContext,
+    min_size_bytes: u64,
+    skip_dev_dirs: bool,
+    ignore_exts: &'a HashSet<String>,
+    ignore_dirs: &'a HashSet<String>,
+    scanned_files: &'a AtomicU64,
+    skipped_count: &'a AtomicU64,
+    progress_gate: &'a Mutex<Instant>,
+    progress_cb: &'a Mutex<&'a mut F>,
+}
+
+fn scan_dir_dup_par<F>(
+    dir_path: &Path,
+    depth: usize,
+    ctx: &TraversalContext<'_, F>,
+) -> Vec<CandidateFile>
+where
+    F: FnMut(DuplicateScanProgress) + Send,
+{
+    if ctx.cancel_flag.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let entries = match fs::read_dir(dir_path) {
+        Ok(iter) => iter,
+        Err(_) => {
+            ctx.skipped_count.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
+    };
+
+    let mut candidates = Vec::new();
+    let mut subdirs = Vec::new();
+    let mut local_scanned = 0u64;
+    let mut local_skipped = 0u64;
+
+    for entry_res in entries {
+        if ctx.cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => {
+                local_skipped += 1;
+                continue;
+            }
+        };
+
+        let meta = match entry_symlink_metadata(&entry) {
+            Ok(m) => m,
+            Err(_) => {
+                local_skipped += 1;
+                continue;
+            }
+        };
+
+        if is_symlink_or_reparse(&meta) {
+            local_skipped += 1;
+            continue;
+        }
+
+        if meta.is_dir() {
+            if depth >= MAX_SCAN_DEPTH {
+                local_skipped += 1;
+                continue;
+            }
+            let child_path = entry.path();
+            if ctx.forbidden.is_forbidden_dir(&child_path) {
+                local_skipped += 1;
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if ctx.skip_dev_dirs && is_dev_dir_name(&dir_name) {
+                local_skipped += 1;
+                continue;
+            }
+            if ctx.ignore_dirs.contains(&dir_name.to_ascii_lowercase()) {
+                local_skipped += 1;
+                continue;
+            }
+            subdirs.push(child_path);
+            continue;
+        }
+
+        if !meta.is_file() {
+            continue;
+        }
+
+        if is_cloud_placeholder(&meta) {
+            local_skipped += 1;
+            continue;
+        }
+
+        let file_name = entry.file_name();
+        if ForbiddenContext::is_forbidden_file_name(&file_name) {
+            local_skipped += 1;
+            continue;
+        }
+
+        local_scanned += 1;
+        let size = meta.len();
+        if size == 0 || size < ctx.min_size_bytes {
+            continue;
+        }
+
+        let child_path = entry.path();
+        if !ctx.ignore_exts.is_empty() && ctx.ignore_exts.contains(&file_extension_lower(&child_path))
+        {
+            continue;
+        }
+
+        let display_path = strip_verbatim_prefix(&child_path)
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(mut last) = ctx.progress_gate.try_lock() {
+            if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
+                *last = Instant::now();
+                let scanned_now = ctx
+                    .scanned_files
+                    .load(Ordering::Relaxed)
+                    .saturating_add(local_scanned);
+                let skipped_now = ctx
+                    .skipped_count
+                    .load(Ordering::Relaxed)
+                    .saturating_add(local_skipped);
+                if let Ok(mut cb) = ctx.progress_cb.try_lock() {
+                    cb(DuplicateScanProgress {
+                        phase: DuplicateScanPhase::Traversing,
+                        scanned_files: scanned_now,
+                        candidate_files: 0,
+                        matched_groups: 0,
+                        skipped_count: skipped_now,
+                        current_path: display_path.clone(),
+                    });
+                }
+            }
+        }
+
+        candidates.push(CandidateFile {
+            fs_path: child_path,
+            display_path,
+            size_bytes: size,
+            modified_ms: metadata_modified_ms(&meta),
+        });
+    }
+
+    if local_scanned > 0 {
+        ctx.scanned_files.fetch_add(local_scanned, Ordering::Relaxed);
+    }
+    if local_skipped > 0 {
+        ctx.skipped_count.fetch_add(local_skipped, Ordering::Relaxed);
+    }
+
+    if !subdirs.is_empty() && !ctx.cancel_flag.load(Ordering::Relaxed) {
+        let mut sub_cands: Vec<CandidateFile> = if subdirs.len() == 1 {
+            scan_dir_dup_par(&subdirs[0], depth + 1, ctx)
+        } else {
+            subdirs
+                .into_par_iter()
+                .flat_map(|sub| scan_dir_dup_par(&sub, depth + 1, ctx))
+                .collect()
+        };
+        candidates.append(&mut sub_cands);
+    }
+
+    candidates
+}
+
 /// Runs the 3-stage duplicate scan across `request.roots` with optional progress callback.
 pub fn scan_duplicate_files_with_progress<F>(
     request: &DuplicateScanRequest,
@@ -380,161 +565,94 @@ where
     let skip_dev_dirs = request.skip_dev_dirs.unwrap_or(true);
     let ignore_exts = normalize_ignore_extensions(request.ignore_extensions.as_deref());
     let ignore_dirs = normalize_ignore_dirs(request.ignore_dirs.as_deref());
+    let forbidden = ForbiddenContext::new(app_data_dir);
 
-    let mut scanned_files: u64 = 0;
-    let mut skipped_count: u64 = 0;
+    let scanned_atomic = AtomicU64::new(0);
+    let skipped_atomic = AtomicU64::new(0);
+    let progress_gate = Mutex::new(Instant::now());
+    let progress_cb = Mutex::new(&mut on_progress);
+
+    // ------------------------------------------------------------------
+    // Traversal + Stage 1: Parallel no-follow scan + exact byte size bucketing.
+    // ------------------------------------------------------------------
+    let t_ctx = TraversalContext {
+        cancel_flag,
+        forbidden: &forbidden,
+        min_size_bytes,
+        skip_dev_dirs,
+        ignore_exts: &ignore_exts,
+        ignore_dirs: &ignore_dirs,
+        scanned_files: &scanned_atomic,
+        skipped_count: &skipped_atomic,
+        progress_gate: &progress_gate,
+        progress_cb: &progress_cb,
+    };
+
+    let all_candidates: Vec<CandidateFile> = if roots.len() == 1 {
+        scan_dir_dup_par(&roots[0], 0, &t_ctx)
+    } else {
+        roots
+            .par_iter()
+            .flat_map(|r| scan_dir_dup_par(r, 0, &t_ctx))
+            .collect()
+    };
+
+    let scanned_files = scanned_atomic.load(Ordering::Relaxed);
+    let skipped_count = skipped_atomic.load(Ordering::Relaxed);
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(cancelled_result(
+            display_roots,
+            scanned_files,
+            skipped_count,
+            0,
+            started_at,
+        ));
+    }
+
     let mut size_buckets: HashMap<u64, Vec<CandidateFile>> = HashMap::new();
-    let mut last_emit = Instant::now();
-
-    // ------------------------------------------------------------------
-    // Traversal + Stage 1: Exact byte size bucketing (strict no-follow).
-    // ------------------------------------------------------------------
-    let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().rev().map(|r| (r, 0)).collect();
-    while let Some((dir_path, depth)) = stack.pop() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Ok(cancelled_result(
-                display_roots,
-                scanned_files,
-                skipped_count,
-                0,
-                started_at,
-            ));
-        }
-
-        let entries = match fs::read_dir(&dir_path) {
-            Ok(iter) => iter,
-            Err(_) => {
-                skipped_count = skipped_count.saturating_add(1);
-                continue;
-            }
-        };
-
-        for entry_res in entries {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Ok(cancelled_result(
-                    display_roots,
-                    scanned_files,
-                    skipped_count,
-                    0,
-                    started_at,
-                ));
-            }
-
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-            };
-
-            let child_path = entry.path();
-            let meta = match entry_symlink_metadata(&entry) {
-                Ok(m) => m,
-                Err(_) => {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-            };
-
-            if is_symlink_or_reparse(&meta) {
-                skipped_count = skipped_count.saturating_add(1);
-                continue;
-            }
-
-            if meta.is_dir() {
-                if depth >= MAX_SCAN_DEPTH {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-                if is_forbidden_path(&child_path, app_data_dir) {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-                let dir_name = entry.file_name().to_string_lossy().into_owned();
-                if skip_dev_dirs && is_dev_dir_name(&dir_name) {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-                if ignore_dirs.contains(&dir_name.to_ascii_lowercase()) {
-                    skipped_count = skipped_count.saturating_add(1);
-                    continue;
-                }
-                stack.push((child_path, depth + 1));
-                continue;
-            }
-
-            if !meta.is_file() {
-                continue;
-            }
-
-            if is_cloud_placeholder(&meta) || is_forbidden_path(&child_path, app_data_dir) {
-                skipped_count = skipped_count.saturating_add(1);
-                continue;
-            }
-
-            scanned_files = scanned_files.saturating_add(1);
-            let size = meta.len();
-            if size == 0 || size < min_size_bytes {
-                continue;
-            }
-            if !ignore_exts.is_empty() && ignore_exts.contains(&file_extension_lower(&child_path)) {
-                continue;
-            }
-
-            let display_path = strip_verbatim_prefix(&child_path)
-                .to_string_lossy()
-                .into_owned();
-            if last_emit.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
-                on_progress(DuplicateScanProgress {
-                    phase: DuplicateScanPhase::Traversing,
-                    scanned_files,
-                    candidate_files: 0,
-                    matched_groups: 0,
-                    skipped_count,
-                    current_path: display_path.clone(),
-                });
-                last_emit = Instant::now();
-            }
-
-            size_buckets.entry(size).or_default().push(CandidateFile {
-                fs_path: child_path,
-                display_path,
-                size_bytes: size,
-                modified_ms: metadata_modified_ms(&meta),
-            });
-        }
+    for cand in all_candidates {
+        size_buckets.entry(cand.size_bytes).or_default().push(cand);
     }
 
-    // Drop unique sizes, then deduplicate path aliases and hardlinks sharing the same physical inode/file index.
-    let mut hardlink_deduped_count: u64 = 0;
-    let mut stage1_candidates: Vec<CandidateFile> = Vec::new();
-    for (_size, bucket) in size_buckets {
-        if bucket.len() < 2 {
-            continue;
-        }
-        let mut seen_paths: HashSet<String> = HashSet::with_capacity(bucket.len());
-        let mut seen_phys: HashSet<PhysicalFileId> = HashSet::with_capacity(bucket.len());
-        let mut unique_items: Vec<CandidateFile> = Vec::with_capacity(bucket.len());
+    // Drop unique sizes, then deduplicate path aliases and hardlinks in parallel across buckets.
+    let candidate_buckets: Vec<Vec<CandidateFile>> = size_buckets
+        .into_values()
+        .filter(|b| b.len() >= 2)
+        .collect();
+    let hardlink_deduped_atomic = AtomicU64::new(0);
+    let stage1_candidates: Vec<CandidateFile> = candidate_buckets
+        .into_par_iter()
+        .flat_map(|bucket| {
+            let mut seen_paths: HashSet<String> = HashSet::with_capacity(bucket.len());
+            let mut seen_phys: HashSet<PhysicalFileId> = HashSet::with_capacity(bucket.len());
+            let mut unique_items: Vec<CandidateFile> = Vec::with_capacity(bucket.len());
+            let mut local_dedup = 0u64;
 
-        for item in bucket {
-            let key = comparable_path_key(&item.fs_path);
-            if !seen_paths.insert(key) {
-                continue;
-            }
-            if let Some(pid) = query_physical_file_id(&item.fs_path) {
-                if !seen_phys.insert(pid) {
-                    hardlink_deduped_count = hardlink_deduped_count.saturating_add(1);
+            for item in bucket {
+                let key = comparable_path_key(&item.fs_path);
+                if !seen_paths.insert(key) {
                     continue;
                 }
+                if let Some(pid) = query_physical_file_id(&item.fs_path) {
+                    if !seen_phys.insert(pid) {
+                        local_dedup += 1;
+                        continue;
+                    }
+                }
+                unique_items.push(item);
             }
-            unique_items.push(item);
-        }
 
-        if unique_items.len() >= 2 {
-            stage1_candidates.extend(unique_items);
-        }
-    }
+            if local_dedup > 0 {
+                hardlink_deduped_atomic.fetch_add(local_dedup, Ordering::Relaxed);
+            }
+            if unique_items.len() >= 2 {
+                unique_items
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let hardlink_deduped_count = hardlink_deduped_atomic.load(Ordering::Relaxed);
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Ok(cancelled_result(
@@ -547,30 +665,28 @@ where
     }
 
     // ------------------------------------------------------------------
-    // Stage 2: Partial fingerprint (head 4KB + tail 4KB SHA-256).
+    // Stage 2: Partial fingerprint (head 4KB + tail 4KB SHA-256; single-pass for <= 8KB).
     // ------------------------------------------------------------------
     let stage1_total = stage1_candidates.len() as u64;
-    on_progress(DuplicateScanProgress {
-        phase: DuplicateScanPhase::PartialHashing,
-        scanned_files,
-        candidate_files: stage1_total,
-        matched_groups: 0,
-        skipped_count,
-        current_path: String::new(),
-    });
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb(DuplicateScanProgress {
+            phase: DuplicateScanPhase::PartialHashing,
+            scanned_files,
+            candidate_files: stage1_total,
+            matched_groups: 0,
+            skipped_count,
+            current_path: String::new(),
+        });
+    }
 
-    let skipped_atomic = AtomicU64::new(skipped_count);
-    let progress_gate = Mutex::new(Instant::now());
-    let progress_cb = Mutex::new(&mut on_progress);
-
-    let partial_results: Vec<Option<([u8; 32], CandidateFile)>> = stage1_candidates
+    let partial_results: Vec<Option<(PartialHashOutcome, CandidateFile)>> = stage1_candidates
         .into_par_iter()
         .map(|cand| {
             if cancel_flag.load(Ordering::Relaxed) {
                 return None;
             }
             match compute_partial_hash(&cand.fs_path, cand.size_bytes) {
-                Ok(digest) => {
+                Ok(outcome) => {
                     if let Ok(mut last) = progress_gate.try_lock() {
                         if last.elapsed().as_millis() as u64 >= PROGRESS_THROTTLE_MS {
                             *last = Instant::now();
@@ -586,7 +702,7 @@ where
                             }
                         }
                     }
-                    Some((digest, cand))
+                    Some((outcome, cand))
                 }
                 Err(_) => {
                     skipped_atomic.fetch_add(1, Ordering::Relaxed);
@@ -606,15 +722,16 @@ where
         ));
     }
 
-    let mut partial_buckets: HashMap<(u64, [u8; 32]), Vec<CandidateFile>> = HashMap::new();
-    for (digest, cand) in partial_results.into_iter().flatten() {
+    type PartialBucketMap = HashMap<(u64, [u8; 32]), Vec<(Option<String>, CandidateFile)>>;
+    let mut partial_buckets: PartialBucketMap = HashMap::new();
+    for (outcome, cand) in partial_results.into_iter().flatten() {
         partial_buckets
-            .entry((cand.size_bytes, digest))
+            .entry((cand.size_bytes, outcome.partial))
             .or_default()
-            .push(cand);
+            .push((outcome.full_hex, cand));
     }
 
-    let mut stage2_candidates: Vec<CandidateFile> = Vec::new();
+    let mut stage2_candidates: Vec<(Option<String>, CandidateFile)> = Vec::new();
     for (_key, bucket) in partial_buckets {
         if bucket.len() >= 2 {
             stage2_candidates.extend(bucket);
@@ -622,7 +739,7 @@ where
     }
 
     // ------------------------------------------------------------------
-    // Stage 3: Full-file streaming SHA-256 verification.
+    // Stage 3: Full-file streaming SHA-256 verification (reuses single-pass small-file digests).
     // ------------------------------------------------------------------
     let stage2_total = stage2_candidates.len() as u64;
     if let Ok(mut cb) = progress_cb.lock() {
@@ -638,9 +755,12 @@ where
 
     let full_results: Vec<Option<(String, CandidateFile)>> = stage2_candidates
         .into_par_iter()
-        .map(|cand| {
+        .map(|(precomputed_hash, cand)| {
             if cancel_flag.load(Ordering::Relaxed) {
                 return None;
+            }
+            if let Some(full_hash) = precomputed_hash {
+                return Some((full_hash, cand));
             }
             match compute_full_sha256(&cand.fs_path, Some(cancel_flag)) {
                 Ok(Some(full_hash)) => {

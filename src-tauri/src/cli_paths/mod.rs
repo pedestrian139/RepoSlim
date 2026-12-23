@@ -266,14 +266,78 @@ pub(crate) fn normalize_clean_win_path(raw: &str) -> String {
         if rest.is_empty() {
             return format!(r"{drive}:\");
         }
-        // Collapse repeated backslashes inside the tail
-        let segs: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
+        // Collapse repeated backslashes as well as `.` / `..` segments inside the tail.
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        if stack.is_empty() {
             return format!(r"{drive}:\");
         }
-        return format!(r"{drive}:\{}", segs.join(r"\"));
+        return format!(r"{drive}:\{}", stack.join(r"\"));
     }
-    trimmed.trim_end_matches('\\').to_string()
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let Some(host) = parts.next() else {
+            return r"\\".to_string();
+        };
+        let Some(share) = parts.next() else {
+            return format!(r"\\{host}");
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in parts {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        return if stack.is_empty() {
+            format!(r"\\{host}\{share}")
+        } else {
+            format!(r"\\{host}\{share}\{}", stack.join(r"\"))
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('\\') {
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        return if stack.is_empty() {
+            r"\".to_string()
+        } else {
+            format!(r"\{}", stack.join(r"\"))
+        };
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(stack.last(), Some(&"..") | None) {
+                    stack.push("..");
+                } else {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join(r"\")
 }
 
 fn join_win_path(base: &str, sub: &str) -> String {
@@ -649,113 +713,8 @@ pub fn measure_cli_path_sizes(
     Ok(results)
 }
 
-#[cfg(windows)]
 pub(crate) fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-        WIN32_FIND_DATAW,
-    };
-
-    struct FindGuard(HANDLE);
-    impl Drop for FindGuard {
-        fn drop(&mut self) {
-            if self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    FindClose(self.0);
-                }
-            }
-        }
-    }
-
-    let mut stack = vec![to_fs_path(root)];
-    let mut total_bytes: u64 = 0;
-    let mut total_files: u64 = 0;
-
-    while let Some(dir) = stack.pop() {
-        let mut pattern = dir.as_os_str().to_os_string();
-        if !dir.to_string_lossy().ends_with('\\') {
-            pattern.push(r"\");
-        }
-        pattern.push("*");
-        let wide: Vec<u16> = OsStr::new(&pattern)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-        let handle = unsafe {
-            FindFirstFileExW(
-                wide.as_ptr(),
-                FindExInfoBasic,
-                (&mut data as *mut WIN32_FIND_DATAW).cast(),
-                FindExSearchNameMatch,
-                std::ptr::null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            continue;
-        }
-        let _guard = FindGuard(handle);
-
-        loop {
-            let name_len = data
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(data.cFileName.len());
-            let name = String::from_utf16_lossy(&data.cFileName[..name_len]);
-            if name != "." && name != ".." {
-                let attrs = data.dwFileAttributes;
-                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        stack.push(dir.join(&name));
-                    } else {
-                        let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                        total_bytes = total_bytes.saturating_add(size);
-                        total_files = total_files.saturating_add(1);
-                    }
-                }
-            }
-            let more = unsafe { FindNextFileW(handle, &mut data) };
-            if more == 0 {
-                break;
-            }
-        }
-    }
-    (total_bytes, total_files)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn measure_dir_no_follow(root: &Path) -> (u64, u64) {
-    let mut stack = vec![root.to_path_buf()];
-    let mut total_bytes: u64 = 0;
-    let mut total_files: u64 = 0;
-
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if meta.is_file() {
-                total_bytes = total_bytes.saturating_add(meta.len());
-                total_files = total_files.saturating_add(1);
-            }
-        }
-    }
-    (total_bytes, total_files)
+    crate::rules::path_norm::measure_dir_tree_no_follow(root)
 }
 
 /// Computes full validation + transparent Diff preview for batch or single-tool edits.

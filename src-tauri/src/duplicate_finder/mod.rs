@@ -157,31 +157,86 @@ pub(crate) fn comparable_path_key(path: &Path) -> String {
     crate::migrator::normalize_comparable_path(path)
 }
 
-/// Reuses C1–C7 system/sensitive/self-data forbidden-path checks.
-pub(crate) fn is_forbidden_path(path: &Path, app_data_dir: Option<&Path>) -> bool {
-    if crate::rules::is_blacklisted(path)
-        || crate::migrator::preflight::is_protected_system_path(path)
-    {
+/// Precomputed forbidden-path context avoiding per-file `current_exe()` and env var syscalls.
+pub(crate) struct ForbiddenContext {
+    home_dir: Option<std::path::PathBuf>,
+    app_data_key: Option<String>,
+    exe_dir_key: Option<String>,
+}
+
+fn key_is_same_or_descendant(cand_key: &str, anc_key: &str) -> bool {
+    if cand_key == anc_key {
         return true;
     }
+    let sep = if cfg!(windows)
+        || anc_key.as_bytes().get(1) == Some(&b':')
+        || anc_key.starts_with(r"\\")
+    {
+        '\\'
+    } else {
+        '/'
+    };
+    if anc_key.ends_with(sep) {
+        cand_key.starts_with(anc_key)
+    } else {
+        cand_key.starts_with(anc_key) && cand_key.as_bytes().get(anc_key.len()) == Some(&(sep as u8))
+    }
+}
 
-    if let Some(dir) = app_data_dir {
-        if !dir.as_os_str().is_empty() && crate::migrator::path_is_same_or_descendant(path, dir) {
+impl ForbiddenContext {
+    pub(crate) fn new(app_data_dir: Option<&Path>) -> Self {
+        let home_dir = crate::rules::user_home_dir();
+        let app_data_key = app_data_dir
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| comparable_path_key(&crate::rules::to_fs_path(d)));
+        let exe_dir_key = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| comparable_path_key(&crate::rules::to_fs_path(&d)));
+        Self {
+            home_dir,
+            app_data_key,
+            exe_dir_key,
+        }
+    }
+
+    pub(crate) fn is_forbidden_dir(&self, path: &Path) -> bool {
+        if crate::rules::is_blacklisted_with_home(path, self.home_dir.as_deref())
+            || crate::migrator::preflight::is_protected_system_path(path)
+        {
             return true;
         }
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            if !exe_dir.as_os_str().is_empty()
-                && crate::migrator::path_is_same_or_descendant(path, exe_dir)
-            {
-                return true;
+        if self.app_data_key.is_some() || self.exe_dir_key.is_some() {
+            let cand_key = comparable_path_key(path);
+            if let Some(ref ad) = self.app_data_key {
+                if key_is_same_or_descendant(&cand_key, ad) {
+                    return true;
+                }
+            }
+            if let Some(ref ed) = self.exe_dir_key {
+                if key_is_same_or_descendant(&cand_key, ed) {
+                    return true;
+                }
             }
         }
+        false
     }
 
-    false
+    pub(crate) fn is_forbidden_file_name(name: &std::ffi::OsStr) -> bool {
+        let Some(s) = name.to_str() else {
+            return false;
+        };
+        let trimmed = s.trim_end_matches(['.', ' ']);
+        trimmed.eq_ignore_ascii_case(".git")
+            || trimmed.eq_ignore_ascii_case(".env")
+            || trimmed.eq_ignore_ascii_case(".ssh")
+    }
+}
+
+/// Reuses C1–C7 system/sensitive/self-data forbidden-path checks.
+pub(crate) fn is_forbidden_path(path: &Path, app_data_dir: Option<&Path>) -> bool {
+    ForbiddenContext::new(app_data_dir).is_forbidden_dir(path)
 }
 
 /// Allows scanning from a drive root (`C:\`, `D:\`), filesystem root (`/`), or exact user home

@@ -966,11 +966,8 @@ mod engine {
 mod win_api {
     use std::collections::BTreeSet;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
-
-    use rayon::prelude::*;
 
     pub struct RecycleBinStatus {
         pub available: bool,
@@ -980,11 +977,7 @@ mod win_api {
     }
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-        GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -1011,111 +1004,9 @@ mod win_api {
         }
     }
 
-    struct FindHandleGuard(HANDLE);
-
-    impl Drop for FindHandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    FindClose(self.0);
-                }
-            }
-        }
-    }
-
-    /// Ultra-fast parallel NTFS directory tree measurement using `FindFirstFileExW`
-    /// with `FindExInfoBasic` (skip 8.3 names) and `FIND_FIRST_EX_LARGE_FETCH` (64 KiB buffer).
-    /// Performs zero UTF-16 decoding, zero heap path allocation, and zero extra syscalls per file.
+    /// Delegates to the shared parallel `FindFirstFileExW` walker in `rules::path_norm`.
     pub fn measure_tree_fast_win(root_fs: &Path, max_mtime_ft: Option<u64>) -> (u64, u64) {
-        let mut root_w: Vec<u16> = root_fs.as_os_str().encode_wide().collect();
-        while root_w.last() == Some(&(b'\\' as u16)) {
-            root_w.pop();
-        }
-        if root_w.is_empty() {
-            return (0, 0);
-        }
-        measure_dir_utf16(&root_w, max_mtime_ft)
-    }
-
-    fn measure_dir_utf16(dir_w: &[u16], max_mtime_ft: Option<u64>) -> (u64, u64) {
-        let mut pattern = Vec::with_capacity(dir_w.len() + 3);
-        pattern.extend_from_slice(dir_w);
-        pattern.push(b'\\' as u16);
-        pattern.push(b'*' as u16);
-        pattern.push(0);
-
-        let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
-        let handle = unsafe {
-            FindFirstFileExW(
-                pattern.as_ptr(),
-                FindExInfoBasic,
-                (&mut data as *mut WIN32_FIND_DATAW).cast(),
-                FindExSearchNameMatch,
-                null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return (0, 0);
-        }
-        let _guard = FindHandleGuard(handle);
-
-        let mut local_bytes = 0u64;
-        let mut local_files = 0u64;
-        let mut subdirs: Vec<Vec<u16>> = Vec::new();
-
-        loop {
-            let attrs = data.dwFileAttributes;
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    let c = &data.cFileName;
-                    let is_dot = c[0] == b'.' as u16
-                        && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
-                    if !is_dot {
-                        let name_len = c.iter().position(|&ch| ch == 0).unwrap_or(c.len());
-                        let mut child = Vec::with_capacity(dir_w.len() + 1 + name_len);
-                        child.extend_from_slice(dir_w);
-                        child.push(b'\\' as u16);
-                        child.extend_from_slice(&c[..name_len]);
-                        subdirs.push(child);
-                    }
-                } else {
-                    let eligible = match max_mtime_ft {
-                        Some(cutoff_ft) => {
-                            let mtime_ft = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
-                                | u64::from(data.ftLastWriteTime.dwLowDateTime);
-                            mtime_ft > 0 && mtime_ft <= cutoff_ft
-                        }
-                        None => true,
-                    };
-                    if eligible {
-                        let size = (u64::from(data.nFileSizeHigh) << 32)
-                            | u64::from(data.nFileSizeLow);
-                        local_bytes = local_bytes.saturating_add(size);
-                        local_files += 1;
-                    }
-                }
-            }
-
-            if unsafe { FindNextFileW(handle, &mut data) } == 0 {
-                break;
-            }
-        }
-
-        if subdirs.is_empty() {
-            return (local_bytes, local_files);
-        }
-
-        let (sub_bytes, sub_files) = if subdirs.len() > 1 {
-            subdirs
-                .into_par_iter()
-                .map(|sub| measure_dir_utf16(&sub, max_mtime_ft))
-                .reduce(|| (0, 0), |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1 + f2))
-        } else {
-            measure_dir_utf16(&subdirs[0], max_mtime_ft)
-        };
-
-        (local_bytes.saturating_add(sub_bytes), local_files + sub_files)
+        crate::rules::path_norm::measure_dir_tree_fast_win_mtime(root_fs, max_mtime_ft)
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {

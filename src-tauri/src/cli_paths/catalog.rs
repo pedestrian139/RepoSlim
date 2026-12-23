@@ -608,14 +608,16 @@ fn dir_has_entries(path: &Path) -> bool {
 }
 
 /// Returns true if `path` itself or any existing ancestor is a symlink / NTFS junction / reparse point.
+/// Fails closed (returns `true`) if inspecting the path chain fails with a non-NotFound I/O error.
 pub fn is_junction_or_reparse_path(path: &Path) -> bool {
     let fs_path = to_fs_path(path);
-    if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-        if is_symlink_or_reparse(&meta) {
-            return true;
-        }
+    match fs::symlink_metadata(&fs_path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => return true,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
     }
-    has_reparse_ancestor(path).unwrap_or(false)
+    has_reparse_ancestor(path).unwrap_or(true)
 }
 
 /// Scans `PATH` directories in-process (zero external commands) to build a lowercase executable set.

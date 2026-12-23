@@ -132,7 +132,7 @@ pub fn scan_directory(root: &Path) -> Result<ScanResult, ScanError> {
 
 /// Measures total regular-file bytes inside `dir`, strictly skipping symlinks and reparse points.
 pub fn measure_directory_size(dir: &Path) -> u64 {
-    measure_dir_fs(&to_fs_path(dir)).size_bytes
+    crate::rules::path_norm::measure_dir_tree_no_follow(dir).0
 }
 
 /// Strips trailing path separators (preserving drive/filesystem roots like `C:\` and `/`)

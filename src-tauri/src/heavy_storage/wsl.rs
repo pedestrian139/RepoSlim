@@ -86,7 +86,11 @@ pub fn quote_wsl_arg(raw: &str) -> String {
         .collect();
     cleaned = cleaned.trim().to_string();
 
-    while cleaned.len() > 3 && cleaned.ends_with('\\') {
+    let is_win_drive_root = |s: &str| {
+        let b = s.as_bytes();
+        b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    while cleaned.ends_with('\\') && !is_win_drive_root(&cleaned) {
         cleaned.pop();
     }
     if cleaned.is_empty() {

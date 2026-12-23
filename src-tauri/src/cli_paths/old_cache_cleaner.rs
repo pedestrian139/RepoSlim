@@ -633,9 +633,10 @@ mod tests {
         let old_str = old_cache.to_string_lossy().to_string();
         let child_str = old_cache.join("sub").to_string_lossy().to_string();
         let parent_str = home.join(".conda").to_string_lossy().to_string();
+        let traversal_str = home.join(".conda").join("other").join("..").join("pkgs").to_string_lossy().to_string();
 
         let spec = find_tool_spec("conda").unwrap();
-        for target in [&old_str, &child_str, &parent_str] {
+        for target in [&old_str, &child_str, &parent_str, &traversal_str] {
             let entry = make_ledger_entry("conda", "CONDA_PKGS_DIRS", target);
             let err = validate_old_cache_target_with(
                 spec,

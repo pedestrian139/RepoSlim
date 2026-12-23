@@ -34,7 +34,8 @@ pub enum PortableDownloadEvent {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    cleanup_stale_old_files, detect_windows_install_mode, nsis_installer_dir_arg,
+    cleanup_stale_old_files, cleanup_stale_old_files_for_exe, detect_windows_install_mode,
+    nsis_installer_dir_arg,
 };
 
 #[tauri::command]
@@ -106,7 +107,7 @@ mod windows_impl {
     use semver::Version;
     use serde::Deserialize;
     use std::ffi::{OsStr, OsString};
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -135,14 +136,7 @@ mod windows_impl {
     }
 
     pub(super) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-        let raw = path.to_string_lossy();
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{rest}"))
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
-        }
+        crate::rules::strip_verbatim_prefix(path)
     }
 
     fn normalize_dir_for_compare(path: &Path) -> String {
@@ -526,10 +520,9 @@ mod windows_impl {
             .verify(data, &signature, true)
             .map_err(|err| format!("minisign signature verification failed: {err}"))?;
 
-        if let (Some(signed_ver), Some(expected_ver)) = (
-            extract_signed_version(signature.trusted_comment()),
-            expected_version,
-        ) {
+        if let Some(expected_ver) = expected_version {
+            let signed_ver = extract_signed_version(signature.trusted_comment())
+                .ok_or_else(|| "minisign signature missing trusted version metadata".to_string())?;
             let matches = match (
                 Version::parse(signed_ver.trim().trim_start_matches('v')),
                 Version::parse(expected_ver.trim().trim_start_matches('v')),
@@ -650,6 +643,15 @@ mod windows_impl {
         let info = detect_windows_install_mode()?;
         ensure_portable_writable(&info)?;
 
+        let current_version = app.package_info().version.clone();
+        let remote_version = Version::parse(update.version.trim().trim_start_matches('v'))
+            .map_err(|err| format!("invalid updater version '{}': {err}", update.version))?;
+        if remote_version <= current_version {
+            return Err(format!(
+                "拒绝降级或同版本覆盖安装：目标版本 {remote_version} <= 当前版本 {current_version}"
+            ));
+        }
+
         let download_url = validate_https_url(&update.url, "便携版更新包")?;
         if update.signature.trim().is_empty() {
             return Err("minisign signature missing: 更新包缺少签名信息，已中止安装。".to_string());
@@ -682,7 +684,11 @@ mod windows_impl {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
 
-        let mut file = match File::create(&tmp_path) {
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
             Ok(f) => f,
             Err(err) => {
                 return Err(format!(
@@ -742,7 +748,15 @@ mod windows_impl {
         Ok(())
     }
 
-    pub(super) fn cleanup_stale_old_files_in_dir(dir: &Path) -> (usize, usize) {
+    pub(super) fn cleanup_stale_old_files_in_dir(
+        dir: &Path,
+        expected_exe_name: &str,
+    ) -> (usize, usize) {
+        let trimmed_exe = expected_exe_name.trim();
+        if trimmed_exe.is_empty() {
+            return (0, 0);
+        }
+        let expected_old = format!("{trimmed_exe}.old").to_ascii_lowercase();
         let Ok(entries) = fs::read_dir(dir) else {
             return (0, 0);
         };
@@ -754,14 +768,14 @@ mod windows_impl {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
+            if crate::rules::is_symlink_or_reparse(&meta) || !meta.is_file() {
                 continue;
             }
-            let is_old = path
+            let is_expected_old = path
                 .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".old"))
+                .map(|n| n.to_string_lossy().to_ascii_lowercase() == expected_old)
                 .unwrap_or(false);
-            if !is_old {
+            if !is_expected_old {
                 continue;
             }
             match fs::remove_file(&path) {
@@ -773,6 +787,10 @@ mod windows_impl {
         (removed, failed)
     }
 
+    pub fn cleanup_stale_old_files_for_exe(dir: &Path, expected_exe_name: &str) -> (usize, usize) {
+        cleanup_stale_old_files_in_dir(dir, expected_exe_name)
+    }
+
     pub fn cleanup_stale_old_files() {
         let Ok(current_exe) = std::env::current_exe() else {
             return;
@@ -781,12 +799,18 @@ mod windows_impl {
         let Some(exe_dir) = clean_exe.parent().map(Path::to_path_buf) else {
             return;
         };
+        let Some(exe_name) = clean_exe
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
 
-        let (_, remaining) = cleanup_stale_old_files_in_dir(&exe_dir);
+        let (_, remaining) = cleanup_stale_old_files_in_dir(&exe_dir, &exe_name);
         if remaining > 0 {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
-                let _ = cleanup_stale_old_files_in_dir(&exe_dir);
+                let _ = cleanup_stale_old_files_in_dir(&exe_dir, &exe_name);
             });
         }
     }
@@ -997,11 +1021,11 @@ mod tests {
         fs::write(&keep_exe, b"current").unwrap();
         fs::create_dir(&old_subdir).unwrap();
 
-        let (removed, failed) = cleanup_stale_old_files_in_dir(dir.path());
-        assert_eq!(removed, 2);
+        let (removed, failed) = cleanup_stale_old_files_in_dir(dir.path(), "RepoSlim.exe");
+        assert_eq!(removed, 1);
         assert_eq!(failed, 0);
         assert!(!old_exe.exists());
-        assert!(!old_upper.exists());
+        assert!(old_upper.exists(), "unrelated .OLD file must never be deleted");
         assert!(keep_exe.exists());
         assert!(old_subdir.is_dir());
     }

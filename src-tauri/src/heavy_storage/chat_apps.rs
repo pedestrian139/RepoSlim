@@ -78,7 +78,7 @@ fn resolve_folder_with_optional_child(raw: &str, child_name: &str) -> Option<Pat
         return Some(base);
     }
     let nested = base.join(child_name);
-    if nested.is_dir() {
+    if dir_exists_no_follow(&nested) {
         Some(nested)
     } else {
         Some(base)

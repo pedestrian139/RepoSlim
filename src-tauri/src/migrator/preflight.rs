@@ -7,6 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::migrator::{
@@ -14,6 +15,7 @@ use crate::migrator::{
     strip_nt_and_verbatim_prefix, strip_nt_and_verbatim_prefix_str, MigrationOptions,
     MigrationRequest, BACKUP_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
+use crate::rules::path_norm::entry_symlink_metadata;
 use crate::rules::{is_symlink_or_reparse, to_fs_path};
 
 /// Windows `FILE_ATTRIBUTE_SPARSE_FILE` (`0x00000200`).
@@ -440,39 +442,99 @@ pub(crate) fn scan_source_tree_readonly(
     (files, bytes)
 }
 
-/// Scans `root_fs` without following links; when `defer_permission_denied` is true, records the
-/// first `PermissionDenied` (`os error 5`) path instead of emitting a hard `InspectionError`.
-pub(crate) fn scan_source_tree_readonly_with_elevation(
-    root_fs: &Path,
-    defer_permission_denied: bool,
-    issues: &mut Vec<PreflightIssue>,
-) -> (u64, u64, Option<String>) {
-    let mut stack = vec![root_fs.to_path_buf()];
-    let mut file_count = 0u64;
-    let mut total_bytes = 0u64;
-    let mut first_restricted: Option<String> = None;
+#[derive(Default)]
+struct TreeScanAcc {
+    file_count: u64,
+    total_bytes: u64,
+    first_restricted: Option<String>,
+    nested_reparse_total: usize,
+    nested_reparse_samples: Vec<String>,
+    cloud_total: usize,
+    cloud_samples: Vec<String>,
+    sparse_total: usize,
+    sparse_samples: Vec<String>,
+    issues: Vec<PreflightIssue>,
+}
 
-    let mut nested_reparse_total = 0usize;
-    let mut nested_reparse_samples: Vec<String> = Vec::new();
-    let mut cloud_total = 0usize;
-    let mut cloud_samples: Vec<String> = Vec::new();
-    let mut sparse_total = 0usize;
-    let mut sparse_samples: Vec<String> = Vec::new();
+impl TreeScanAcc {
+    fn merge(mut self, mut other: Self) -> Self {
+        self.file_count = self.file_count.saturating_add(other.file_count);
+        self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
+        if self.first_restricted.is_none() {
+            self.first_restricted = other.first_restricted;
+        }
+        self.nested_reparse_total += other.nested_reparse_total;
+        for s in other.nested_reparse_samples {
+            if self.nested_reparse_samples.len() < 3 {
+                self.nested_reparse_samples.push(s);
+            }
+        }
+        self.cloud_total += other.cloud_total;
+        for s in other.cloud_samples {
+            if self.cloud_samples.len() < 3 {
+                self.cloud_samples.push(s);
+            }
+        }
+        self.sparse_total += other.sparse_total;
+        for s in other.sparse_samples {
+            if self.sparse_samples.len() < 3 {
+                self.sparse_samples.push(s);
+            }
+        }
+        self.issues.append(&mut other.issues);
+        self
+    }
+}
 
-    while let Some(dir) = stack.pop() {
-        let dir_display = clean_display_path(&dir);
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
+const MAX_PREFLIGHT_SCAN_DEPTH: usize = 256;
+
+fn scan_subtree_par(dir: &Path, defer_permission_denied: bool, depth: usize) -> TreeScanAcc {
+    let mut acc = TreeScanAcc::default();
+    if depth >= MAX_PREFLIGHT_SCAN_DEPTH {
+        let dir_display = clean_display_path(dir);
+        acc.issues.push(PreflightIssue {
+            code: PreflightErrorCode::InspectionError,
+            path: Some(dir_display.clone()),
+            message: format!("源目录嵌套层级超过安全上限（{MAX_PREFLIGHT_SCAN_DEPTH} 层）：{dir_display}"),
+        });
+        return acc;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
+            acc.first_restricted = Some(clean_display_path(dir));
+            return acc;
+        }
+        Err(err) => {
+            let dir_display = clean_display_path(dir);
+            acc.issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(dir_display.clone()),
+                message: format!(
+                    "读取目录失败（{dir_display}）：{}",
+                    format_io_error_cn(&err)
+                ),
+            });
+            return acc;
+        }
+    };
+
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
             Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
-                first_restricted.get_or_insert(dir_display);
+                acc.first_restricted
+                    .get_or_insert_with(|| clean_display_path(dir));
                 continue;
             }
             Err(err) => {
-                issues.push(PreflightIssue {
+                let dir_display = clean_display_path(dir);
+                acc.issues.push(PreflightIssue {
                     code: PreflightErrorCode::InspectionError,
                     path: Some(dir_display.clone()),
                     message: format!(
-                        "读取目录失败（{dir_display}）：{}",
+                        "读取目录项失败（{dir_display}）：{}",
                         format_io_error_cn(&err)
                     ),
                 });
@@ -480,121 +542,129 @@ pub(crate) fn scan_source_tree_readonly_with_elevation(
             }
         };
 
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
-                    first_restricted.get_or_insert_with(|| dir_display.clone());
-                    continue;
-                }
-                Err(err) => {
-                    issues.push(PreflightIssue {
-                        code: PreflightErrorCode::InspectionError,
-                        path: Some(dir_display.clone()),
-                        message: format!(
-                            "读取目录项失败（{dir_display}）：{}",
-                            format_io_error_cn(&err)
-                        ),
-                    });
-                    continue;
-                }
-            };
+        // Zero-extra-syscall on Windows via cached WIN32_FIND_DATAW (never follows symlinks).
+        let meta = match entry_symlink_metadata(&entry) {
+            Ok(m) => m,
+            Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
+                let child_display = clean_display_path(&entry.path());
+                acc.first_restricted.get_or_insert(child_display);
+                continue;
+            }
+            Err(err) => {
+                let child_display = clean_display_path(&entry.path());
+                acc.issues.push(PreflightIssue {
+                    code: PreflightErrorCode::InspectionError,
+                    path: Some(child_display.clone()),
+                    message: format!(
+                        "检查路径失败（{child_display}）：{}",
+                        format_io_error_cn(&err)
+                    ),
+                });
+                continue;
+            }
+        };
 
-            let child_fs = to_fs_path(&entry.path());
-            let child_display = clean_display_path(&child_fs);
-            let meta = match fs::symlink_metadata(&child_fs) {
-                Ok(m) => m,
-                Err(err) if defer_permission_denied && is_permission_denied_io_error(&err) => {
-                    first_restricted.get_or_insert(child_display);
-                    continue;
-                }
-                Err(err) => {
-                    issues.push(PreflightIssue {
-                        code: PreflightErrorCode::InspectionError,
-                        path: Some(child_display.clone()),
-                        message: format!(
-                            "检查路径失败（{child_display}）：{}",
-                            format_io_error_cn(&err)
-                        ),
-                    });
-                    continue;
-                }
-            };
+        if is_symlink_or_reparse(&meta) {
+            acc.nested_reparse_total += 1;
+            if acc.nested_reparse_samples.len() < 3 {
+                acc.nested_reparse_samples
+                    .push(clean_display_path(&entry.path()));
+            }
+            continue;
+        }
 
-            if is_symlink_or_reparse(&meta) {
-                nested_reparse_total += 1;
-                if nested_reparse_samples.len() < 3 {
-                    nested_reparse_samples.push(child_display);
+        if metadata_is_cloud_placeholder(&meta) {
+            acc.cloud_total += 1;
+            if acc.cloud_samples.len() < 3 {
+                acc.cloud_samples.push(clean_display_path(&entry.path()));
+            }
+            continue;
+        }
+
+        if meta.is_dir() {
+            subdirs.push(entry.path());
+        } else if meta.is_file() {
+            let child_path = entry.path();
+            if metadata_is_sparse_file(&meta) || is_virtual_disk_image_path(&child_path) {
+                acc.sparse_total += 1;
+                if acc.sparse_samples.len() < 3 {
+                    acc.sparse_samples.push(clean_display_path(&child_path));
                 }
                 continue;
             }
-
-            if metadata_is_cloud_placeholder(&meta) {
-                cloud_total += 1;
-                if cloud_samples.len() < 3 {
-                    cloud_samples.push(child_display);
-                }
-                continue;
-            }
-
-            if meta.is_dir() {
-                stack.push(child_fs);
-            } else if meta.is_file() {
-                if metadata_is_sparse_file(&meta) || is_virtual_disk_image_path(&child_fs) {
-                    sparse_total += 1;
-                    if sparse_samples.len() < 3 {
-                        sparse_samples.push(child_display);
-                    }
-                    continue;
-                }
-                file_count = file_count.saturating_add(1);
-                total_bytes = total_bytes.saturating_add(meta.len());
-            }
+            acc.file_count = acc.file_count.saturating_add(1);
+            acc.total_bytes = acc.total_bytes.saturating_add(meta.len());
         }
     }
 
-    if nested_reparse_total > 0 {
-        let message = if nested_reparse_total == 1 {
+    if !subdirs.is_empty() {
+        let sub_acc = if subdirs.len() == 1 {
+            scan_subtree_par(&subdirs[0], defer_permission_denied, depth + 1)
+        } else {
+            subdirs
+                .into_par_iter()
+                .map(|sub| scan_subtree_par(&sub, defer_permission_denied, depth + 1))
+                .reduce(TreeScanAcc::default, TreeScanAcc::merge)
+        };
+        acc = acc.merge(sub_acc);
+    }
+
+    acc
+}
+
+/// Scans `root_fs` without following links; when `defer_permission_denied` is true, records the
+/// first `PermissionDenied` (`os error 5`) path instead of emitting a hard `InspectionError`.
+pub(crate) fn scan_source_tree_readonly_with_elevation(
+    root_fs: &Path,
+    defer_permission_denied: bool,
+    issues: &mut Vec<PreflightIssue>,
+) -> (u64, u64, Option<String>) {
+    let acc = scan_subtree_par(root_fs, defer_permission_denied, 0);
+    issues.extend(acc.issues);
+
+    if acc.nested_reparse_total > 0 {
+        let message = if acc.nested_reparse_total == 1 {
             format!(
                 "检测到源目录内部包含符号链接或目录联接（{}），为避免跨盘搬家损坏链接或波及外部目录，暂不支持直接迁移",
-                nested_reparse_samples[0]
+                acc.nested_reparse_samples[0]
             )
         } else {
             format!(
-                "检测到源目录内部包含 {nested_reparse_total} 个符号链接或目录联接（{}），为避免跨盘搬家损坏链接或波及外部目录，暂不支持直接迁移",
-                format_sample_summary(&nested_reparse_samples, nested_reparse_total)
+                "检测到源目录内部包含 {} 个符号链接或目录联接（{}），为避免跨盘搬家损坏链接或波及外部目录，暂不支持直接迁移",
+                acc.nested_reparse_total,
+                format_sample_summary(&acc.nested_reparse_samples, acc.nested_reparse_total)
             )
         };
         issues.push(PreflightIssue {
             code: PreflightErrorCode::NestedReparsePoint,
-            path: nested_reparse_samples.first().cloned(),
+            path: acc.nested_reparse_samples.first().cloned(),
             message,
         });
     }
 
-    if cloud_total > 0 {
+    if acc.cloud_total > 0 {
         issues.push(PreflightIssue {
             code: PreflightErrorCode::CloudPlaceholderDetected,
-            path: cloud_samples.first().cloned(),
+            path: acc.cloud_samples.first().cloned(),
             message: format!(
                 "检测到源目录内部包含云端按需占位文件/目录（{}），请先下载到本地完整保留后再迁移",
-                format_sample_summary(&cloud_samples, cloud_total)
+                format_sample_summary(&acc.cloud_samples, acc.cloud_total)
             ),
         });
     }
 
-    if sparse_total > 0 {
+    if acc.sparse_total > 0 {
         issues.push(PreflightIssue {
             code: PreflightErrorCode::SparseOrVirtualDiskDetected,
-            path: sparse_samples.first().cloned(),
+            path: acc.sparse_samples.first().cloned(),
             message: format!(
                 "检测到稀疏文件或虚拟磁盘镜像（{}），直接搬家可能导致体积膨胀撑爆目标盘，请改用 WSL / Docker / 虚拟机官方迁移方式",
-                format_sample_summary(&sparse_samples, sparse_total)
+                format_sample_summary(&acc.sparse_samples, acc.sparse_total)
             ),
         });
     }
 
-    (file_count, total_bytes, first_restricted)
+    (acc.file_count, acc.total_bytes, acc.first_restricted)
 }
 
 fn metadata_is_cloud_placeholder(meta: &fs::Metadata) -> bool {
@@ -680,11 +750,12 @@ fn check_protected_path(
 }
 
 /// Returns `true` if any existing ancestor directory of `path` is a symlink, junction, or reparse point.
+/// Fails closed (returns `true`) if inspecting an ancestor fails with a non-NotFound I/O error.
 pub(crate) fn has_reparse_ancestor(path: &Path) -> bool {
-    find_reparse_ancestor(path).is_some()
+    !matches!(find_reparse_ancestor(path), Ok(None))
 }
 
-fn find_reparse_ancestor(path: &Path) -> Option<PathBuf> {
+fn find_reparse_ancestor(path: &Path) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
     let clean = strip_nt_and_verbatim_prefix(path);
     let mut current = clean.parent();
     while let Some(anc) = current {
@@ -698,32 +769,50 @@ fn find_reparse_ancestor(path: &Path) -> Option<PathBuf> {
             continue;
         }
         let anc_fs = to_fs_path(anc);
-        if let Ok(meta) = fs::symlink_metadata(&anc_fs) {
-            if is_symlink_or_reparse(&meta) {
-                return Some(anc.to_path_buf());
+        match fs::symlink_metadata(&anc_fs) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Ok(Some(anc.to_path_buf()));
+                }
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err((anc.to_path_buf(), err)),
         }
         current = anc.parent();
     }
-    None
+    Ok(None)
 }
 
 fn check_ancestor_reparse_points(path: &Path, role: &str, issues: &mut Vec<PreflightIssue>) {
-    if let Some(anc) = find_reparse_ancestor(path) {
-        let code = if role == "source" {
-            PreflightErrorCode::SourceIsReparsePoint
-        } else {
-            PreflightErrorCode::NestedReparsePoint
-        };
-        let role_cn = format_role_cn(role);
-        issues.push(PreflightIssue {
-            code,
-            path: Some(clean_display_path(&anc)),
-            message: format!(
-                "{role_cn}的上级目录包含符号链接或目录联接，禁止跨链接迁移：{}",
-                clean_display_path(&anc)
-            ),
-        });
+    let role_cn = format_role_cn(role);
+    match find_reparse_ancestor(path) {
+        Ok(Some(anc)) => {
+            let code = if role == "source" {
+                PreflightErrorCode::SourceIsReparsePoint
+            } else {
+                PreflightErrorCode::NestedReparsePoint
+            };
+            issues.push(PreflightIssue {
+                code,
+                path: Some(clean_display_path(&anc)),
+                message: format!(
+                    "{role_cn}的上级目录包含符号链接或目录联接，禁止跨链接迁移：{}",
+                    clean_display_path(&anc)
+                ),
+            });
+        }
+        Ok(None) => {}
+        Err((anc, err)) => {
+            let anc_display = clean_display_path(&anc);
+            issues.push(PreflightIssue {
+                code: PreflightErrorCode::InspectionError,
+                path: Some(anc_display.clone()),
+                message: format!(
+                    "无法校验{role_cn}上级目录是否为符号链接/目录联接（{anc_display}）：{}",
+                    format_io_error_cn(&err)
+                ),
+            });
+        }
     }
 }
 

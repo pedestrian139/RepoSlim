@@ -4,6 +4,8 @@
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 
+use rayon::prelude::*;
+
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
@@ -345,6 +347,217 @@ pub fn has_reparse_ancestor(path: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+const MAX_MEASURE_DEPTH: usize = 256;
+
+/// Ultra-fast parallel NTFS directory tree measurement using `FindFirstFileExW`
+/// with `FindExInfoBasic` (skip 8.3 names) and `FIND_FIRST_EX_LARGE_FETCH` (64 KiB buffer).
+/// Performs zero UTF-16 decoding, zero heap path allocation, and zero extra syscalls per file.
+#[cfg(windows)]
+pub fn measure_dir_tree_fast_win_mtime(root_fs: &Path, max_mtime_ft: Option<u64>) -> (u64, u64) {
+    use std::os::windows::ffi::OsStrExt;
+    let mut root_w: Vec<u16> = root_fs.as_os_str().encode_wide().collect();
+    while root_w.last() == Some(&(b'\\' as u16)) {
+        root_w.pop();
+    }
+    if root_w.is_empty() {
+        return (0, 0);
+    }
+    measure_dir_utf16(&root_w, max_mtime_ft, 0)
+}
+
+#[cfg(windows)]
+fn measure_dir_utf16(dir_w: &[u16], max_mtime_ft: Option<u64>, depth: usize) -> (u64, u64) {
+    if depth >= MAX_MEASURE_DEPTH {
+        return (0, 0);
+    }
+    use std::mem::zeroed;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    struct FindHandleGuard(HANDLE);
+    impl Drop for FindHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is a valid non-null find handle owned exclusively by this guard.
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    let mut pattern = Vec::with_capacity(dir_w.len() + 3);
+    pattern.extend_from_slice(dir_w);
+    pattern.push(b'\\' as u16);
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+
+    // SAFETY: `WIN32_FIND_DATAW` is a plain C struct where all-zero bytes is valid.
+    let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is valid writable storage.
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return (0, 0);
+    }
+    let guard = FindHandleGuard(handle);
+
+    let mut local_bytes = 0u64;
+    let mut local_files = 0u64;
+    let mut subdirs: Vec<Vec<u16>> = Vec::new();
+
+    loop {
+        let attrs = data.dwFileAttributes;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                let c = &data.cFileName;
+                let is_dot = c[0] == b'.' as u16
+                    && (c[1] == 0 || (c[1] == b'.' as u16 && c[2] == 0));
+                if !is_dot {
+                    let name_len = c.iter().position(|&ch| ch == 0).unwrap_or(c.len());
+                    let mut child = Vec::with_capacity(dir_w.len() + 1 + name_len);
+                    child.extend_from_slice(dir_w);
+                    child.push(b'\\' as u16);
+                    child.extend_from_slice(&c[..name_len]);
+                    subdirs.push(child);
+                }
+            } else {
+                let eligible = match max_mtime_ft {
+                    Some(cutoff_ft) => {
+                        let mtime_ft = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
+                            | u64::from(data.ftLastWriteTime.dwLowDateTime);
+                        mtime_ft > 0 && mtime_ft <= cutoff_ft
+                    }
+                    None => true,
+                };
+                if eligible {
+                    let size =
+                        (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+                    local_bytes = local_bytes.saturating_add(size);
+                    local_files = local_files.saturating_add(1);
+                }
+            }
+        }
+
+        // SAFETY: `handle` is still open and valid; `data` is valid writable storage.
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+
+    // Release OS find handle before recursing so deep/wide trees never accumulate open handles.
+    drop(guard);
+
+    if subdirs.is_empty() {
+        return (local_bytes, local_files);
+    }
+
+    let (sub_bytes, sub_files) = if subdirs.len() > 1 {
+        subdirs
+            .into_par_iter()
+            .map(|sub| measure_dir_utf16(&sub, max_mtime_ft, depth + 1))
+            .reduce(
+                || (0, 0),
+                |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+            )
+    } else {
+        measure_dir_utf16(&subdirs[0], max_mtime_ft, depth + 1)
+    };
+
+    (
+        local_bytes.saturating_add(sub_bytes),
+        local_files.saturating_add(sub_files),
+    )
+}
+
+#[cfg(not(windows))]
+fn measure_dir_unix_par(dir: &Path, depth: usize) -> (u64, u64) {
+    if depth >= MAX_MEASURE_DEPTH {
+        return (0, 0);
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut local_bytes = 0u64;
+    let mut local_files = 0u64;
+    let mut subdirs = Vec::new();
+
+    for entry in rd.flatten() {
+        let Ok(meta) = entry_symlink_metadata(&entry) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            subdirs.push(entry.path());
+        } else if meta.is_file() {
+            local_bytes = local_bytes.saturating_add(meta.len());
+            local_files = local_files.saturating_add(1);
+        }
+    }
+
+    if subdirs.is_empty() {
+        return (local_bytes, local_files);
+    }
+
+    let (sub_bytes, sub_files) = if subdirs.len() > 1 {
+        subdirs
+            .into_par_iter()
+            .map(|sub| measure_dir_unix_par(&sub, depth + 1))
+            .reduce(
+                || (0, 0),
+                |(b1, f1), (b2, f2)| (b1.saturating_add(b2), f1.saturating_add(f2)),
+            )
+    } else {
+        measure_dir_unix_par(&subdirs[0], depth + 1)
+    };
+
+    (
+        local_bytes.saturating_add(sub_bytes),
+        local_files.saturating_add(sub_files),
+    )
+}
+
+/// Measures `(total_bytes, total_files)` for a regular file or directory tree without
+/// following symbolic links or Windows reparse points/junctions.
+pub fn measure_dir_tree_no_follow(root: &Path) -> (u64, u64) {
+    let fs_root = to_fs_path(root);
+    let Ok(meta) = std::fs::symlink_metadata(&fs_root) else {
+        return (0, 0);
+    };
+    if is_symlink_or_reparse(&meta) {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 0);
+    }
+
+    #[cfg(windows)]
+    {
+        measure_dir_tree_fast_win_mtime(&fs_root, None)
+    }
+    #[cfg(not(windows))]
+    {
+        measure_dir_unix_par(&fs_root, 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +711,28 @@ mod tests {
         assert!(has_reparse_ancestor(&link_parent.join("Project").join("node_modules")).unwrap());
 
         let _ = std::fs::remove_dir(&link_parent);
+    }
+
+    #[test]
+    fn measure_dir_tree_no_follow_sums_nested_files_and_skips_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("huge.bin"), vec![1u8; 4096]).unwrap();
+
+        let real_sub = tmp.path().join("a").join("b");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::write(tmp.path().join("root.bin"), vec![2u8; 100]).unwrap();
+        std::fs::write(real_sub.join("nested.bin"), vec![3u8; 250]).unwrap();
+
+        let link_dir = tmp.path().join("ext_link");
+        #[cfg(windows)]
+        junction::create(outside.path(), &link_dir).unwrap();
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+
+        assert_eq!(measure_dir_tree_no_follow(tmp.path()), (350, 2));
+        assert_eq!(measure_dir_tree_no_follow(&link_dir), (0, 0));
+
+        let _ = std::fs::remove_dir(&link_dir);
     }
 }

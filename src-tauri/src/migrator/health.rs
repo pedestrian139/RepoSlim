@@ -127,32 +127,7 @@ fn measure_dir_readonly(root: &Path) -> Option<(u64, u64)> {
         return Some((root_meta.len(), 1));
     }
 
-    let mut stack = vec![root_fs];
-    let mut total_bytes = 0u64;
-    let mut total_files = 0u64;
-
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(entry_path);
-            } else {
-                total_bytes = total_bytes.saturating_add(meta.len());
-                total_files = total_files.saturating_add(1);
-            }
-        }
-    }
-
-    Some((total_bytes, total_files))
+    Some(crate::rules::path_norm::measure_dir_tree_no_follow(&root_fs))
 }
 
 #[cfg(windows)]
@@ -787,6 +762,23 @@ pub fn repair_relink_target_core(
     record_id: &str,
     new_target_path: &Path,
 ) -> Result<RecordHealthDiagnostic, MigratorError> {
+    repair_relink_target_core_with(
+        app_data_dir,
+        record_id,
+        new_target_path,
+        journal::upsert_migration_record,
+    )
+}
+
+fn repair_relink_target_core_with<F>(
+    app_data_dir: &Path,
+    record_id: &str,
+    new_target_path: &Path,
+    upsert_record: F,
+) -> Result<RecordHealthDiagnostic, MigratorError>
+where
+    F: FnOnce(&Path, MigrationRecord) -> Result<(), MigratorError>,
+{
     let _guard = GLOBAL_MIGRATION_LOCK.try_acquire()?;
     ensure_no_pending_journal(app_data_dir)?;
 
@@ -837,13 +829,28 @@ pub fn repair_relink_target_core(
         if other.id == record.id {
             continue;
         }
-        if equivalent_paths(new_target_path, Path::new(&other.source_path))
-            || equivalent_paths(new_target_path, Path::new(&other.target_path))
+        let other_src = Path::new(&other.source_path);
+        let other_dst = Path::new(&other.target_path);
+        if equivalent_paths(new_target_path, other_src)
+            || equivalent_paths(new_target_path, other_dst)
         {
             return Err(MigratorError::RestoreFailed {
                 stage: "relink_target".to_string(),
                 reason: format!(
                     "新目标目录已被其他已迁移记录「{}」占用，禁止重复绑定。",
+                    other.app_name
+                ),
+            });
+        }
+        if path_is_same_or_descendant(new_target_path, other_src)
+            || path_is_same_or_descendant(other_src, new_target_path)
+            || path_is_same_or_descendant(new_target_path, other_dst)
+            || path_is_same_or_descendant(other_dst, new_target_path)
+        {
+            return Err(MigratorError::RestoreFailed {
+                stage: "relink_target".to_string(),
+                reason: format!(
+                    "新目标目录与其他已迁移记录「{}」存在父子嵌套关系，禁止套娃绑定。",
                     other.app_name
                 ),
             });
@@ -898,17 +905,32 @@ pub fn repair_relink_target_core(
         };
 
         if let Err(err) = create_junction(new_target_path, &source) {
-            if let Some(prev) = old_target {
-                let _ = create_junction(&prev, &source);
+            if let Some(prev) = old_target.as_deref() {
+                let _ = create_junction(prev, &source);
             }
             return Err(map_junction_permission_error(err, "创建新 NTFS 目录联接"));
         }
 
-        if !is_valid_junction_to(&source, new_target_path)? {
-            return Err(MigratorError::RestoreFailed {
-                stage: "relink_target".to_string(),
-                reason: "新联接创建后校验未通过，请刷新巡检确认。".to_string(),
-            });
+        let rollback_junction = |prev_target: Option<&Path>| {
+            let _ = remove_junction_only(&source);
+            if let Some(prev) = prev_target {
+                let _ = create_junction(prev, &source);
+            }
+        };
+
+        match is_valid_junction_to(&source, new_target_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                rollback_junction(old_target.as_deref());
+                return Err(MigratorError::RestoreFailed {
+                    stage: "relink_target".to_string(),
+                    reason: "新联接创建后校验未通过，已回滚联接状态，请刷新巡检确认。".to_string(),
+                });
+            }
+            Err(err) => {
+                rollback_junction(old_target.as_deref());
+                return Err(err);
+            }
         }
 
         let mut updated = record;
@@ -917,12 +939,16 @@ pub fn repair_relink_target_core(
             updated.total_bytes = bytes;
             updated.total_files = files;
         }
-        journal::upsert_migration_record(app_data_dir, updated.clone())?;
+        if let Err(err) = upsert_record(app_data_dir, updated.clone()) {
+            rollback_junction(old_target.as_deref());
+            return Err(err);
+        }
         Ok(inspect_single_record(&updated))
     }
 
     #[cfg(not(windows))]
     {
+        let _ = upsert_record;
         Err(MigratorError::UnsupportedPlatform(
             "NTFS 目录联接重绑定仅在 Windows 上受支持".to_string(),
         ))
@@ -968,6 +994,8 @@ pub fn repair_remove_orphan_record_core(
 
     let source = PathBuf::from(&record.source_path);
     let target = PathBuf::from(&record.target_path);
+
+    validate_path_safety_c1_c7(&source, "源路径", app_data_dir)?;
 
     if let Ok(meta) = fs::symlink_metadata(to_fs_path(&source)) {
         if is_symlink_or_reparse(&meta) {
@@ -1434,6 +1462,181 @@ mod tests {
             fs::create_dir_all(&ov_dst).unwrap();
             journal::upsert_migration_record(&app_data, make_record("r-ov", "OV", &ov_src, &ov_dst)).unwrap();
             assert!(repair_remove_orphan_record_core(&app_data, "r-ov").is_err());
+        }
+
+        #[test]
+        fn repair_remove_orphan_record_blocks_protected_system_and_appdata_paths() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let temp = TempDir::new().expect("tempdir");
+            let app_data = temp.path().join("app_data");
+            let targets = temp.path().join("targets");
+            fs::create_dir_all(&app_data).unwrap();
+            fs::create_dir_all(&targets).unwrap();
+
+            // 1. Tampered ledger entry pointing source to a protected system directory (C1)
+            let missing_sys_dst = targets.join("MissingSysDst");
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-sys", "TamperedSys", Path::new(r"C:\Windows"), &missing_sys_dst),
+            )
+            .unwrap();
+            let sys_err = repair_remove_orphan_record_core(&app_data, "r-sys")
+                .expect_err("protected system source must be blocked before metadata/unlink");
+            assert!(matches!(
+                sys_err,
+                MigratorError::RestoreFailed { ref stage, .. } if stage == "safety_guard"
+            ));
+
+            // 2. Tampered ledger entry whose source is a dangling junction inside app_data_dir (C3)
+            let bad_src = app_data.join("tampered_junction");
+            let ephemeral_dst = targets.join("EphemeralDst");
+            fs::create_dir_all(&ephemeral_dst).unwrap();
+            create_junction(&ephemeral_dst, &bad_src).unwrap();
+            fs::remove_dir_all(&ephemeral_dst).unwrap();
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-appdata", "TamperedAppData", &bad_src, &ephemeral_dst),
+            )
+            .unwrap();
+
+            let appdata_err = repair_remove_orphan_record_core(&app_data, "r-appdata")
+                .expect_err("app_data overlap source must be blocked before unlinking junction");
+            assert!(matches!(
+                appdata_err,
+                MigratorError::RestoreFailed { ref stage, .. } if stage == "safety_guard"
+            ));
+            assert!(
+                fs::symlink_metadata(&bad_src).is_ok(),
+                "C1-C7 guard must block before touching or unlinking the source reparse point"
+            );
+            assert_eq!(journal::load_migrations(&app_data).unwrap().len(), 2);
+
+            let _ = remove_junction_only(&bad_src);
+        }
+
+        #[test]
+        fn repair_relink_target_rejects_parent_child_nesting_with_other_records() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let temp = TempDir::new().expect("tempdir");
+            let app_data = temp.path().join("app_data");
+            let other_sources = temp.path().join("other_sources");
+            let other_targets = temp.path().join("other_targets");
+            let my_sources = temp.path().join("my_sources");
+            let my_targets = temp.path().join("my_targets");
+
+            let other_src = other_sources.join("OtherApp");
+            let other_src_child = other_src.join("Sub");
+            let other_dst = other_targets.join("OtherMoved");
+            let other_dst_child = other_dst.join("Sub");
+            fs::create_dir_all(&app_data).unwrap();
+            fs::create_dir_all(&other_src_child).unwrap();
+            fs::create_dir_all(&other_dst_child).unwrap();
+            fs::create_dir_all(&my_sources).unwrap();
+            fs::create_dir_all(&my_targets).unwrap();
+
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-other", "OtherApp", &other_src, &other_dst),
+            )
+            .unwrap();
+
+            let my_src = my_sources.join("MyApp");
+            let my_missing_dst = my_targets.join("MissingOld");
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-my", "MyApp", &my_src, &my_missing_dst),
+            )
+            .unwrap();
+
+            for candidate in [
+                other_src_child.as_path(),
+                other_sources.as_path(),
+                other_dst_child.as_path(),
+                other_targets.as_path(),
+            ] {
+                let err = repair_relink_target_core(&app_data, "r-my", candidate)
+                    .expect_err("parent-child nesting with another record must be rejected");
+                assert!(
+                    matches!(
+                        err,
+                        MigratorError::RestoreFailed { ref stage, ref reason }
+                            if stage == "relink_target" && reason.contains("父子嵌套")
+                    ),
+                    "expected nesting rejection for {}, got: {err}",
+                    candidate.display()
+                );
+            }
+        }
+
+        #[test]
+        fn repair_relink_target_rolls_back_junction_when_ledger_upsert_fails() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let temp = TempDir::new().expect("tempdir");
+            let app_data = temp.path().join("app_data");
+            let sources = temp.path().join("sources");
+            let targets = temp.path().join("targets");
+            fs::create_dir_all(&app_data).unwrap();
+            fs::create_dir_all(&sources).unwrap();
+            fs::create_dir_all(&targets).unwrap();
+
+            // Case 1: old_target = Some(prev) -> rollback restores junction back to prev_dst
+            let src_prev = sources.join("RollbackWithPrev");
+            let recorded_dst = targets.join("RecordedDst");
+            let prev_dst = targets.join("PrevActualDst");
+            let new_dst = targets.join("NewTargetDst");
+            fs::create_dir_all(&recorded_dst).unwrap();
+            fs::create_dir_all(&prev_dst).unwrap();
+            fs::create_dir_all(&new_dst).unwrap();
+            create_junction(&prev_dst, &src_prev).unwrap();
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-rb-prev", "RollbackWithPrev", &src_prev, &recorded_dst),
+            )
+            .unwrap();
+
+            let err1 = repair_relink_target_core_with(&app_data, "r-rb-prev", &new_dst, |_, _| {
+                Err(MigratorError::JournalError(
+                    "simulated ledger write failure".to_string(),
+                ))
+            })
+            .expect_err("ledger failure must propagate error");
+            assert!(matches!(err1, MigratorError::JournalError(_)));
+            assert!(
+                is_valid_junction_to(&src_prev, &prev_dst).unwrap(),
+                "junction must be rolled back to previous target on ledger failure"
+            );
+            let loaded1 = journal::load_migrations(&app_data).unwrap();
+            let rec1 = loaded1.iter().find(|r| r.id == "r-rb-prev").unwrap();
+            assert!(equivalent_paths(Path::new(&rec1.target_path), &recorded_dst));
+
+            // Case 2: old_target = None -> rollback removes newly created junction completely
+            let src_none = sources.join("RollbackNoPrev");
+            let missing_dst = targets.join("MissingDstForRb");
+            let new_dst2 = targets.join("NewTargetDst2");
+            fs::create_dir_all(&new_dst2).unwrap();
+            journal::upsert_migration_record(
+                &app_data,
+                make_record("r-rb-none", "RollbackNoPrev", &src_none, &missing_dst),
+            )
+            .unwrap();
+
+            let err2 = repair_relink_target_core_with(&app_data, "r-rb-none", &new_dst2, |_, _| {
+                Err(MigratorError::JournalError(
+                    "simulated ledger write failure".to_string(),
+                ))
+            })
+            .expect_err("ledger failure must propagate error");
+            assert!(matches!(err2, MigratorError::JournalError(_)));
+            assert!(
+                fs::symlink_metadata(&src_none).is_err(),
+                "newly created junction must be removed when old_target was None"
+            );
         }
     }
 }

@@ -150,12 +150,13 @@ where
     let mut audit_errors: Vec<String> = Vec::new();
 
     // Global delete set prevents cross-group mutual deletion from wiping every copy.
+    // Normalize through `to_fs_path` to match `verify_candidate_file`.
     let global_delete_keys: HashSet<String> = groups
         .iter()
         .flat_map(|g| g.delete_paths.iter())
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
-        .map(|p| comparable_path_key(Path::new(p)))
+        .map(|p| comparable_path_key(&to_fs_path(Path::new(p))))
         .collect();
 
     for group in groups {
@@ -192,7 +193,7 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            let keep_key = comparable_path_key(Path::new(trimmed));
+            let keep_key = comparable_path_key(&to_fs_path(Path::new(trimmed)));
             if global_delete_keys.contains(&keep_key) {
                 last_keep_err = Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
                 continue;
@@ -204,6 +205,10 @@ where
                 app_data_dir,
             ) {
                 Ok(v) => {
+                    if global_delete_keys.contains(&v.key) {
+                        last_keep_err = Some(format!("保留路径同时出现在待删列表中：{trimmed}"));
+                        continue;
+                    }
                     verified_keep_keys.insert(v.key.clone());
                     if baseline.is_none() {
                         baseline = Some(v);
@@ -240,7 +245,7 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            let del_key = comparable_path_key(Path::new(trimmed));
+            let del_key = comparable_path_key(&to_fs_path(Path::new(trimmed)));
             if !seen_group_deletes.insert(del_key.clone()) {
                 continue;
             }
@@ -278,6 +283,26 @@ where
                     continue;
                 }
             };
+
+            if verified_target.key == kept_baseline.key
+                || verified_keep_keys.contains(&verified_target.key)
+            {
+                let reason = "该路径属于保留基准副本，已禁止移入回收站".to_string();
+                let f = TrashDuplicateFailure {
+                    group_id: group.group_id.clone(),
+                    path: verified_target.display_path.clone(),
+                    reason: reason.clone(),
+                };
+                audit_errors.push(format!("{}: {reason}", verified_target.display_path));
+                group_failed.push(f.clone());
+                failed_items.push(f);
+                continue;
+            }
+            if verified_target.key != del_key
+                && !seen_group_deletes.insert(verified_target.key.clone())
+            {
+                continue;
+            }
 
             if let (Some(base_pid), Some(target_pid)) =
                 (kept_baseline.physical_id, verified_target.physical_id)

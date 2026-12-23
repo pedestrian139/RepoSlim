@@ -228,11 +228,12 @@ pub fn scan_workspace_with_cache_and_ignored(
 
     let mut groups: HashMap<String, ProjectAccumulator> = HashMap::new();
     let mut verified_clean_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dir_marker_cache: HashMap<PathBuf, (bool, bool)> = HashMap::new();
     for item in raw_scan.items {
         if path_chain_has_reparse_point(&workspace_root, &item.path, &mut verified_clean_dirs) {
             continue;
         }
-        let project_root = resolve_project_root(&item.path, &workspace_root);
+        let project_root = resolve_project_root(&item.path, &workspace_root, &mut dir_marker_cache);
         let group_key = path_identity_key(&project_root);
         let slim = build_slim_item(&item, &project_root);
 
@@ -442,7 +443,11 @@ fn build_project_group(
 /// 1. Nearest ancestor within `workspace_root` containing a real `.git` directory.
 /// 2. Outermost ancestor within `workspace_root` containing a project anchor file.
 /// 3. Direct parent directory (clamped to `workspace_root`).
-fn resolve_project_root(item_path: &Path, workspace_root: &Path) -> PathBuf {
+fn resolve_project_root(
+    item_path: &Path,
+    workspace_root: &Path,
+    dir_marker_cache: &mut HashMap<PathBuf, (bool, bool)>,
+) -> PathBuf {
     if paths_equal(item_path, workspace_root) {
         return workspace_root.to_path_buf();
     }
@@ -461,10 +466,11 @@ fn resolve_project_root(item_path: &Path, workspace_root: &Path) -> PathBuf {
         if !is_within_boundary(dir, workspace_root) {
             break;
         }
-        if has_real_git_dir(dir) {
+        let (has_git, has_anchor) = inspect_dir_markers_cached(dir, dir_marker_cache);
+        if has_git {
             return dir.to_path_buf();
         }
-        if has_project_anchor_file(dir) {
+        if has_anchor {
             outermost_anchor = Some(dir.to_path_buf());
         }
         if paths_equal(dir, workspace_root) {
@@ -474,6 +480,25 @@ fn resolve_project_root(item_path: &Path, workspace_root: &Path) -> PathBuf {
     }
 
     outermost_anchor.unwrap_or_else(|| item_parent.to_path_buf())
+}
+
+fn inspect_dir_markers_cached(
+    dir: &Path,
+    dir_marker_cache: &mut HashMap<PathBuf, (bool, bool)>,
+) -> (bool, bool) {
+    if let Some(&cached) = dir_marker_cache.get(dir) {
+        return cached;
+    }
+    let has_git = has_real_git_dir(dir);
+    // When `.git` is present, `resolve_project_root` returns immediately so skip anchor probing.
+    let has_anchor = if has_git {
+        false
+    } else {
+        has_project_anchor_file(dir)
+    };
+    let entry = (has_git, has_anchor);
+    dir_marker_cache.insert(dir.to_path_buf(), entry);
+    entry
 }
 
 fn has_real_git_dir(dir: &Path) -> bool {
@@ -1166,6 +1191,28 @@ mod tests {
         let names: BTreeSet<&str> = scan.projects.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains("ue-project"));
         assert!(names.contains("flutter-app"));
+    }
+
+    #[test]
+    fn resolve_project_root_populates_and_reuses_ancestor_cache() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path();
+        let repo = workspace.join("mono");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let web_nm = repo.join("packages/web/node_modules");
+        let api_target = repo.join("services/api/target");
+        fs::create_dir_all(&web_nm).unwrap();
+        fs::create_dir_all(&api_target).unwrap();
+
+        let mut cache: HashMap<PathBuf, (bool, bool)> = HashMap::new();
+        let root1 = resolve_project_root(&web_nm, workspace, &mut cache);
+        assert_eq!(root1, repo);
+        assert_eq!(cache.get(&repo), Some(&(true, false)));
+
+        // Remove `.git` from disk (no anchor file exists) to prove the second artifact hits the cache.
+        fs::remove_dir_all(repo.join(".git")).unwrap();
+        let root2 = resolve_project_root(&api_target, workspace, &mut cache);
+        assert_eq!(root2, repo);
     }
 
     #[cfg(windows)]

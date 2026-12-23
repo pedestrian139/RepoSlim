@@ -68,13 +68,9 @@ pub fn is_blacklisted(path: &Path) -> bool {
 /// Deterministic variant of [`is_blacklisted`] accepting an explicit `home_dir` for testing.
 pub fn is_blacklisted_with_home(path: &Path, home_dir: Option<&Path>) -> bool {
     let Some(raw) = path.to_str() else {
-        // Unrepresentable UTF-8 paths: inspect raw OsStr components conservatively.
-        return path.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .map(is_sensitive_component)
-                .unwrap_or(false)
-        });
+        // Unrepresentable UTF-8 paths: inspect raw OsStr components conservatively,
+        // still blocking sensitive names, bare roots, and absolute system roots.
+        return is_non_utf8_path_blacklisted(path);
     };
 
     let trimmed = raw.trim();
@@ -159,7 +155,8 @@ pub fn is_blacklisted_with_home(path: &Path, home_dir: Option<&Path>) -> bool {
                 norm
             };
             let cand_trimmed = candidate.trim_end_matches('/');
-            let case_insensitive = cfg!(windows) || is_windows_drive_path(home_trimmed);
+            let case_insensitive =
+                cfg!(any(windows, target_os = "macos")) || is_windows_drive_path(home_trimmed);
             let is_home_root = if case_insensitive {
                 cand_trimmed.eq_ignore_ascii_case(home_trimmed)
             } else {
@@ -188,24 +185,36 @@ fn try_clean_windows_drive_path(trimmed: &str) -> Option<(u8, &str)> {
         return None;
     }
     for seg in rest.trim_end_matches('\\').split('\\') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
             return None;
         }
     }
     Some((b[0], rest))
 }
 
+fn trim_win_component(seg: &str) -> &str {
+    if seg == "." || seg == ".." {
+        seg
+    } else {
+        seg.trim_end_matches(['.', ' '])
+    }
+}
+
 fn matches_dir_or_descendant_ci(rel: &str, prefix: &str) -> bool {
-    let rb = rel.as_bytes();
-    let pb = prefix.as_bytes();
-    rb.len() >= pb.len()
-        && rb[..pb.len()].eq_ignore_ascii_case(pb)
-        && rb.get(pb.len()).is_none_or(|&c| c == b'\\')
+    let first = rel.split('\\').next().unwrap_or("");
+    trim_win_component(first).eq_ignore_ascii_case(prefix)
 }
 
 pub(crate) fn is_blocked_windows_namespace(raw: &str) -> bool {
     let b = raw.as_bytes();
-    if b.len() < 4 || !matches!(b[0], b'\\' | b'/') || !matches!(b[1], b'\\' | b'/') {
+    if b.len() < 4 || !matches!(b[0], b'\\' | b'/') {
+        return false;
+    }
+    // NT object namespace (`\??\...` or `/??/...`), e.g. `\??\C:\Windows`, `\??\GLOBALROOT\...`.
+    if b[1] == b'?' && b[2] == b'?' && matches!(b[3], b'\\' | b'/') {
+        return true;
+    }
+    if !matches!(b[1], b'\\' | b'/') {
         return false;
     }
     // Win32 device namespace (`\\.\...` or `//./...`).
@@ -231,9 +240,59 @@ pub(crate) fn is_blocked_windows_namespace(raw: &str) -> bool {
 }
 
 fn is_sensitive_component(comp: &str) -> bool {
-    SENSITIVE_COMPONENTS
-        .iter()
-        .any(|blocked| comp.eq_ignore_ascii_case(blocked))
+    let trimmed = trim_win_component(comp);
+    SENSITIVE_COMPONENTS.iter().any(|blocked| {
+        comp.eq_ignore_ascii_case(blocked) || trimmed.eq_ignore_ascii_case(blocked)
+    })
+}
+
+fn is_non_utf8_path_blacklisted(path: &Path) -> bool {
+    use std::path::Component;
+
+    let mut has_root = false;
+    let mut normals: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => has_root = true,
+            Component::CurDir | Component::ParentDir => {}
+            Component::Normal(s) => {
+                if let Some(text) = s.to_str() {
+                    if is_sensitive_component(text) {
+                        return true;
+                    }
+                    normals.push(text);
+                } else {
+                    normals.push("");
+                }
+            }
+        }
+    }
+    if !has_root {
+        return false;
+    }
+    if normals.is_empty() {
+        return true;
+    }
+    let first = trim_win_component(normals[0]);
+    if cfg!(windows)
+        && WINDOWS_SYSTEM_DIRS
+            .iter()
+            .any(|dir| first.eq_ignore_ascii_case(dir))
+    {
+        return true;
+    }
+    if UNIX_SYSTEM_DIRS.iter().any(|dir| {
+        if let Some((a, b)) = dir.split_once('/') {
+            normals.len() >= 2
+                && first.eq_ignore_ascii_case(a)
+                && trim_win_component(normals[1]).eq_ignore_ascii_case(b)
+        } else {
+            first.eq_ignore_ascii_case(dir)
+        }
+    }) {
+        return true;
+    }
+    false
 }
 
 fn contains_sensitive_component(norm: &str) -> bool {
@@ -253,9 +312,13 @@ fn contains_sensitive_component(norm: &str) -> bool {
 }
 
 fn matches_dir_or_descendant(lower_rel: &str, prefix: &str) -> bool {
-    lower_rel == prefix
-        || (lower_rel.starts_with(prefix)
-            && lower_rel.as_bytes().get(prefix.len()) == Some(&b'/'))
+    if prefix.contains('/') {
+        return lower_rel == prefix
+            || (lower_rel.starts_with(prefix)
+                && lower_rel.as_bytes().get(prefix.len()) == Some(&b'/'));
+    }
+    let first = lower_rel.split('/').next().unwrap_or("");
+    trim_win_component(first) == prefix
 }
 
 fn is_windows_drive_path(norm: &str) -> bool {
@@ -335,7 +398,12 @@ fn collapse_lexical<'a>(segments: impl Iterator<Item = &'a str>, rooted: bool) -
                     stack.pop();
                 }
             }
-            other => stack.push(other),
+            other => {
+                let cleaned = trim_win_component(other);
+                if !cleaned.is_empty() {
+                    stack.push(cleaned);
+                }
+            }
         }
     }
     stack

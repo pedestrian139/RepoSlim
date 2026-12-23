@@ -39,11 +39,11 @@ pub struct WingetFieldBaseline {
 /// Strictly decodes file bytes as UTF-8, rejecting UTF-16 LE/BE BOMs and invalid UTF-8 sequences.
 /// Returns `(has_utf8_bom, body_without_bom)`.
 pub fn decode_utf8_strict(bytes: &[u8]) -> Result<(bool, &str), String> {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return Err("检测到 UTF-16 编码配置文件，为避免破坏原配置已拒绝修改（请另存为 UTF-8 后重试）".to_string());
-    }
     if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
         return Err("检测到 UTF-32 编码配置文件，为避免破坏原配置已拒绝修改".to_string());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err("检测到 UTF-16 编码配置文件，为避免破坏原配置已拒绝修改（请另存为 UTF-8 后重试）".to_string());
     }
     let (has_bom, slice) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (true, rest)
@@ -145,6 +145,9 @@ pub fn set_ini_key_in_bytes(
     key: &str,
     new_value: &str,
 ) -> Result<Vec<u8>, String> {
+    if new_value.contains('\r') || new_value.contains('\n') {
+        return Err("配置值不能包含换行符（CR/LF），已拒绝写入".to_string());
+    }
     let Some(raw_bytes) = existing else {
         let mut out = String::new();
         out.push_str(&format!("{key}={new_value}\n"));
@@ -669,13 +672,10 @@ fn inspect_maven_settings_xml(text: &str) -> Result<MavenSettingsXmlInfo, String
                 };
                 let body = &text[body_start..body_start + rel_end];
                 let trimmed = body.trim_start();
-                if trimmed.len() >= 3
-                    && trimmed[..3].eq_ignore_ascii_case("xml")
-                    && trimmed
-                        .as_bytes()
-                        .get(3)
-                        .map(|b| b.is_ascii_whitespace())
-                        .unwrap_or(true)
+                let tb = trimmed.as_bytes();
+                if tb.len() >= 3
+                    && tb[..3].eq_ignore_ascii_case(b"xml")
+                    && tb.get(3).map(|b| b.is_ascii_whitespace()).unwrap_or(true)
                 {
                     check_xml_decl_encoding(&trimmed[3..])?;
                 }
