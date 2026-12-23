@@ -115,6 +115,8 @@ pub struct DuplicateScanResult {
     pub scanned_files: u64,
     pub skipped_count: u64,
     pub hardlink_deduped_count: u64,
+    #[serde(default)]
+    pub hidden_protected_groups: usize,
     pub cancelled: bool,
     pub elapsed_ms: u64,
 }

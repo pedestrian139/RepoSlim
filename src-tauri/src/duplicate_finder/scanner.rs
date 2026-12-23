@@ -390,6 +390,7 @@ fn cancelled_result(
         scanned_files,
         skipped_count,
         hardlink_deduped_count,
+        hidden_protected_groups: 0,
         cancelled: true,
         elapsed_ms: started_at.elapsed().as_millis() as u64,
     }
@@ -909,6 +910,35 @@ where
     // classify every duplicate file & group with directory-cached software runtime probing.
     classify_duplicate_groups(&mut groups, &software_ctx);
 
+    // Under default protection mode (`skip_software_dirs = true`), hide fully-Protected software
+    // groups from results completely and exclude locked Protected entries in mixed groups from
+    // reclaimable byte/file totals so projected savings are never inflated.
+    let mut hidden_protected_groups: usize = 0;
+    if skip_software_dirs {
+        let mut visible_groups = Vec::with_capacity(groups.len());
+        for mut group in groups {
+            let non_protected_count = group
+                .files
+                .iter()
+                .filter(|f| f.safety_tier != DuplicateSafetyTier::Protected)
+                .count();
+            if non_protected_count == 0 {
+                hidden_protected_groups += 1;
+                continue;
+            }
+            let reclaimable_copies = group
+                .files
+                .len()
+                .saturating_sub(1)
+                .min(non_protected_count);
+            group.reclaimable_bytes = group
+                .size_bytes
+                .saturating_mul(reclaimable_copies as u64);
+            visible_groups.push(group);
+        }
+        groups = visible_groups;
+    }
+
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
             .cmp(&a.reclaimable_bytes)
@@ -919,7 +949,19 @@ where
     let total_groups = groups.len();
     let total_duplicate_files: usize = groups
         .iter()
-        .map(|g| g.files.len().saturating_sub(1))
+        .map(|g| {
+            let max_dup = g.files.len().saturating_sub(1);
+            if skip_software_dirs {
+                let non_protected = g
+                    .files
+                    .iter()
+                    .filter(|f| f.safety_tier != DuplicateSafetyTier::Protected)
+                    .count();
+                max_dup.min(non_protected)
+            } else {
+                max_dup
+            }
+        })
         .sum();
     let total_reclaimable_bytes: u64 = groups.iter().map(|g| g.reclaimable_bytes).sum();
 
@@ -943,6 +985,7 @@ where
         scanned_files,
         skipped_count: final_skipped,
         hardlink_deduped_count,
+        hidden_protected_groups,
         cancelled: false,
         elapsed_ms: started_at.elapsed().as_millis() as u64,
     })
@@ -1113,12 +1156,15 @@ mod tests {
     }
 
     #[test]
-    fn skip_software_dirs_filters_on_scan_and_second_defense_protects_when_disabled() {
+    fn skip_software_dirs_hides_protected_groups_and_excludes_locked_copies_from_reclaimable() {
         let dir = tempdir().unwrap();
         let dll_payload = vec![0x4Du8; 2048];
+        let exe_payload = vec![0x5Au8; 3072];
+        let portable_png = vec![0x77u8; 5120];
+        let mixed_logo = vec![0x88u8; 6144];
         let photo_payload = vec![0xFFu8; 4096];
 
-        // Software runtime pair (Quark-style) + Steam DLL pair + personal photo pair
+        // 1. Quark-style .asar + .dll + Steam libcef.dll (filtered at traversal)
         write_bytes(&dir.path().join("Quark/resources/app.asar"), &dll_payload);
         write_bytes(
             &dir.path().join("Quark/resources/app_asar.dll"),
@@ -1128,36 +1174,66 @@ mod tests {
             &dir.path().join("Steam/steamapps/common/app/libcef.dll"),
             &dll_payload,
         );
+
+        // 2. Multi-entry distinct-name .exe launchers in a custom dir (reaches classifier -> hidden)
+        write_bytes(&dir.path().join("CustomTex/bin/pdflatex.exe"), &exe_payload);
+        write_bytes(&dir.path().join("CustomTex/bin/xelatex.exe"), &exe_payload);
+
+        // 3. Portable software internal PNG duplicates (reaches classifier -> hidden)
+        write_bytes(&dir.path().join("MyPortable/app.exe"), b"mz");
+        write_bytes(&dir.path().join("MyPortable/core.dll"), b"dll");
+        write_bytes(&dir.path().join("MyPortable/assets/bg.png"), &portable_png);
+        write_bytes(&dir.path().join("MyPortable/backup/bg.png"), &portable_png);
+
+        // 4. Mixed group: 2 Protected copies inside MyPortable + 1 Safe copy in Desktop
+        // Only the 1 Safe copy is reclaimable (NOT 2!).
+        write_bytes(&dir.path().join("MyPortable/a/logo.png"), &mixed_logo);
+        write_bytes(&dir.path().join("MyPortable/b/logo.png"), &mixed_logo);
+        write_bytes(&dir.path().join("Desktop/logo.png"), &mixed_logo);
+
+        // 5. Pure Safe personal photo pair
         write_bytes(&dir.path().join("Downloads/IMG_001.jpg"), &photo_payload);
         write_bytes(&dir.path().join("Photos/封面备份.jpg"), &photo_payload);
 
         let cancel = AtomicBool::new(false);
 
-        // 1. Default skip_software_dirs = true filters out Steam & .asar/.dll while keeping photos.
+        // Default skip_software_dirs = true:
+        // - Fully Protected groups (multi-exe + portable internal png) are hidden & counted.
+        // - Pure Safe photo pair & mixed group remain visible, with mixed group reclaimable = 1 copy.
         let res_filtered =
             scan_duplicate_files_with_progress(&req_for(dir.path()), &cancel, None, |_| {})
                 .unwrap();
-        assert_eq!(res_filtered.total_groups, 1);
-        assert_eq!(res_filtered.groups[0].safety_tier, DuplicateSafetyTier::Safe);
-        assert_eq!(res_filtered.groups[0].files.len(), 2);
+        assert_eq!(res_filtered.hidden_protected_groups, 2);
+        assert_eq!(res_filtered.total_groups, 2);
+        assert!(res_filtered
+            .groups
+            .iter()
+            .all(|g| g.files.iter().any(|f| f.safety_tier != DuplicateSafetyTier::Protected)));
+        assert_eq!(res_filtered.total_duplicate_files, 2); // 1 from mixed + 1 from photos
+        assert_eq!(
+            res_filtered.total_reclaimable_bytes,
+            mixed_logo.len() as u64 + photo_payload.len() as u64
+        );
 
-        // 2. With skip_software_dirs = false, software groups appear but Defense Line 2 marks them Protected.
+        let mixed = res_filtered
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == mixed_logo.len() as u64)
+            .expect("mixed group present");
+        assert_eq!(mixed.reclaimable_bytes, mixed_logo.len() as u64);
+
+        // With skip_software_dirs = false, all 5 groups appear and hidden_protected_groups == 0.
         let mut req_all = req_for(dir.path());
         req_all.skip_software_dirs = Some(false);
         let res_all =
             scan_duplicate_files_with_progress(&req_all, &cancel, None, |_| {}).unwrap();
-        assert_eq!(res_all.total_groups, 2);
-        let photo_group = res_all
-            .groups
-            .iter()
-            .find(|g| g.size_bytes == 4096)
-            .expect("photo group present");
+        assert_eq!(res_all.hidden_protected_groups, 0);
+        assert_eq!(res_all.total_groups, 5);
         let prog_group = res_all
             .groups
             .iter()
             .find(|g| g.size_bytes == 2048)
-            .expect("program group present");
-        assert_eq!(photo_group.safety_tier, DuplicateSafetyTier::Safe);
+            .expect("program group present when protection disabled");
         assert_eq!(prog_group.safety_tier, DuplicateSafetyTier::Protected);
     }
 }

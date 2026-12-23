@@ -8,6 +8,7 @@ import {
   countSmartSkippedGroups,
   filterDuplicateGroups,
   isAllSelectedInGroup,
+  isFileSelectionLocked,
   pruneTrashedFromGroups,
   summarizeDuplicates,
   summarizeSelectionRisk,
@@ -194,6 +195,46 @@ describe('duplicateFinder pure helpers', () => {
       protectedFileCount: 2,
       cautionFileCount: 1,
     });
+
+    // When default protection lock is enabled (`lockProtected = true`), protected entries in a
+    // mixed group cannot be toggled on, while safe entries remain freely selectable.
+    expect(isFileSelectionLocked(mixedGroup.files[0], true)).toBe(true);
+    expect(isFileSelectionLocked(mixedGroup.files[1], true)).toBe(false);
+    expect(canToggleFileSelection(mixedGroup, 'D:\\Tools\\App\\logo.png', new Set(), true)).toBe(
+      false,
+    );
+    expect(toggleFileSelection(mixedGroup, 'D:\\Tools\\App\\logo.png', new Set(), true).size).toBe(
+      0,
+    );
+    expect(toggleFileSelection(mixedGroup, 'D:\\Desktop\\logo.png', new Set(), true).size).toBe(1);
+
+    // Turning protection lock off (`lockProtected = false`) unlocks manual inspection/selection.
+    expect(canToggleFileSelection(mixedGroup, 'D:\\Tools\\App\\logo.png', new Set(), false)).toBe(
+      true,
+    );
+    expect(
+      toggleFileSelection(mixedGroup, 'D:\\Tools\\App\\logo.png', new Set(), false).has(
+        'D:\\Tools\\App\\logo.png',
+      ),
+    ).toBe(true);
+
+    // Reclaimable summary under lockProtected=true excludes locked Protected copies in mixed groups.
+    const twoProtOneSafe = makeGroup(
+      'g-2p-1s',
+      5 * MB,
+      [
+        makeFile({ path: 'D:\\Tools\\App\\a\\logo.png', sizeBytes: 5 * MB, safetyTier: 'protected' }),
+        makeFile({ path: 'D:\\Tools\\App\\b\\logo.png', sizeBytes: 5 * MB, safetyTier: 'protected' }),
+        makeFile({ path: 'D:\\Desktop\\logo.png', sizeBytes: 5 * MB, safetyTier: 'safe' }),
+      ],
+      'protected',
+    );
+    const lockedSummary = summarizeDuplicates([twoProtOneSafe], new Set(), true);
+    expect(lockedSummary.redundantFileCount).toBe(1);
+    expect(lockedSummary.reclaimableBytes).toBe(5 * MB);
+    const unlockedSummary = summarizeDuplicates([twoProtOneSafe], new Set(), false);
+    expect(unlockedSummary.redundantFileCount).toBe(2);
+    expect(unlockedSummary.reclaimableBytes).toBe(10 * MB);
   });
 
   it('classifies categories, filters groups, summarizes space, and prunes trashed items', () => {

@@ -63,6 +63,7 @@ export interface DuplicateScanResult {
   scannedFiles: number;
   skippedCount: number;
   hardlinkDedupedCount: number;
+  hiddenProtectedGroups?: number;
   cancelled: boolean;
   elapsedMs: number;
 }
@@ -312,25 +313,43 @@ export function isLastUnselectedInGroup(
   return unselectedCount <= 1;
 }
 
-export function canToggleFileSelection(
-  _group: DuplicateGroup,
-  _filePath: string,
-  _selectedPaths: ReadonlySet<string>,
+export function isFileSelectionLocked(
+  file: DuplicateFileEntry,
+  lockProtected: boolean,
 ): boolean {
+  return lockProtected && getFileSafetyTier(file) === 'protected';
+}
+
+export function canToggleFileSelection(
+  group: DuplicateGroup,
+  filePath: string,
+  selectedPaths: ReadonlySet<string>,
+  lockProtected = true,
+): boolean {
+  if (selectedPaths.has(filePath)) return true;
+  const target = group.files.find((f) => f.path === filePath);
+  if (target && isFileSelectionLocked(target, lockProtected)) {
+    return false;
+  }
   return true;
 }
 
 export function toggleFileSelection(
-  _group: DuplicateGroup,
+  group: DuplicateGroup,
   filePath: string,
   selectedPaths: ReadonlySet<string>,
+  lockProtected = true,
 ): Set<string> {
   const next = new Set(selectedPaths);
   if (next.has(filePath)) {
     next.delete(filePath);
-  } else {
-    next.add(filePath);
+    return next;
   }
+  const target = group.files.find((f) => f.path === filePath);
+  if (target && isFileSelectionLocked(target, lockProtected)) {
+    return next;
+  }
+  next.add(filePath);
   return next;
 }
 
@@ -380,6 +399,7 @@ export interface DuplicateSummary {
 export function summarizeDuplicates(
   groups: readonly DuplicateGroup[],
   selectedPaths: ReadonlySet<string>,
+  lockProtected = false,
 ): DuplicateSummary {
   let redundantFileCount = 0;
   let reclaimableBytes = 0;
@@ -387,7 +407,13 @@ export function summarizeDuplicates(
   let selectedBytes = 0;
 
   for (const group of groups) {
-    const redundant = Math.max(0, group.files.length - 1);
+    const maxRedundant = Math.max(0, group.files.length - 1);
+    const redundant = lockProtected
+      ? Math.min(
+          maxRedundant,
+          group.files.filter((f) => getFileSafetyTier(f) !== 'protected').length,
+        )
+      : maxRedundant;
     redundantFileCount += redundant;
     reclaimableBytes += group.sizeBytes * redundant;
     for (const file of group.files) {
@@ -440,6 +466,7 @@ export function buildTrashPayload(
 export function pruneTrashedFromGroups(
   groups: readonly DuplicateGroup[],
   trashedPaths: readonly string[],
+  lockProtected = false,
 ): DuplicateGroup[] {
   if (trashedPaths.length === 0) return [...groups];
   const trashedKeys = new Set(trashedPaths.map((p) => pathKey(p)));
@@ -448,10 +475,15 @@ export function pruneTrashedFromGroups(
   for (const group of groups) {
     const remaining = group.files.filter((f) => !trashedKeys.has(pathKey(f.path)));
     if (remaining.length < 2) continue;
+    const nonProtected = remaining.filter((f) => getFileSafetyTier(f) !== 'protected').length;
+    if (lockProtected && nonProtected === 0) continue;
+    const reclaimableCopies = lockProtected
+      ? Math.min(remaining.length - 1, nonProtected)
+      : remaining.length - 1;
     updated.push({
       ...group,
       files: remaining,
-      reclaimableBytes: group.sizeBytes * (remaining.length - 1),
+      reclaimableBytes: group.sizeBytes * reclaimableCopies,
     });
   }
 

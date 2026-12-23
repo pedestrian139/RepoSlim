@@ -7,6 +7,7 @@ import {
   FolderPlus,
   HardDrive,
   LoaderCircle,
+  Lock,
   Plus,
   Search,
   Shield,
@@ -31,6 +32,7 @@ import {
   getFileSafetyTier,
   getGroupSafetyTier,
   isAllSelectedInGroup,
+  isFileSelectionLocked,
   onDuplicateScanProgress,
   pruneTrashedFromGroups,
   scanDuplicateFiles,
@@ -232,9 +234,12 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
     [groups, onNotify],
   );
 
-  const handleToggleFile = useCallback((group: DuplicateGroup, filePath: string) => {
-    setSelectedPaths((prev) => toggleFileSelection(group, filePath, prev));
-  }, []);
+  const handleToggleFile = useCallback(
+    (group: DuplicateGroup, filePath: string) => {
+      setSelectedPaths((prev) => toggleFileSelection(group, filePath, prev, skipSoftwareDirs));
+    },
+    [skipSoftwareDirs],
+  );
 
   const handleOpenParent = useCallback(
     async (parentDir: string) => {
@@ -248,8 +253,8 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
   );
 
   const summary = useMemo(
-    () => summarizeDuplicates(groups, selectedPaths),
-    [groups, selectedPaths],
+    () => summarizeDuplicates(groups, selectedPaths, skipSoftwareDirs),
+    [groups, selectedPaths, skipSoftwareDirs],
   );
 
   const categoryCounts = useMemo(() => countGroupsByCategory(groups), [groups]);
@@ -286,7 +291,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
       const result = await trashDuplicateFiles(pendingPayload);
       setConfirmOpen(false);
       if (result.trashedPaths.length > 0) {
-        setGroups((prev) => pruneTrashedFromGroups(prev, result.trashedPaths));
+        setGroups((prev) => pruneTrashedFromGroups(prev, result.trashedPaths, skipSoftwareDirs));
         setSelectedPaths((prev) => {
           const next = new Set(prev);
           for (const p of result.trashedPaths) {
@@ -314,7 +319,7 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
     } finally {
       setCleaning(false);
     }
-  }, [pendingPayload, onCleaned, onNotify]);
+  }, [pendingPayload, skipSoftwareDirs, onCleaned, onNotify]);
 
   useEffect(() => {
     if (!confirmOpen) return;
@@ -458,7 +463,23 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                 className="rs-check"
                 checked={skipSoftwareDirs}
                 disabled={scanning}
-                onChange={(e) => setSkipSoftwareDirs(e.target.checked)}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  setSkipSoftwareDirs(enabled);
+                  if (enabled) {
+                    setSelectedPaths((prev) => {
+                      const next = new Set(prev);
+                      for (const g of groups) {
+                        for (const f of g.files) {
+                          if (getFileSafetyTier(f) === 'protected') {
+                            next.delete(f.path);
+                          }
+                        }
+                      }
+                      return next;
+                    });
+                  }
+                }}
               />
               <span>跳过已安装软件与运行库</span>
             </label>
@@ -533,9 +554,18 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
         <div className="rs-card p-3.5">
           <div className="text-xs text-muted">重复组数</div>
           <div className="mt-1.5 text-xl font-semibold tabular-nums">{summary.groupCount}</div>
-          {scanMeta && scanMeta.hardlinkDedupedCount > 0 && (
+          {scanMeta && (scanMeta.hardlinkDedupedCount > 0 || (scanMeta.hiddenProtectedGroups ?? 0) > 0) && (
             <div className="mt-0.5 text-[11px] text-muted">
-              已排除硬链接 {scanMeta.hardlinkDedupedCount} 个
+              {[
+                scanMeta.hardlinkDedupedCount > 0
+                  ? `已排除硬链接 ${scanMeta.hardlinkDedupedCount} 个`
+                  : null,
+                (scanMeta.hiddenProtectedGroups ?? 0) > 0
+                  ? `已隐藏软件组 ${scanMeta.hiddenProtectedGroups} 组`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </div>
           )}
         </div>
@@ -695,28 +725,54 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
                         {group.files.map((file) => {
                           const checked = selectedPaths.has(file.path);
                           const fileTier = getFileSafetyTier(file);
+                          const locked = isFileSelectionLocked(file, skipSoftwareDirs);
                           return (
                             <li
                               key={file.path}
                               className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-hover/30"
                             >
-                              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                              <label
+                                className={`flex min-w-0 flex-1 items-center gap-2.5 ${
+                                  locked ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                                }`}
+                                title={
+                                  locked
+                                    ? file.safetyReason ??
+                                      '软件组件已锁定，关闭「跳过已安装软件与运行库」后可手动操作'
+                                    : undefined
+                                }
+                              >
                                 <input
                                   type="checkbox"
                                   className="rs-check shrink-0"
                                   checked={checked}
+                                  disabled={locked}
                                   onChange={() => handleToggleFile(group, file.path)}
                                 />
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-2">
                                     <span className="truncate font-medium text-fg">{file.name}</span>
-                                    {groupTier !== fileTier && fileTier !== 'safe' && (
+                                    {locked ? (
                                       <span
-                                        className="rs-pill shrink-0 bg-hover text-[11px] text-muted"
-                                        title={file.safetyReason ?? undefined}
+                                        className="rs-pill inline-flex shrink-0 items-center gap-1 bg-hover text-[11px] text-muted"
+                                        title={
+                                          file.safetyReason ??
+                                          '软件组件已锁定，默认禁止手动误勾'
+                                        }
                                       >
-                                        {fileTier === 'protected' ? '程序组件' : '需确认'}
+                                        <Lock size={10} />
+                                        软件组件已锁定
                                       </span>
+                                    ) : (
+                                      groupTier !== fileTier &&
+                                      fileTier !== 'safe' && (
+                                        <span
+                                          className="rs-pill shrink-0 bg-hover text-[11px] text-muted"
+                                          title={file.safetyReason ?? undefined}
+                                        >
+                                          {fileTier === 'protected' ? '程序组件' : '需确认'}
+                                        </span>
+                                      )
                                     )}
                                   </div>
                                   <div
@@ -768,7 +824,9 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
           <Files size={24} className="opacity-60" />
           <span>
             {scanMeta
-              ? '未发现符合当前筛选条件的重复文件'
+              ? (scanMeta.hiddenProtectedGroups ?? 0) > 0
+                ? `未发现需要清理的个人重复文件（已自动隐藏 ${scanMeta.hiddenProtectedGroups} 组受保护的软件组件）`
+                : '未发现符合当前筛选条件的重复文件'
               : '添加 1 个或多个目录/盘符后点击「开始扫描」查找重复文件'}
           </span>
         </div>

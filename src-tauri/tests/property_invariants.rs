@@ -746,7 +746,46 @@ fn p22_duplicate_safety_real_world_adversarial_and_anti_over_defense() {
     write("Downloads/materials.7z", &arc_bytes);
     write("Downloads/materials_backup.7z", &arc_bytes);
 
-    // Scan with skip_software_dirs = false to prove Defense Line 2 works standalone.
+    // 1. Default protection mode (`skip_software_dirs = true`):
+    //    ALL 4 program traps (Quark .asar/.dll, Steam libcef.dll, MiKTeX 10 .exe, Portable PNGs)
+    //    must be completely absent from `groups` (hidden_protected_groups > 0), while all 4 personal
+    //    groups remain visible & Safe.
+    let req_default = DuplicateScanRequest {
+        roots: vec![tmp.path().to_string_lossy().into_owned()],
+        min_size_bytes: Some(1024),
+        skip_dev_dirs: Some(true),
+        skip_software_dirs: Some(true),
+        ignore_extensions: None,
+        ignore_dirs: None,
+    };
+    let res_default = scan_duplicate_files_with_progress(
+        &req_default,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(res_default.total_groups, 4);
+    assert!(
+        res_default.hidden_protected_groups >= 1,
+        "portable internal PNG group must be hidden and counted"
+    );
+    for size in [3000u64, 3100, 3200, 3300] {
+        assert!(
+            res_default.groups.iter().all(|g| g.size_bytes != size),
+            "program trap size={size} must not appear in default results"
+        );
+    }
+    for size in [3400u64, 3500, 3600, 3700] {
+        let g = res_default
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == size)
+            .unwrap();
+        assert_eq!(g.safety_tier, DuplicateSafetyTier::Safe);
+    }
+
+    // 2. Scan with skip_software_dirs = false to prove Defense Line 2 still marks all traps Protected.
     let req = DuplicateScanRequest {
         roots: vec![tmp.path().to_string_lossy().into_owned()],
         min_size_bytes: Some(1024),
@@ -757,6 +796,7 @@ fn p22_duplicate_safety_real_world_adversarial_and_anti_over_defense() {
     };
     let res =
         scan_duplicate_files_with_progress(&req, &AtomicBool::new(false), None, |_| {}).unwrap();
+    assert_eq!(res.hidden_protected_groups, 0);
     assert_eq!(res.total_groups, 8);
 
     // All 4 program traps MUST be Protected.
