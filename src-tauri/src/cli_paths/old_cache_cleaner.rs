@@ -145,7 +145,7 @@ fn is_personal_user_folder(candidate: &Path, home: &Path) -> bool {
     let nc = normalize_for_compare(candidate);
     PERSONAL_USER_FOLDERS.iter().any(|folder| {
         let personal = home.join(folder);
-        normalize_for_compare(&personal) == nc
+        normalize_for_compare(&personal).eq_ignore_ascii_case(&nc)
     })
 }
 
