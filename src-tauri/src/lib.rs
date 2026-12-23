@@ -2,6 +2,7 @@ pub mod audit;
 pub mod cleaner;
 pub mod cli_paths;
 pub mod commands;
+pub mod duplicate_finder;
 pub mod fs_browser;
 pub mod heavy_storage;
 pub mod ignored;
@@ -48,6 +49,7 @@ pub fn run() {
         .manage(scanner::v05::ScanSessionState::default())
         .manage(migrator::MigrationState::default())
         .manage(space_analyzer::SpaceAnalyzerState::default())
+        .manage(duplicate_finder::DuplicateScanState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
             commands::v05::scan_workspace,
@@ -96,6 +98,9 @@ pub fn run() {
             commands::cli_paths_ipc::rollback_cli_path,
             cli_paths::old_cache_cleaner::trash_cli_old_cache,
             heavy_storage::scan_heavy_storage,
+            duplicate_finder::scan_duplicate_files,
+            duplicate_finder::cancel_duplicate_scan,
+            duplicate_finder::trash_duplicate_files,
             in_place_updater::get_update_runtime_info,
             in_place_updater::check_portable_update,
             in_place_updater::install_portable_update,
