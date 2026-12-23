@@ -1287,6 +1287,9 @@ mod tests {
 
         #[test]
         fn repair_rebuild_junction_succeeds_for_junction_missing_and_rejects_overwritten() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let temp = TempDir::new().expect("tempdir");
             let app_data = temp.path().join("app_data");
             let sources = temp.path().join("sources");
@@ -1323,6 +1326,9 @@ mod tests {
 
         #[test]
         fn repair_relink_target_updates_ledger_and_blocks_illegal_targets() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let temp = TempDir::new().expect("tempdir");
             let app_data = temp.path().join("app_data");
             let sources = temp.path().join("sources");
@@ -1374,6 +1380,9 @@ mod tests {
 
         #[test]
         fn repair_remove_orphan_record_unlinks_dangling_and_preserves_real_dir() {
+            let _serial = crate::migrator::GLOBAL_MIGRATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let temp = TempDir::new().expect("tempdir");
             let app_data = temp.path().join("app_data");
             let sources = temp.path().join("sources");

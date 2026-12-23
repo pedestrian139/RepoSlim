@@ -112,6 +112,10 @@ static TX_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Process-wide single-flight transaction lock ensuring at most one migration or restore runs at once.
 pub static GLOBAL_MIGRATION_LOCK: MigrationLock = MigrationLock::new();
 
+/// Serializes unit tests that exercise functions acquiring [`GLOBAL_MIGRATION_LOCK`].
+#[cfg(all(test, windows))]
+pub(crate) static GLOBAL_MIGRATION_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
 /// Non-blocking single-flight lock for migration / restore / recovery transactions.
 #[derive(Debug, Default)]
 pub struct MigrationLock {
