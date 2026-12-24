@@ -811,6 +811,7 @@ mod imp {
         };
         if let Ok(meta) = file.metadata() {
             if meta.is_file() && !meta.file_type().is_symlink() {
+                #[allow(clippy::unnecessary_cast)]
                 let mode = (meta.permissions().mode() & !0o222) as libc::mode_t;
                 // SAFETY: `file.as_raw_fd()` is an open regular non-symlink descriptor owned by `file`.
                 unsafe {
@@ -850,6 +851,7 @@ mod imp {
             if let Some((_, msg)) = ro_info.check_blocking_reason() {
                 return Err(msg);
             }
+            #[allow(clippy::unnecessary_cast)]
             let writable_mode = (ro_meta.permissions().mode() | 0o200) as libc::mode_t;
             // SAFETY: `ro_file.as_raw_fd()` is a verified open regular non-symlink descriptor.
             let rc = unsafe { libc::fchmod(ro_file.as_raw_fd(), writable_mode) };
@@ -914,12 +916,15 @@ mod imp {
                 std::io::Error::last_os_error()
             ));
         }
+        #[allow(clippy::unnecessary_cast)]
         let unit = if st.f_frsize > 0 {
             st.f_frsize
         } else {
             st.f_bsize
         } as u64;
+        #[allow(clippy::unnecessary_cast)]
         let total = (st.f_blocks as u64).saturating_mul(unit);
+        #[allow(clippy::unnecessary_cast)]
         let free = (st.f_bavail as u64).saturating_mul(unit);
         Ok((total, free))
     }
@@ -931,8 +936,7 @@ mod imp {
 
     pub fn extract_drive_letter_display(path: &Path) -> Option<String> {
         let raw = path.to_string_lossy();
-        if raw.starts_with("/Volumes/") {
-            let rest = &raw["/Volumes/".len()..];
+        if let Some(rest) = raw.strip_prefix("/Volumes/") {
             if let Some(name) = rest.split('/').next().filter(|s| !s.is_empty()) {
                 return Some(name.to_string());
             }
@@ -999,11 +1003,10 @@ mod imp {
             } else {
                 root.file_name().map(|n| n.to_string_lossy().into_owned())
             };
-            let mut warnings = Vec::new();
-            warnings.push(
+            let mut warnings = vec![
                 "Unix/macOS 端暂不识别底层 SSD/APFS 物理介质，按保守策略提示：若目标为 SSD/APFS，覆写无法保证清除全部旧闪存页"
                     .to_string(),
-            );
+            ];
             if is_system_drive {
                 warnings.push("系统卷已自动提高安全保留余量（5%，范围 5–32 GiB）".to_string());
                 warnings.push("系统根卷通常不可直接写入，擦除时将自动回退至同卷可写目录".to_string());
