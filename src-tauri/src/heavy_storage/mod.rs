@@ -754,27 +754,33 @@ pub fn inspect_heavy_storage_path_sync(raw_path: &str) -> Option<HeavyStorageAdv
     let drives: Vec<StorageDriveFreeSpace> = Vec::new();
 
     let mut matched = match_heavy_storage_path(&cleaned);
-    let mut registry_distro: Option<(String, u32, String)> = None;
 
     #[cfg(windows)]
-    if let Some((rec, is_docker)) = resolve_registry_wsl_match(&cleaned) {
-        if is_docker {
-            matched = Some(MatchedHeavyStoragePath {
-                id: "docker-desktop",
-                kind: HeavyStorageKind::DockerDesktop,
-                is_vhdx_file: cleaned.to_ascii_lowercase().ends_with(".vhdx"),
-                inferred_distro_name: None,
-            });
+    let registry_distro: Option<(String, u32, String)> =
+        if let Some((rec, is_docker)) = resolve_registry_wsl_match(&cleaned) {
+            if is_docker {
+                matched = Some(MatchedHeavyStoragePath {
+                    id: "docker-desktop",
+                    kind: HeavyStorageKind::DockerDesktop,
+                    is_vhdx_file: cleaned.to_ascii_lowercase().ends_with(".vhdx"),
+                    inferred_distro_name: None,
+                });
+                None
+            } else {
+                let reg = (rec.distro_name.clone(), rec.version, rec.base_path.clone());
+                matched = Some(MatchedHeavyStoragePath {
+                    id: "wsl-distro",
+                    kind: HeavyStorageKind::WslDistro,
+                    is_vhdx_file: cleaned.to_ascii_lowercase().ends_with(".vhdx"),
+                    inferred_distro_name: Some(rec.distro_name),
+                });
+                Some(reg)
+            }
         } else {
-            registry_distro = Some((rec.distro_name.clone(), rec.version, rec.base_path.clone()));
-            matched = Some(MatchedHeavyStoragePath {
-                id: "wsl-distro",
-                kind: HeavyStorageKind::WslDistro,
-                is_vhdx_file: cleaned.to_ascii_lowercase().ends_with(".vhdx"),
-                inferred_distro_name: Some(rec.distro_name),
-            });
-        }
-    }
+            None
+        };
+    #[cfg(not(windows))]
+    let registry_distro: Option<(String, u32, String)> = None;
 
     #[cfg(windows)]
     if matched.is_none() {
