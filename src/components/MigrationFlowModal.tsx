@@ -19,6 +19,10 @@ import {
 } from '../lib/diskSmart';
 import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import {
+  inspectHeavyStoragePath,
+  type HeavyStorageAdvice,
+} from '../lib/heavyStorage';
+import {
   buildDefaultRootForDrive,
   calcRequiredMigrationBytes,
   evaluateRiskConfirmationGate,
@@ -56,6 +60,7 @@ import type {
 } from '../types/contract';
 import { Checkbox } from './Checkbox';
 import type { ToastInput } from './DynamicIslandToast';
+import { HeavyStorageGuideModal } from './HeavyStorageGuideModal';
 import { Notice } from './Notice';
 
 export type MigrationFlowTarget =
@@ -108,6 +113,8 @@ export function MigrationFlowModal({
   const [selectedDriveLetter, setSelectedDriveLetter] = useState<string>('');
   const [targetRoot, setTargetRoot] = useState<string>('');
   const [smartReport, setSmartReport] = useState<DiskSmartReport | null>(null);
+  const [heavyAdvice, setHeavyAdvice] = useState<HeavyStorageAdvice | null>(null);
+  const [showHeavyGuide, setShowHeavyGuide] = useState(false);
 
   // Step 2: Locking processes
   const [checkingLocks, setCheckingLocks] = useState(false);
@@ -161,10 +168,19 @@ export function MigrationFlowModal({
       .catch(() => {
         /* read-only disk health advisory is best-effort and never blocks migration */
       });
+    inspectHeavyStoragePath(sourcePath)
+      .then((res) => {
+        if (alive && !disposedRef.current) {
+          setHeavyAdvice(res);
+        }
+      })
+      .catch(() => {
+        /* read-only heavy storage advisory is best-effort and never blocks normal migration */
+      });
     return () => {
       alive = false;
     };
-  }, [isMigrate, step]);
+  }, [isMigrate, step, sourcePath]);
 
   const targetDiskHealthWarning = useMemo(
     () => getMigrationTargetHealthWarning(smartReport, targetRoot || selectedDriveLetter),
@@ -350,6 +366,7 @@ export function MigrationFlowModal({
   }, [isCloseProtected, onNotify]);
 
   useEffect(() => {
+    if (showHeavyGuide) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && canCloseModal) {
         onClose();
@@ -357,7 +374,7 @@ export function MigrationFlowModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [canCloseModal, onClose]);
+  }, [canCloseModal, onClose, showHeavyGuide]);
 
   const startExecution = useCallback(
     async (fromLockCheck = false) => {
@@ -672,6 +689,21 @@ export function MigrationFlowModal({
                   {stripExtendedPrefix(sourcePath)}
                 </div>
               </div>
+
+              {heavyAdvice && (
+                <Notice tone="warn" title="特殊数据目录风险提示">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 flex-1">{heavyAdvice.migratorHint}</span>
+                    <button
+                      type="button"
+                      className="rs-btn rs-btn-sm shrink-0"
+                      onClick={() => setShowHeavyGuide(true)}
+                    >
+                      查看回收/安全迁移方案
+                    </button>
+                  </div>
+                </Notice>
+              )}
 
               {activeCandidate.status !== 'ready' && activeCandidate.blockReason && (
                 <Notice tone="danger" title="当前目录不可迁移">
@@ -1218,6 +1250,14 @@ export function MigrationFlowModal({
           )}
         </footer>
       </div>
+
+      {showHeavyGuide && heavyAdvice && (
+        <HeavyStorageGuideModal
+          targetPath={sourcePath}
+          onClose={() => setShowHeavyGuide(false)}
+          onNotify={onNotify ?? (() => {})}
+        />
+      )}
     </div>
   );
 }

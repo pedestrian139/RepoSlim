@@ -10,7 +10,6 @@ import {
   type ToastItem,
 } from './components/DynamicIslandToast';
 import { DiskSmartView } from './components/DiskSmartView';
-import { HeavyStorageView } from './components/HeavyStorageView';
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
@@ -67,7 +66,6 @@ export default function App() {
   const [duplicatesMounted, setDuplicatesMounted] = useState(false);
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
-  const [heavyStorageMounted, setHeavyStorageMounted] = useState(false);
   const [diskSmartMounted, setDiskSmartMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
@@ -267,13 +265,11 @@ export default function App() {
       setDuplicatesMounted(true);
     } else if (
       !isWindows &&
-      (view === 'migrator' || view === 'memory' || view === 'heavyStorage' || view === 'diskSmart')
+      (view === 'migrator' || view === 'memory' || view === 'diskSmart')
     ) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
-    } else if (isWindows && view === 'heavyStorage' && !heavyStorageMounted) {
-      setHeavyStorageMounted(true);
     } else if (isWindows && view === 'diskSmart' && !diskSmartMounted) {
       setDiskSmartMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
@@ -284,7 +280,6 @@ export default function App() {
     view,
     duplicatesMounted,
     migratorMounted,
-    heavyStorageMounted,
     diskSmartMounted,
     memoryMounted,
   ]);
@@ -401,7 +396,6 @@ export default function App() {
         isMac={os === 'macos'}
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
-        showHeavyStorage={isWindows}
         showDiskSmart={isWindows}
         onNavigate={setView}
       />
@@ -433,16 +427,6 @@ export default function App() {
                 active={view === 'duplicates'}
                 os={os}
                 onCleaned={() => setLogsVersion((v) => v + 1)}
-                onNotify={notify}
-              />
-            </div>
-          )}
-          {isWindows && heavyStorageMounted && (
-            <div className="h-full" hidden={view !== 'heavyStorage'}>
-              <HeavyStorageView
-                active={view === 'heavyStorage'}
-                os={os}
-                onRequestMigrate={handleRequestMigrateFromSpace}
                 onNotify={notify}
               />
             </div>

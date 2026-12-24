@@ -16,6 +16,11 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatTimestamp, stripExtendedPrefix, toErrorMessage } from '../lib/format';
 import {
+  inspectHeavyStoragePath,
+  matchHeavyStoragePath,
+  type HeavyStorageAdvice,
+} from '../lib/heavyStorage';
+import {
   EXTERNAL_LINK_REASON,
   filterAndSortMigrationCandidates,
   getCandidateBadgeInfo,
@@ -42,6 +47,7 @@ import type {
 import { Checkbox } from './Checkbox';
 import { CliPathsView } from './CliPathsView';
 import type { ToastInput } from './DynamicIslandToast';
+import { HeavyStorageGuideModal } from './HeavyStorageGuideModal';
 import { MigrationFlowModal, type MigrationFlowTarget } from './MigrationFlowModal';
 import { MigrationHealthPanel } from './MigrationHealthPanel';
 import { Notice } from './Notice';
@@ -302,8 +308,10 @@ export function MigratorView({
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [customSourcePath, setCustomSourcePath] = useState('');
   const [customCandidate, setCustomCandidate] = useState<MigrationCandidate | null>(null);
+  const [customHeavyAdvice, setCustomHeavyAdvice] = useState<HeavyStorageAdvice | null>(null);
   const [inspectingCustom, setInspectingCustom] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
+  const [guideTargetPath, setGuideTargetPath] = useState<string | null>(null);
 
   // Migrated ledger state
   const [migratedItems, setMigratedItems] = useState<MigrationHealthEntry[]>([]);
@@ -370,11 +378,17 @@ export function MigratorView({
     if (!trimmed) return;
     setInspectingCustom(true);
     setCustomError(null);
+    setCustomHeavyAdvice(null);
     try {
-      const inspected = await inspectCustomMigrationTarget(trimmed);
+      const [inspected, heavy] = await Promise.all([
+        inspectCustomMigrationTarget(trimmed),
+        inspectHeavyStoragePath(trimmed).catch(() => null),
+      ]);
       setCustomCandidate(inspected);
+      setCustomHeavyAdvice(heavy);
     } catch (e) {
       setCustomCandidate(null);
+      setCustomHeavyAdvice(null);
       setCustomError(`目录体检失败：${toErrorMessage(e)}`);
     } finally {
       setInspectingCustom(false);
@@ -411,7 +425,7 @@ export function MigratorView({
   }, [active, activeTab, cliMounted, loaded, loadCandidates, loadMigrated]);
 
   useEffect(() => {
-    if (!manualModalOpen) return;
+    if (!manualModalOpen || guideTargetPath) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !inspectingCustom) {
         setManualModalOpen(false);
@@ -419,7 +433,7 @@ export function MigratorView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [manualModalOpen, inspectingCustom]);
+  }, [manualModalOpen, inspectingCustom, guideTargetPath]);
 
   function handleRefresh() {
     if (activeTab === 'all') {
@@ -444,13 +458,18 @@ export function MigratorView({
     if (inspectingCustom) return;
     setInspectingCustom(true);
     setCustomError(null);
+    setCustomHeavyAdvice(null);
     try {
       const picked = await pickDirectory({ title: '选择要搬家的本地软件目录' });
       if (!picked) return;
       const cleaned = stripExtendedPrefix(picked);
       setCustomSourcePath(cleaned);
-      const inspected = await inspectCustomMigrationTarget(picked);
+      const [inspected, heavy] = await Promise.all([
+        inspectCustomMigrationTarget(picked),
+        inspectHeavyStoragePath(picked).catch(() => null),
+      ]);
       setCustomCandidate(inspected);
+      setCustomHeavyAdvice(heavy);
     } catch (e) {
       setCustomError(`目录体检失败：${toErrorMessage(e)}`);
     } finally {
@@ -934,12 +953,30 @@ export function MigratorView({
                 </div>
               )}
 
-              {customCandidate && (
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs text-muted">体检结果</div>
-                  {renderCandidateRow(customCandidate, { inModal: true })}
-                </div>
-              )}
+              {customCandidate && (() => {
+                const quickMatch = matchHeavyStoragePath(customCandidate.sourcePath, true);
+                const hintText = customHeavyAdvice?.migratorHint ?? quickMatch?.migratorHint ?? null;
+                return (
+                  <div className="flex flex-col gap-2">
+                    <div className="text-xs text-muted">体检结果</div>
+                    {renderCandidateRow(customCandidate, { inModal: true })}
+                    {hintText && (
+                      <Notice tone="warn" title="检测到特殊数据目录（克制风险提示）">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="min-w-0 flex-1">{hintText}</span>
+                          <button
+                            type="button"
+                            className="rs-btn rs-btn-sm shrink-0"
+                            onClick={() => setGuideTargetPath(customCandidate.sourcePath)}
+                          >
+                            查看回收/安全迁移方案
+                          </button>
+                        </div>
+                      </Notice>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <footer className="flex justify-end border-t border-line px-5 py-3">
@@ -1062,6 +1099,14 @@ export function MigratorView({
             </footer>
           </div>
         </div>
+      )}
+
+      {guideTargetPath && (
+        <HeavyStorageGuideModal
+          targetPath={guideTargetPath}
+          onClose={() => setGuideTargetPath(null)}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

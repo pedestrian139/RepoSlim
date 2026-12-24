@@ -375,7 +375,7 @@ pub fn detect_docker_desktop_in_dirs(
 }
 
 #[cfg(windows)]
-fn read_wsl_distros_from_registry() -> Vec<WslDistroRecord> {
+pub(crate) fn read_wsl_distros_from_registry() -> Vec<WslDistroRecord> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -505,121 +505,6 @@ fn read_wsl_distros_from_registry() -> Vec<WslDistroRecord> {
     }
 
     records
-}
-
-#[cfg(windows)]
-pub(crate) fn detect_wsl_and_docker(
-    system_drive: &str,
-    drives: &[StorageDriveFreeSpace],
-) -> Vec<HeavyStorageItem> {
-    let mut items = Vec::new();
-    let mut docker_roots: Vec<PathBuf> = Vec::new();
-
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        docker_roots.push(PathBuf::from(local_app_data).join("Docker").join("wsl"));
-    }
-
-    for rec in read_wsl_distros_from_registry() {
-        if is_docker_internal_distro(&rec.distro_name) {
-            docker_roots.push(PathBuf::from(&rec.base_path));
-            continue;
-        }
-        let base = PathBuf::from(&rec.base_path);
-        if symlink_meta_no_follow(&base).is_err() {
-            continue;
-        }
-
-        let disk = resolve_wsl_disk_info(&base, rec.version);
-        let on_sys = is_on_system_drive(&disk.disk_path, system_drive);
-        let drive_letter = extract_drive_letter(&disk.disk_path);
-        let open_dir = if disk.vhdx_path.is_some() {
-            Path::new(&disk.disk_path)
-                .parent()
-                .map(|p| normalize_windows_path(&p.to_string_lossy()))
-                .unwrap_or_else(|| rec.base_path.clone())
-        } else {
-            rec.base_path.clone()
-        };
-
-        let wsl_plan = if rec.version == 2 && on_sys {
-            Some(build_wsl_migration_plan(
-                &rec.distro_name,
-                rec.version,
-                disk.vhdx_path.clone(),
-                disk.size_bytes,
-                drives,
-            ))
-        } else {
-            None
-        };
-
-        let (guide_title, guide_steps, risk_level) = if rec.version == 2 && on_sys {
-            (
-                "生成安全导出/导入命令清单（不自动执行 unregister）".to_string(),
-                vec![
-                    "先确认目标盘剩余空间至少为当前 ext4.vhdx 体积的 2 倍（导出包 + 导入镜像会同时短暂存在）。"
-                        .to_string(),
-                    "在下方展开并核对目标盘目录，一键复制命令到 PowerShell / 终端按顺序执行。"
-                        .to_string(),
-                    "迁移完成后启动发行版并按提示恢复默认用户，确认数据完整后再手动删除 .tar 备份。"
-                        .to_string(),
-                ],
-                RiskLevel::Caution,
-            )
-        } else if rec.version == 2 {
-            (
-                "已位于非系统盘".to_string(),
-                vec![
-                    "当前 WSL2 虚拟磁盘已不在系统盘，无需紧急迁移。".to_string(),
-                    "如需回收内部空闲空间，可在 WSL 内清理无用文件后按需压缩 VHDX。".to_string(),
-                ],
-                RiskLevel::SafeGuide,
-            )
-        } else {
-            (
-                "WSL1 发行版（rootfs 目录）".to_string(),
-                vec![
-                    "WSL1 直接使用 NTFS 目录存储 rootfs，建议先在终端执行 wsl --export / wsl --import 迁移至目标盘。"
-                        .to_string(),
-                    "切勿直接移动 BasePath 目录或手工删除文件，以免 Linux 扩展属性丢失。".to_string(),
-                ],
-                RiskLevel::Caution,
-            )
-        };
-
-        items.push(HeavyStorageItem {
-            id: format!("wsl-{}", sanitize_folder_slug(&rec.distro_name).to_ascii_lowercase()),
-            name: format!("WSL{} · {}", rec.version, rec.distro_name),
-            category: HeavyStorageCategory::WslDocker,
-            kind: HeavyStorageKind::WslDistro,
-            path: disk.disk_path,
-            open_dir,
-            drive_letter,
-            on_system_drive: on_sys,
-            size_bytes: disk.size_bytes,
-            detection_source: "Win32 Registry (Lxss)".to_string(),
-            governance_mode: if wsl_plan.is_some() {
-                GovernanceMode::WslExportImport
-            } else {
-                GovernanceMode::OfficialInApp
-            },
-            risk_level,
-            guide_title,
-            guide_steps,
-            warning_note: Some(
-                "RepoSlim 仅生成只读核验与可复制命令清单，绝不代执行破坏性的 wsl --unregister 或直接搬运 ext4.vhdx。"
-                    .to_string(),
-            ),
-            can_prefill_migrator: false,
-            wsl_plan,
-        });
-    }
-
-    if let Some(docker_item) = detect_docker_desktop_in_dirs(&docker_roots, system_drive) {
-        items.push(docker_item);
-    }
-
-    items
 }
 
 #[cfg(test)]

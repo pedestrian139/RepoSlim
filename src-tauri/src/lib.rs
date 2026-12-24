@@ -100,7 +100,7 @@ pub fn run() {
             commands::cli_paths_ipc::rollback_cli_path,
             cli_paths::old_cache_cleaner::trash_cli_old_cache,
             disk_smart::scan_disk_smart_health,
-            heavy_storage::scan_heavy_storage,
+            heavy_storage::inspect_heavy_storage_path,
             duplicate_finder::scan_duplicate_files,
             duplicate_finder::cancel_duplicate_scan,
             duplicate_finder::trash_duplicate_files,

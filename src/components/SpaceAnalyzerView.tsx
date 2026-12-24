@@ -8,6 +8,7 @@ import {
   FolderOpen,
   FolderSync,
   HardDrive,
+  Info,
   Link2,
   LoaderCircle,
   Search,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatBytes, formatDuration, pathKey, stripExtendedPrefix, toErrorMessage } from '../lib/format';
+import { matchHeavyStoragePath } from '../lib/heavyStorage';
 import {
   calcSpaceSharePercent,
   cancelSpaceScan,
@@ -38,6 +40,7 @@ import {
 } from '../lib/tauri';
 import type { RuntimeOS } from '../types/contract';
 import type { ToastInput } from './DynamicIslandToast';
+import { HeavyStorageGuideModal } from './HeavyStorageGuideModal';
 import { Notice } from './Notice';
 import { Segmented } from './Segmented';
 
@@ -86,6 +89,7 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
 
   const [trashTarget, setTrashTarget] = useState<TrashConfirmTarget | null>(null);
   const [trashing, setTrashing] = useState(false);
+  const [guideTargetPath, setGuideTargetPath] = useState<string | null>(null);
 
   const drivesLoadedRef = useRef(false);
   const scanningRef = useRef(false);
@@ -138,9 +142,9 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
     };
   }, []);
 
-  // Escape closes confirmation modal when not mid-trash.
+  // Escape closes confirmation modal when not mid-trash and no guide modal is open above it.
   useEffect(() => {
-    if (!trashTarget) return;
+    if (!trashTarget || guideTargetPath) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !trashingRef.current) {
         setTrashTarget(null);
@@ -148,7 +152,12 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [trashTarget]);
+  }, [trashTarget, guideTargetPath]);
+
+  const currentDirHeavyMatch = useMemo(
+    () => (dirView ? matchHeavyStoragePath(dirView.currentPath, true) : null),
+    [dirView],
+  );
 
   const selectedDriveValue = useMemo(() => {
     if (!isWindows || drives.length === 0) return '';
@@ -329,6 +338,7 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
   const renderDirRow = (item: SpaceItemEntry) => {
     const share = calcSpaceSharePercent(item.size, dirView?.currentSize ?? 0);
     const actionState = getSpaceItemActionState(item, os);
+    const heavyMatch = matchHeavyStoragePath(item.path, item.isDir);
     const canDrill = item.isDir && !item.isLink;
     const trashTitle = item.isProtected
       ? '受保护的系统或用户关键路径，禁止移入回收站'
@@ -380,6 +390,11 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
           {item.isProtected && (
             <span className="rs-pill shrink-0 bg-warn/15 text-warn">受保护</span>
           )}
+          {heavyMatch && (
+            <span className="rs-pill shrink-0 bg-warn/15 text-warn" title={heavyMatch.shortHint}>
+              {heavyMatch.badgeLabel}
+            </span>
+          )}
         </div>
 
         {/* Share bar */}
@@ -414,6 +429,18 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
           >
             <FolderOpen size={14} />
           </button>
+
+          {heavyMatch && (
+            <button
+              type="button"
+              className="rs-btn rs-btn-sm"
+              title={heavyMatch.shortHint}
+              onClick={() => setGuideTargetPath(item.path)}
+            >
+              <Info size={12} />
+              回收/迁移方案
+            </button>
+          )}
 
           {actionState.showMigrate && (
             <button
@@ -660,6 +687,25 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                 </span>
               </div>
 
+              {currentDirHeavyMatch && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-warn/10 px-4 py-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-2 text-fg">
+                    <Info size={14} className="shrink-0 text-warn" />
+                    <span className="rs-pill shrink-0 bg-warn/20 text-warn">
+                      {currentDirHeavyMatch.badgeLabel}
+                    </span>
+                    <span className="truncate text-muted">{currentDirHeavyMatch.shortHint}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-sm shrink-0"
+                    onClick={() => setGuideTargetPath(dirView.currentPath)}
+                  >
+                    查看回收/安全迁移方案
+                  </button>
+                </div>
+              )}
+
               {/* Directory items list */}
               <div className="min-h-0 flex-1 overflow-y-auto">
                 {loadingDir ? (
@@ -698,7 +744,9 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                 {topFiles.length === 0 ? (
                   <div className="py-12 text-center text-xs text-muted">未检测到普通文件</div>
                 ) : (
-                  topFiles.map((file, idx) => (
+                  topFiles.map((file, idx) => {
+                    const heavyMatch = matchHeavyStoragePath(file.path, false);
+                    return (
                     <div
                       key={file.path}
                       className="flex items-center gap-3 border-b border-line/70 px-4 py-2.5 text-xs transition-colors last:border-b-0 hover:bg-hover/50"
@@ -708,8 +756,18 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                       </span>
                       <FileIcon size={14} className="shrink-0 text-muted" />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-fg" title={file.name}>
-                          {file.name}
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-medium text-fg" title={file.name}>
+                            {file.name}
+                          </span>
+                          {heavyMatch && (
+                            <span
+                              className="rs-pill shrink-0 bg-warn/15 text-warn"
+                              title={heavyMatch.shortHint}
+                            >
+                              {heavyMatch.badgeLabel}
+                            </span>
+                          )}
                         </div>
                         <div
                           className="mt-0.5 truncate font-mono text-[11px] text-muted"
@@ -722,6 +780,17 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                         {formatBytes(file.size)}
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
+                        {heavyMatch && (
+                          <button
+                            type="button"
+                            className="rs-btn rs-btn-sm"
+                            title={heavyMatch.shortHint}
+                            onClick={() => setGuideTargetPath(file.path)}
+                          >
+                            <Info size={12} />
+                            回收/迁移方案
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="rs-icon-btn"
@@ -754,7 +823,8 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
                         </button>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -850,6 +920,15 @@ export function SpaceAnalyzerView({ os, active, onRequestMigrate, onNotify }: Pr
             </footer>
           </div>
         </div>
+      )}
+
+      {guideTargetPath && (
+        <HeavyStorageGuideModal
+          targetPath={guideTargetPath}
+          onClose={() => setGuideTargetPath(null)}
+          onRequestMigrate={onRequestMigrate}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

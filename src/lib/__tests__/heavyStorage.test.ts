@@ -2,82 +2,76 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCustomWslCommands,
   evaluateWslTargetSpace,
-  filterHeavyStorageItems,
-  groupHeavyStorageItems,
+  matchHeavyStoragePath,
+  normalizePathSlashes,
   quoteWslArg,
-  summarizeHeavyStorage,
-  toggleExpandedItemId,
-  type HeavyStorageItem,
   type StorageDriveFreeSpace,
 } from '../heavyStorage';
 
 const GB = 1024 * 1024 * 1024;
 
-function makeItem(overrides: Partial<HeavyStorageItem> = {}): HeavyStorageItem {
-  return {
-    id: 'item-1',
-    name: 'Test Item',
-    category: 'chat_office',
-    kind: 'we_chat',
-    path: 'C:\\Users\\Alice\\Documents\\WeChat Files',
-    openDir: 'C:\\Users\\Alice\\Documents\\WeChat Files',
-    driveLetter: 'C:',
-    onSystemDrive: true,
-    sizeBytes: 5 * GB,
-    detectionSource: '3ebffe94.ini',
-    governanceMode: 'official_in_app',
-    riskLevel: 'safe_guide',
-    guideTitle: 'Guide',
-    guideSteps: ['Step 1'],
-    warningNote: null,
-    canPrefillMigrator: false,
-    wslPlan: null,
-    ...overrides,
-  };
-}
-
 describe('heavyStorage helpers', () => {
-  it('summarizes totals and system drive breakdown by category', () => {
-    const empty = summarizeHeavyStorage([]);
-    expect(empty.totalBytes).toBe(0);
-    expect(empty.systemDriveTotalBytes).toBe(0);
-    expect(empty.systemDriveCount).toBe(0);
-
-    const items: HeavyStorageItem[] = [
-      makeItem({ id: 'wsl-1', category: 'wsl_docker', kind: 'wsl_distro', sizeBytes: 20 * GB, onSystemDrive: true }),
-      makeItem({ id: 'docker', category: 'wsl_docker', kind: 'docker_desktop', sizeBytes: 12 * GB, onSystemDrive: false, driveLetter: 'D:' }),
-      makeItem({ id: 'wechat', category: 'chat_office', kind: 'we_chat', sizeBytes: 8 * GB, onSystemDrive: true }),
-      makeItem({ id: 'qq', category: 'chat_office', kind: 'qq', sizeBytes: 4 * GB, onSystemDrive: false, driveLetter: 'E:' }),
-    ];
-
-    const summary = summarizeHeavyStorage(items);
-    expect(summary.totalBytes).toBe(44 * GB);
-    expect(summary.systemDriveTotalBytes).toBe(28 * GB);
-    expect(summary.systemDriveCount).toBe(2);
-    expect(summary.wslDockerBytes).toBe(32 * GB);
-    expect(summary.wslDockerSystemBytes).toBe(20 * GB);
-    expect(summary.wslDockerCount).toBe(2);
-    expect(summary.chatOfficeBytes).toBe(12 * GB);
-    expect(summary.chatOfficeSystemBytes).toBe(8 * GB);
-    expect(summary.chatOfficeCount).toBe(2);
+  it('normalizes Windows and POSIX paths with forward slashes', () => {
+    expect(normalizePathSlashes('\\\\?\\c:\\Users\\Alice\\WeChat Files\\')).toBe(
+      'C:/Users/Alice/WeChat Files',
+    );
+    expect(normalizePathSlashes('"d:\\\\WSL\\\\Ubuntu\\\\ext4.vhdx"')).toBe(
+      'D:/WSL/Ubuntu/ext4.vhdx',
+    );
+    expect(normalizePathSlashes('\\\\?\\D:\\')).toBe('D:/');
+    expect(normalizePathSlashes('/Users/alice/Downloads/')).toBe('/Users/alice/Downloads');
   });
 
-  it('filters by category and C-drive-only, sorting C-drive items first by size desc', () => {
-    const items: HeavyStorageItem[] = [
-      makeItem({ id: 'big-d', category: 'wsl_docker', sizeBytes: 50 * GB, onSystemDrive: false, driveLetter: 'D:' }),
-      makeItem({ id: 'small-c', category: 'chat_office', sizeBytes: 2 * GB, onSystemDrive: true }),
-      makeItem({ id: 'big-c', category: 'wsl_docker', sizeBytes: 18 * GB, onSystemDrive: true }),
-    ];
+  it('matches WSL2, Docker Desktop, generic VHDX, and chat/office paths accurately', () => {
+    const wsl = matchHeavyStoragePath(
+      '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc\\LocalState\\ext4.vhdx',
+      false,
+    );
+    expect(wsl?.kind).toBe('wsl_distro');
+    expect(wsl?.isVhdxFile).toBe(true);
 
-    const cOnly = filterHeavyStorageItems(items, { category: 'all', onlySystemDrive: true });
-    expect(cOnly.map((i) => i.id)).toEqual(['big-c', 'small-c']);
+    const dockerVhdx = matchHeavyStoragePath(
+      'C:\\Users\\Alice\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx',
+      false,
+    );
+    expect(dockerVhdx?.kind).toBe('docker_desktop');
+    expect(dockerVhdx?.isVhdxFile).toBe(true);
 
-    const wslAll = filterHeavyStorageItems(items, { category: 'wsl_docker', onlySystemDrive: false });
-    expect(wslAll.map((i) => i.id)).toEqual(['big-c', 'big-d']);
+    const dockerDir = matchHeavyStoragePath('D:\\Docker\\wsl', true);
+    expect(dockerDir?.kind).toBe('docker_desktop');
+    expect(dockerDir?.isVhdxFile).toBe(false);
 
-    const grouped = groupHeavyStorageItems(items);
-    expect(grouped.wslDocker.map((i) => i.id)).toEqual(['big-d', 'big-c']);
-    expect(grouped.chatOffice.map((i) => i.id)).toEqual(['small-c']);
+    const genericVhdx = matchHeavyStoragePath('E:\\VMs\\dev.vhdx', false);
+    expect(genericVhdx?.kind).toBe('vhdx_disk');
+
+    expect(matchHeavyStoragePath('C:\\Users\\Alice\\Documents\\WeChat Files', true)?.id).toBe(
+      'wechat-3x',
+    );
+    expect(matchHeavyStoragePath('D:\\Data\\xwechat_files', true)?.id).toBe('wechat-4x');
+    expect(matchHeavyStoragePath('C:\\Users\\Alice\\Documents\\Tencent Files', true)?.kind).toBe(
+      'qq',
+    );
+    expect(matchHeavyStoragePath('C:\\Users\\Alice\\Documents\\WXWork', true)?.kind).toBe(
+      'we_com',
+    );
+    expect(matchHeavyStoragePath('C:\\Users\\Alice\\AppData\\Roaming\\DingTalk', true)?.kind).toBe(
+      'ding_talk',
+    );
+    expect(matchHeavyStoragePath('C:\\Users\\Alice\\AppData\\Roaming\\LarkShell', true)?.kind).toBe(
+      'feishu',
+    );
+    expect(
+      matchHeavyStoragePath('C:\\Users\\Alice\\AppData\\Roaming\\Telegram Desktop\\tdata', true)
+        ?.kind,
+    ).toBe('telegram');
+  });
+
+  it('does not false-positive on ordinary software or project paths', () => {
+    expect(matchHeavyStoragePath('C:\\Projects\\my-wechat-bot\\src', true)).toBeNull();
+    expect(matchHeavyStoragePath('D:\\Code\\docker-demo', true)).toBeNull();
+    expect(matchHeavyStoragePath('C:\\Program Files\\Git', true)).toBeNull();
+    expect(matchHeavyStoragePath('D:\\Games\\Cyberpunk 2077', true)).toBeNull();
+    expect(matchHeavyStoragePath('/Users/alice/Projects/reposlim', true)).toBeNull();
   });
 
   it('quotes WSL args and builds safe migration commands', () => {
@@ -119,17 +113,5 @@ describe('heavyStorage helpers', () => {
     const unknownF = evaluateWslTargetSpace(10 * GB, 'F:\\WSL\\Ubuntu', drives);
     expect(unknownF.insufficient).toBe(false);
     expect(unknownF.freeBytes).toBeNull();
-  });
-
-  it('toggles expanded item ids immutably', () => {
-    const initial = new Set(['wsl-1']);
-    const afterAdd = toggleExpandedItemId(initial, 'wechat-3x');
-    expect(initial.has('wechat-3x')).toBe(false);
-    expect(afterAdd.has('wsl-1')).toBe(true);
-    expect(afterAdd.has('wechat-3x')).toBe(true);
-
-    const afterRemove = toggleExpandedItemId(afterAdd, 'wsl-1');
-    expect(afterRemove.has('wsl-1')).toBe(false);
-    expect(afterRemove.has('wechat-3x')).toBe(true);
   });
 });

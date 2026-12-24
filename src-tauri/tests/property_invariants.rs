@@ -31,8 +31,11 @@ use reposlim_lib::duplicate_finder::{
 use reposlim_lib::heavy_storage::chat_apps::{
     parse_qq_userdata_info_ini, parse_wechat_3ebffe94_ini, parse_wechat_4_config,
 };
+use reposlim_lib::heavy_storage::vhdx::parse_vhdx_virtual_size_from_reader;
 use reposlim_lib::heavy_storage::wsl::{evaluate_migration_space, quote_wsl_arg};
-use reposlim_lib::heavy_storage::StorageDriveFreeSpace;
+use reposlim_lib::heavy_storage::{
+    match_heavy_storage_path, normalize_path_slashes, StorageDriveFreeSpace,
+};
 #[cfg(windows)]
 use reposlim_lib::in_place_updater::cleanup_stale_old_files_for_exe;
 use reposlim_lib::memory_cleaner::{
@@ -617,6 +620,19 @@ proptest! {
         };
         let (req, _) = evaluate_migration_space(vhdx_bytes, Some(&drive));
         prop_assert_eq!(req, vhdx_bytes.saturating_mul(2));
+    }
+
+    #[test]
+    fn p19b_vhdx_parser_and_path_helpers_never_panic(
+        buf in proptest::collection::vec(any::<u8>(), 0..2048),
+        raw_path in ".{0,80}",
+    ) {
+        let mut cursor = std::io::Cursor::new(&buf);
+        let _ = parse_vhdx_virtual_size_from_reader(&mut cursor, buf.len() as u64);
+
+        let norm = normalize_path_slashes(&raw_path);
+        prop_assert!(!norm.contains('\\'));
+        let _ = match_heavy_storage_path(&raw_path);
     }
 
     #[test]

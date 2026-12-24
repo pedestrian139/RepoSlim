@@ -3,6 +3,8 @@ use super::{
     normalize_windows_path, symlink_meta_no_follow, GovernanceMode, HeavyStorageCategory,
     HeavyStorageItem, HeavyStorageKind, RiskLevel,
 };
+#[cfg(windows)]
+use super::normalize_path_slashes;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
@@ -17,6 +19,160 @@ pub struct ChatEnvPaths {
     pub public_docs_dir: Option<PathBuf>,
     pub wechat_reg_path: Option<String>,
     pub wecom_reg_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChatAppGuideMeta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub kind: HeavyStorageKind,
+    pub governance_mode: GovernanceMode,
+    pub risk_level: RiskLevel,
+    pub guide_title: &'static str,
+    pub guide_steps: &'static [&'static str],
+    pub warning_note: &'static str,
+    pub migrator_hint: &'static str,
+    pub allow_migrator_prefill: bool,
+}
+
+pub(crate) fn chat_app_guide_meta(id: &str) -> Option<ChatAppGuideMeta> {
+    match id {
+        "wechat-3x" => Some(ChatAppGuideMeta {
+            id: "wechat-3x",
+            name: "微信 (WeChat Files)",
+            kind: HeavyStorageKind::WeChat,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::SafeGuide,
+            guide_title: "微信客户端内置无损迁移",
+            guide_steps: &[
+                "打开微信 PC 版 → 左下角菜单「≡」→ 设置 → 文件管理。",
+                "点击「更改」选择非系统盘目录（如 D:\\WeChatFiles）。",
+                "等待微信自动搬运聊天记录并重启客户端，避免直接手动拖拽文件夹。",
+            ],
+            warning_note: "请勿在微信运行期间强杀进程或直接移动 WeChat Files 目录。",
+            migrator_hint: "检测到微信数据目录（WeChat Files），建议优先在微信「设置 → 文件管理」中修改存储路径，由客户端无损迁移；若确需目录联接搬家，请先完全退出微信。",
+            allow_migrator_prefill: false,
+        }),
+        "wechat-4x" => Some(ChatAppGuideMeta {
+            id: "wechat-4x",
+            name: "微信 4.x (xwechat_files)",
+            kind: HeavyStorageKind::WeChat,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::SafeGuide,
+            guide_title: "微信 4.x 客户端内置迁移",
+            guide_steps: &[
+                "打开微信 4.x → 左下角菜单「≡」→ 设置 → 账号与存储。",
+                "在存储位置点击「更改」选择非系统盘目标文件夹。",
+                "可在同一页面使用「存储空间管理」清理历史视频与大文件缓存。",
+            ],
+            warning_note: "新旧版本目录可能并存，请在确认无旧记录依赖后再清理。",
+            migrator_hint: "检测到微信 4.x 数据目录（xwechat_files），建议优先在微信「设置 → 账号与存储」中修改存储位置，避免直接移动导致索引异常。",
+            allow_migrator_prefill: false,
+        }),
+        "qq-tencent-files" => Some(ChatAppGuideMeta {
+            id: "qq-tencent-files",
+            name: "QQ / QQNT (Tencent Files)",
+            kind: HeavyStorageKind::Qq,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::SafeGuide,
+            guide_title: "QQ 客户端内置更改文件目录",
+            guide_steps: &[
+                "打开 QQ / QQNT → 左下角菜单 → 设置 → 存储管理（旧版为「文件管理」）。",
+                "点击「更改」选择非系统盘目录，由 QQ 自动完成数据搬迁。",
+                "可同步点击「清理」释放临时图片与群文件缓存。",
+            ],
+            warning_note: "请先等待 QQ 客户端内置迁移完成，切勿直接强杀进程。",
+            migrator_hint: "检测到 QQ 数据目录（Tencent Files），建议优先在 QQ「设置 → 存储管理」中更改文件目录，不建议直接做 NTFS 联接迁移。",
+            allow_migrator_prefill: false,
+        }),
+        "wecom-wxwork" => Some(ChatAppGuideMeta {
+            id: "wecom-wxwork",
+            name: "企业微信 (WXWork)",
+            kind: HeavyStorageKind::WeCom,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::SafeGuide,
+            guide_title: "企业微信内置更改存储位置",
+            guide_steps: &[
+                "打开企业微信 → 左下角菜单 → 设置 → 文档/文件管理。",
+                "点击「更改」将文件存储位置迁移到非系统盘目录。",
+                "必要时在「通用 → 存储空间」中按时间段清理群聊缓存。",
+            ],
+            warning_note: "企业数据可能含重要工作文档，请优先使用官方设置内迁移。",
+            migrator_hint: "检测到企业微信数据目录（WXWork），建议优先在企业微信「设置 → 文档/文件管理」中更改存储位置，避免工作文档受损。",
+            allow_migrator_prefill: false,
+        }),
+        "dingtalk" => Some(ChatAppGuideMeta {
+            id: "dingtalk",
+            name: "钉钉 (DingTalk)",
+            kind: HeavyStorageKind::DingTalk,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::Caution,
+            guide_title: "钉钉缓存与文件目录治理",
+            guide_steps: &[
+                "打开钉钉 → 头像 → 设置 → 通用 / 文件接收，修改默认文件保存目录至非系统盘。",
+                "在设置 → 存储管理中优先清理图片、视频及历史缓存。",
+                "如整个 AppData\\DingTalk 仍过大，请先完全退出钉钉后再评估目录迁移。",
+            ],
+            warning_note: "钉钉运行期间会占用本地 SQLite 数据库文件，禁止在线移动。",
+            migrator_hint: "检测到钉钉数据目录，建议优先在钉钉设置中清理缓存并修改默认文件保存目录；如需搬家，请先完全退出钉钉进程。",
+            allow_migrator_prefill: false,
+        }),
+        "feishu-larkshell" => Some(ChatAppGuideMeta {
+            id: "feishu-larkshell",
+            name: "飞书 (LarkShell)",
+            kind: HeavyStorageKind::Feishu,
+            governance_mode: GovernanceMode::OfficialInApp,
+            risk_level: RiskLevel::Caution,
+            guide_title: "飞书存储空间与缓存清理",
+            guide_steps: &[
+                "打开飞书 → 左上角头像 → 设置 → 通用 → 存储空间。",
+                "优先清理缓存数据，并在「文件」设置中将默认下载目录改为非系统盘。",
+                "如需迁移完整数据目录，请先完全退出飞书客户端后再操作。",
+            ],
+            warning_note: "LarkShell 内含加密消息索引与离线文档缓存，请优先在飞书内清理。",
+            migrator_hint: "检测到飞书数据目录（LarkShell），建议优先在飞书「设置 → 通用 → 存储空间」中清理缓存并调整下载路径。",
+            allow_migrator_prefill: false,
+        }),
+        "telegram-tdata" => Some(ChatAppGuideMeta {
+            id: "telegram-tdata",
+            name: "Telegram Desktop (tdata)",
+            kind: HeavyStorageKind::Telegram,
+            governance_mode: GovernanceMode::MigratorOrCache,
+            risk_level: RiskLevel::Caution,
+            guide_title: "缓存清理优先，或完全退出后使用软件搬家",
+            guide_steps: &[
+                "建议先打开 Telegram → Settings → Advanced → Manage local storage，清理本地媒体缓存（云端消息不会丢失）。",
+                "若仍需将 tdata 整体迁出 C 盘，请先完全退出 Telegram，再使用 RepoSlim「软件搬家」并保持登录态核验。",
+            ],
+            warning_note: "tdata 包含当前设备登录会话密钥，严禁在运行中强行移动或误删。",
+            migrator_hint: "检测到 Telegram 数据目录（tdata），建议先在客户端内清理本地媒体缓存；如需整体搬家，请先完全退出 Telegram 并保留会话备份。",
+            allow_migrator_prefill: true,
+        }),
+        _ => None,
+    }
+}
+
+fn push_meta_candidate(
+    candidates: &mut Vec<PendingChatCandidate>,
+    id: &str,
+    path: PathBuf,
+    detection_source: String,
+) {
+    if let Some(meta) = chat_app_guide_meta(id) {
+        candidates.push(PendingChatCandidate {
+            id: meta.id.to_string(),
+            name: meta.name.to_string(),
+            kind: meta.kind,
+            path,
+            detection_source,
+            governance_mode: meta.governance_mode,
+            risk_level: meta.risk_level,
+            guide_title: meta.guide_title.to_string(),
+            guide_steps: meta.guide_steps.iter().map(|s| (*s).to_string()).collect(),
+            warning_note: Some(meta.warning_note.to_string()),
+            allow_migrator_prefill: meta.allow_migrator_prefill,
+        });
+    }
 }
 
 struct PendingChatCandidate {
@@ -212,23 +368,7 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
             "默认文档目录回退".to_string(),
         )
     };
-    candidates.push(PendingChatCandidate {
-        id: "wechat-3x".to_string(),
-        name: "微信 (WeChat Files)".to_string(),
-        kind: HeavyStorageKind::WeChat,
-        path: wechat_path,
-        detection_source: wechat_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::SafeGuide,
-        guide_title: "微信客户端内置无损迁移".to_string(),
-        guide_steps: vec![
-            "打开微信 PC 版 → 左下角菜单「≡」→ 设置 → 文件管理。".to_string(),
-            "点击「更改」选择非系统盘目录（如 D:\\WeChatFiles）。".to_string(),
-            "等待微信自动搬运聊天记录并重启客户端，避免直接手动拖拽文件夹。".to_string(),
-        ],
-        warning_note: Some("请勿在微信运行期间强杀进程或直接移动 WeChat Files 目录。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "wechat-3x", wechat_path, wechat_src);
 
     // 2. WeChat 4.x (xwechat_files)
     let xwechat_cfg_candidates = [
@@ -257,23 +397,7 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
                 "默认文档目录回退 (xwechat_files)".to_string(),
             )
         });
-    candidates.push(PendingChatCandidate {
-        id: "wechat-4x".to_string(),
-        name: "微信 4.x (xwechat_files)".to_string(),
-        kind: HeavyStorageKind::WeChat,
-        path: xwechat_path,
-        detection_source: xwechat_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::SafeGuide,
-        guide_title: "微信 4.x 客户端内置迁移".to_string(),
-        guide_steps: vec![
-            "打开微信 4.x → 左下角菜单「≡」→ 设置 → 账号与存储。".to_string(),
-            "在存储位置点击「更改」选择非系统盘目标文件夹。".to_string(),
-            "可在同一页面使用「存储空间管理」清理历史视频与大文件缓存。".to_string(),
-        ],
-        warning_note: Some("新旧版本目录可能并存，请在确认无旧记录依赖后再清理。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "wechat-4x", xwechat_path, xwechat_src);
 
     // 3. QQ / QQNT
     let mut qq_ini_paths = Vec::new();
@@ -299,23 +423,7 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
                 "默认文档目录回退".to_string(),
             )
         });
-    candidates.push(PendingChatCandidate {
-        id: "qq-tencent-files".to_string(),
-        name: "QQ / QQNT (Tencent Files)".to_string(),
-        kind: HeavyStorageKind::Qq,
-        path: qq_path,
-        detection_source: qq_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::SafeGuide,
-        guide_title: "QQ 客户端内置更改文件目录".to_string(),
-        guide_steps: vec![
-            "打开 QQ / QQNT → 左下角菜单 → 设置 → 存储管理（旧版为「文件管理」）。".to_string(),
-            "点击「更改」选择非系统盘目录，由 QQ 自动完成数据搬迁。".to_string(),
-            "可同步点击「清理」释放临时图片与群文件缓存。".to_string(),
-        ],
-        warning_note: Some("请先等待 QQ 客户端内置迁移完成，切勿直接强杀进程。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "qq-tencent-files", qq_path, qq_src);
 
     // 4. WeCom (企业微信)
     let (wecom_path, wecom_src) = if let Some(reg) = env
@@ -335,23 +443,7 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
             "标准 AppData 目录 (WXWork)".to_string(),
         )
     };
-    candidates.push(PendingChatCandidate {
-        id: "wecom-wxwork".to_string(),
-        name: "企业微信 (WXWork)".to_string(),
-        kind: HeavyStorageKind::WeCom,
-        path: wecom_path,
-        detection_source: wecom_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::SafeGuide,
-        guide_title: "企业微信内置更改存储位置".to_string(),
-        guide_steps: vec![
-            "打开企业微信 → 左下角菜单 → 设置 → 文档/文件管理。".to_string(),
-            "点击「更改」将文件存储位置迁移到非系统盘目录。".to_string(),
-            "必要时在「通用 → 存储空间」中按时间段清理群聊缓存。".to_string(),
-        ],
-        warning_note: Some("企业数据可能含重要工作文档，请优先使用官方设置内迁移。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "wecom-wxwork", wecom_path, wecom_src);
 
     // 5. DingTalk (钉钉)
     let dingtalk_appdata = env.appdata_dir.join("DingTalk");
@@ -361,23 +453,7 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
     } else {
         (dingtalk_docs, "标准文档目录".to_string())
     };
-    candidates.push(PendingChatCandidate {
-        id: "dingtalk".to_string(),
-        name: "钉钉 (DingTalk)".to_string(),
-        kind: HeavyStorageKind::DingTalk,
-        path: dt_path,
-        detection_source: dt_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::Caution,
-        guide_title: "钉钉缓存与文件目录治理".to_string(),
-        guide_steps: vec![
-            "打开钉钉 → 头像 → 设置 → 通用 / 文件接收，修改默认文件保存目录至非系统盘。".to_string(),
-            "在设置 → 存储管理中优先清理图片、视频及历史缓存。".to_string(),
-            "如整个 AppData\\DingTalk 仍过大，请先完全退出钉钉后再评估目录迁移。".to_string(),
-        ],
-        warning_note: Some("钉钉运行期间会占用本地 SQLite 数据库文件，禁止在线移动。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "dingtalk", dt_path, dt_src);
 
     // 6. Feishu / Lark (飞书)
     let feishu_appdata = env.appdata_dir.join("LarkShell");
@@ -387,43 +463,15 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
     } else {
         (feishu_local, "标准 LocalAppData 目录 (LarkShell)".to_string())
     };
-    candidates.push(PendingChatCandidate {
-        id: "feishu-larkshell".to_string(),
-        name: "飞书 (LarkShell)".to_string(),
-        kind: HeavyStorageKind::Feishu,
-        path: feishu_path,
-        detection_source: feishu_src,
-        governance_mode: GovernanceMode::OfficialInApp,
-        risk_level: RiskLevel::Caution,
-        guide_title: "飞书存储空间与缓存清理".to_string(),
-        guide_steps: vec![
-            "打开飞书 → 左上角头像 → 设置 → 通用 → 存储空间。".to_string(),
-            "优先清理缓存数据，并在「文件」设置中将默认下载目录改为非系统盘。".to_string(),
-            "如需迁移完整数据目录，请先完全退出飞书客户端后再操作。".to_string(),
-        ],
-        warning_note: Some("LarkShell 内含加密消息索引与离线文档缓存，请优先在飞书内清理。".to_string()),
-        allow_migrator_prefill: false,
-    });
+    push_meta_candidate(&mut candidates, "feishu-larkshell", feishu_path, feishu_src);
 
     // 7. Telegram Desktop (tdata)
-    candidates.push(PendingChatCandidate {
-        id: "telegram-tdata".to_string(),
-        name: "Telegram Desktop (tdata)".to_string(),
-        kind: HeavyStorageKind::Telegram,
-        path: env.appdata_dir.join("Telegram Desktop").join("tdata"),
-        detection_source: "标准 AppData\\Telegram Desktop\\tdata".to_string(),
-        governance_mode: GovernanceMode::MigratorOrCache,
-        risk_level: RiskLevel::Caution,
-        guide_title: "缓存清理优先，或完全退出后使用软件搬家".to_string(),
-        guide_steps: vec![
-            "建议先打开 Telegram → Settings → Advanced → Manage local storage，清理本地媒体缓存（云端消息不会丢失）。"
-                .to_string(),
-            "若仍需将 tdata 整体迁出 C 盘，请先完全退出 Telegram，再使用 RepoSlim「软件搬家」并保持登录态核验。"
-                .to_string(),
-        ],
-        warning_note: Some("tdata 包含当前设备登录会话密钥，严禁在运行中强行移动或误删。".to_string()),
-        allow_migrator_prefill: true,
-    });
+    push_meta_candidate(
+        &mut candidates,
+        "telegram-tdata",
+        env.appdata_dir.join("Telegram Desktop").join("tdata"),
+        "标准 AppData\\Telegram Desktop\\tdata".to_string(),
+    );
 
     // Deduplicate existing non-symlink directories before computing sizes concurrently.
     let mut seen: HashSet<String> = HashSet::new();
@@ -468,7 +516,24 @@ pub fn detect_chat_apps_with_env(env: &ChatEnvPaths, system_drive: &str) -> Vec<
 }
 
 #[cfg(windows)]
-pub(crate) fn detect_chat_apps(system_drive: &str) -> Vec<HeavyStorageItem> {
+fn is_same_or_child_slash_path(target_slash: &str, base_slash: &str) -> bool {
+    let t = target_slash.to_ascii_lowercase();
+    let b = base_slash.to_ascii_lowercase();
+    if b.is_empty() {
+        return false;
+    }
+    t == b || t.starts_with(&format!("{b}/"))
+}
+
+/// Read-only check whether `raw_path` equals or lies inside a configured Windows chat/office data directory
+/// (without computing directory sizes).
+#[cfg(windows)]
+pub(crate) fn match_configured_chat_app_path(raw_path: &str) -> Option<&'static str> {
+    let target = normalize_path_slashes(raw_path);
+    if target.is_empty() {
+        return None;
+    }
+
     let user_profile = std::env::var("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(r"C:\Users\Default"));
@@ -483,26 +548,83 @@ pub(crate) fn detect_chat_apps(system_drive: &str) -> Vec<HeavyStorageItem> {
     let appdata_dir = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| user_profile.join("AppData").join("Roaming"));
-    let local_appdata_dir = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_profile.join("AppData").join("Local"));
     let public_docs_dir = std::env::var("PUBLIC")
         .ok()
         .map(|p| PathBuf::from(p).join("Documents"));
 
-    let wechat_reg_path = super::read_hkcu_string(r"Software\Tencent\WeChat", "FileSavePath");
-    let wecom_reg_path = super::read_hkcu_string(r"Software\Tencent\WXWork", "DataLocationPath");
+    let mut configured: Vec<(&'static str, PathBuf)> = Vec::new();
 
-    let env = ChatEnvPaths {
-        user_profile,
-        documents_dir,
-        appdata_dir,
-        local_appdata_dir,
-        public_docs_dir,
-        wechat_reg_path,
-        wecom_reg_path,
-    };
-    detect_chat_apps_with_env(&env, system_drive)
+    // WeChat 3.x
+    let wechat_ini = appdata_dir
+        .join("Tencent")
+        .join("WeChat")
+        .join("All Users")
+        .join("config")
+        .join("3ebffe94.ini");
+    if let Some(p) = read_config_text(&wechat_ini)
+        .and_then(|txt| parse_wechat_3ebffe94_ini(&txt, &documents_dir))
+    {
+        configured.push(("wechat-3x", p));
+    } else if let Some(reg) = super::read_hkcu_string(r"Software\Tencent\WeChat", "FileSavePath")
+        .as_deref()
+        .and_then(|r| resolve_folder_with_optional_child(r, "WeChat Files"))
+    {
+        configured.push(("wechat-3x", reg));
+    }
+
+    // WeChat 4.x
+    for cfg in [
+        appdata_dir
+            .join("Tencent")
+            .join("xwechat")
+            .join("config")
+            .join("global_config"),
+        appdata_dir
+            .join("Tencent")
+            .join("xwechat")
+            .join("All Users")
+            .join("config")
+            .join("3ebffe94.ini"),
+    ] {
+        if let Some(p) =
+            read_config_text(&cfg).and_then(|txt| parse_wechat_4_config(&txt, &documents_dir))
+        {
+            configured.push(("wechat-4x", p));
+            break;
+        }
+    }
+
+    // QQ / QQNT
+    let mut qq_ini_paths = Vec::new();
+    if let Some(public_docs) = public_docs_dir {
+        qq_ini_paths.push(public_docs.join("Tencent").join("QQ").join("UserDataInfo.ini"));
+    }
+    qq_ini_paths.push(appdata_dir.join("Tencent").join("QQ").join("UserDataInfo.ini"));
+    for ini in qq_ini_paths {
+        if let Some(p) =
+            read_config_text(&ini).and_then(|txt| parse_qq_userdata_info_ini(&txt, &documents_dir))
+        {
+            configured.push(("qq-tencent-files", p));
+            break;
+        }
+    }
+
+    // WeCom
+    if let Some(reg) = super::read_hkcu_string(r"Software\Tencent\WXWork", "DataLocationPath")
+        .as_deref()
+        .and_then(|r| resolve_folder_with_optional_child(r, "WXWork"))
+    {
+        configured.push(("wecom-wxwork", reg));
+    }
+
+    for (id, path) in configured {
+        let base = normalize_path_slashes(&path.to_string_lossy());
+        if is_same_or_child_slash_path(&target, &base) {
+            return Some(id);
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
