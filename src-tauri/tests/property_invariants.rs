@@ -1087,3 +1087,351 @@ fn p20_disk_smart_rejects_uniform_buffers() {
         assert!(parse_ata_smart_attributes(&ata).is_err());
     }
 }
+
+// ===========================================================================
+// Batch 4: Isolated File Shredder & Free-Space Wiper Invariants (TempDir only)
+// ===========================================================================
+
+proptest! {
+    #[test]
+    fn p_shred_4_free_space_plan_never_exceeds_headroom_above_reserve(
+        total_bytes in 0u64..=(16u64 * 1024 * 1024 * 1024 * 1024),
+        free_ratio in 0u64..=100u64,
+        is_system in any::<bool>(),
+    ) {
+        use reposlim_lib::shredder::policy::{compute_free_space_plan, compute_live_step_bytes};
+        let free_bytes = total_bytes.saturating_mul(free_ratio) / 100;
+        let plan = compute_free_space_plan(total_bytes, free_bytes, is_system);
+        prop_assert!(plan.reserve_bytes <= total_bytes);
+        prop_assert!(plan.planned_write_bytes <= free_bytes.saturating_sub(plan.reserve_bytes));
+        prop_assert_eq!(compute_live_step_bytes(plan.reserve_bytes, plan.reserve_bytes, 1_000_000, 1_000_000, 4096), 0);
+        prop_assert_eq!(compute_live_step_bytes(plan.reserve_bytes.saturating_sub(1), plan.reserve_bytes, 1_000_000, 1_000_000, 4096), 0);
+    }
+}
+
+#[test]
+fn p_shred_1_policy_blocks_system_namespaces_ads_and_migrated_dirs() {
+    use reposlim_lib::shredder::policy::ShredPolicyContext;
+    let ctx = ShredPolicyContext::from_parts(
+        Some(PathBuf::from(r"C:\Users\bob")),
+        vec![r"C:\Users\bob\AppData\Roaming\RepoSlim".to_string()],
+        vec![r"E:\MigratedApps\SteamLibrary".to_string()],
+    );
+    for blocked in [
+        r"C:\Windows\System32\kernel32.dll",
+        r"\??\C:\Windows\System32\cmd.exe",
+        r"\\.\PhysicalDrive0",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\foo",
+        r"D:\proj\.git\HEAD",
+        r"D:\proj\.env",
+        r"D:\proj\.ssh\id_ed25519",
+        r"D:\notes\secret.txt:ads",
+        r"E:\MigratedApps\SteamLibrary\common\game.exe",
+        r"C:\Users\bob\AppData\Roaming\RepoSlim\migrations.json",
+        "/System/Library/Kernels/kernel",
+        "/etc/shadow",
+    ] {
+        assert!(ctx.check_path(blocked).is_err(), "should block: {blocked}");
+    }
+}
+
+#[test]
+fn p_shred_2_rejects_directory_symlink_and_hardlink_preserving_data() {
+    use reposlim_lib::shredder::engine::shred_files_core;
+    use reposlim_lib::shredder::ShredPassMode;
+
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("appdata");
+    fs::create_dir_all(&app_data).unwrap();
+
+    // 1. Directory must be rejected.
+    let sub_dir = tmp.path().join("folder");
+    fs::create_dir(&sub_dir).unwrap();
+
+    // 2. Hardlink pair must both be rejected and content preserved.
+    let orig = tmp.path().join("original.bin");
+    let link = tmp.path().join("hardlink.bin");
+    let payload = b"DO_NOT_CORRUPT_HARDLINK_CONTENT_123456";
+    fs::write(&orig, payload).unwrap();
+    fs::hard_link(&orig, &link).unwrap();
+
+    // 3. Symlink (when OS allows creating one without elevation).
+    let sym_target = tmp.path().join("sym_target.txt");
+    let sym_path = tmp.path().join("sym_link.txt");
+    fs::write(&sym_target, b"KEEP_SYMLINK_TARGET").unwrap();
+    #[cfg(windows)]
+    let sym_created = std::os::windows::fs::symlink_file(&sym_target, &sym_path).is_ok();
+    #[cfg(unix)]
+    let sym_created = std::os::unix::fs::symlink(&sym_target, &sym_path).is_ok();
+    #[cfg(all(not(windows), not(unix)))]
+    let sym_created = false;
+
+    let mut paths = vec![
+        sub_dir.to_string_lossy().into_owned(),
+        link.to_string_lossy().into_owned(),
+    ];
+    if sym_created {
+        paths.push(sym_path.to_string_lossy().into_owned());
+    }
+
+    let cancel = AtomicBool::new(false);
+    let (report, _) = shred_files_core(
+        1,
+        &paths,
+        ShredPassMode::Random1Pass,
+        Some(&app_data),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.succeeded_count, 0);
+    assert_eq!(report.failed_count, paths.len());
+    assert!(sub_dir.exists());
+    assert_eq!(fs::read(&orig).unwrap(), payload);
+    assert_eq!(fs::read(&link).unwrap(), payload);
+    if sym_created {
+        assert_eq!(fs::read(&sym_target).unwrap(), b"KEEP_SYMLINK_TARGET");
+    }
+}
+
+#[test]
+fn p_shred_3_overwrite_modes_zero_random_three_pass_and_zero_byte_files() {
+    use reposlim_lib::shredder::engine::{overwrite_open_file_handle, shred_files_core};
+    use reposlim_lib::shredder::random::ChaCha20Stream;
+    use reposlim_lib::shredder::{ShredPassMode, ShredPhase};
+    use std::io::Read;
+
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("appdata");
+    fs::create_dir_all(&app_data).unwrap();
+
+    // Verify zero-pass actually writes 0x00 bytes before truncate.
+    let probe = tmp.path().join("probe_zero.bin");
+    fs::write(&probe, vec![0xABu8; 4096]).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&probe)
+        .unwrap();
+    let mut rng = ChaCha20Stream::from_os_entropy().unwrap();
+    let mut buf = vec![0u8; 1024];
+    let cancel = AtomicBool::new(false);
+    overwrite_open_file_handle(&mut f, 4096, ShredPassMode::Zero1Pass, &mut buf, &mut rng, &cancel, |_, _, _| {}).unwrap();
+    assert_eq!(f.metadata().unwrap().len(), 0);
+    drop(f);
+    let mut reread = Vec::new();
+    fs::File::open(&probe).unwrap().read_to_end(&mut reread).unwrap();
+    assert!(reread.is_empty());
+
+    // End-to-end shred for all 3 modes + 0-byte file in TempDir.
+    for (idx, (mode, size)) in [
+        (ShredPassMode::Zero1Pass, 64 * 1024usize),
+        (ShredPassMode::Random1Pass, 96 * 1024usize),
+        (ShredPassMode::ThreePass, 32 * 1024usize),
+        (ShredPassMode::Random1Pass, 0usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tmp.path().join(format!("case_{idx}"));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("secret_payload.dat");
+        fs::write(&target, vec![0x5Au8; size]).unwrap();
+        let (report, _) = shred_files_core(
+            (idx + 10) as u64,
+            &[target.to_string_lossy().into_owned()],
+            mode,
+            Some(&app_data),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.phase, ShredPhase::Completed);
+        assert_eq!(report.succeeded_count, 1);
+        assert!(!target.exists());
+        // No renamed `.rs_*.tmp` file should remain either.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn p_shred_5_free_space_dynamic_low_space_cancel_panic_and_leftover_cleanup() {
+    use reposlim_lib::shredder::engine::{
+        cleanup_leftover_dir_safe, detect_leftovers_in_parents, wipe_free_space_core,
+        FreeSpaceProbe,
+    };
+    use reposlim_lib::shredder::{
+        ShredPassMode, ShredPhase, WIPE_DIR_PREFIX, WIPE_MARKER_FILENAME, WIPE_MARKER_MAGIC,
+    };
+
+    struct MockShrinkProbe {
+        values: Vec<u64>,
+        idx: usize,
+    }
+    impl FreeSpaceProbe for MockShrinkProbe {
+        fn query_free_bytes(&mut self) -> Result<u64, String> {
+            let v = self
+                .values
+                .get(self.idx)
+                .copied()
+                .or_else(|| self.values.last().copied())
+                .unwrap_or(0);
+            self.idx = self.idx.saturating_add(1);
+            Ok(v)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let gib = 1024u64 * 1024 * 1024;
+    let mib = 1024u64 * 1024;
+
+    // 1. Dynamic low-space shrink triggers StoppedLowSpace and leaves zero leftovers.
+    // total = 10 GiB (non-system -> reserve = 1 GiB), initial free = 1 GiB + 2 MiB.
+    let mut probe = MockShrinkProbe {
+        values: vec![gib + 2 * mib, gib],
+        idx: 0,
+    };
+    let cancel = AtomicBool::new(false);
+    let report = wipe_free_space_core(
+        1,
+        "MOCK:",
+        ShredPassMode::Zero1Pass,
+        10 * gib,
+        gib + 2 * mib,
+        false,
+        256 * 1024,
+        &[tmp.path().to_path_buf()],
+        None,
+        &mut probe,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.phase, ShredPhase::StoppedLowSpace);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // 2. Pre-cancelled wipe leaves zero leftovers.
+    let cancel_now = AtomicBool::new(true);
+    let mut probe2 = MockShrinkProbe {
+        values: vec![gib + 2 * mib],
+        idx: 0,
+    };
+    let report2 = wipe_free_space_core(
+        2,
+        "MOCK:",
+        ShredPassMode::Random1Pass,
+        10 * gib,
+        gib + 2 * mib,
+        false,
+        256 * 1024,
+        &[tmp.path().to_path_buf()],
+        None,
+        &mut probe2,
+        &cancel_now,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report2.phase, ShredPhase::Cancelled);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // 3. Panic inside progress callback still triggers RAII WipeDirGuard cleanup.
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut p = MockShrinkProbe {
+            values: vec![gib + 2 * mib],
+            idx: 0,
+        };
+        let c = AtomicBool::new(false);
+        let _ = wipe_free_space_core(
+            3,
+            "MOCK:",
+            ShredPassMode::Zero1Pass,
+            10 * gib,
+            gib + 2 * mib,
+            false,
+            256 * 1024,
+            &[tmp.path().to_path_buf()],
+            None,
+            &mut p,
+            &c,
+            |_| panic!("simulated unwind"),
+        );
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // 4. Leftover detector & safe cleaner removes chunks but preserves foreign user file.
+    let leftover_dir = tmp.path().join(format!("{WIPE_DIR_PREFIX}test_leftover"));
+    fs::create_dir(&leftover_dir).unwrap();
+    fs::write(
+        leftover_dir.join(WIPE_MARKER_FILENAME),
+        format!(
+            r#"{{"magic":"{WIPE_MARKER_MAGIC}","runId":"r1","volumeRoot":"MOCK:","createdAtMs":1}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(leftover_dir.join("chunk_000000.tmp"), vec![0u8; 4096]).unwrap();
+    fs::write(leftover_dir.join("keep_user_note.txt"), b"must survive").unwrap();
+
+    let detected = detect_leftovers_in_parents(&[tmp.path().to_path_buf()], None);
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].chunk_count, 1);
+
+    let cleanup = cleanup_leftover_dir_safe(&leftover_dir);
+    assert_eq!(cleanup.cleaned_files, 1);
+    assert_eq!(cleanup.cleaned_dirs, 0);
+    assert!(!leftover_dir.join("chunk_000000.tmp").exists());
+    assert_eq!(
+        fs::read(leftover_dir.join("keep_user_note.txt")).unwrap(),
+        b"must survive"
+    );
+}
+
+#[test]
+fn p_shred_6_audit_log_never_leaks_shredded_filename_or_path() {
+    use reposlim_lib::audit::{append_audit_logs, AUDIT_LOG_FILENAME};
+    use reposlim_lib::shredder::engine::{now_unix_ms_i64, shred_files_core};
+    use reposlim_lib::shredder::policy::build_redacted_file_shred_audit;
+    use reposlim_lib::shredder::ShredPassMode;
+
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("appdata");
+    fs::create_dir_all(&app_data).unwrap();
+
+    let sensitive_name = "top_secret_salary_2026_confidential.pdf";
+    let sensitive_dir = tmp.path().join("executive_vault_private");
+    fs::create_dir(&sensitive_dir).unwrap();
+    let target = sensitive_dir.join(sensitive_name);
+    fs::write(&target, b"CONFIDENTIAL_DATA").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let (report, drive_labels) = shred_files_core(
+        99,
+        &[target.to_string_lossy().into_owned()],
+        ShredPassMode::Random1Pass,
+        Some(&app_data),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.succeeded_count, 1);
+
+    let entry = build_redacted_file_shred_audit(
+        now_unix_ms_i64(),
+        report.mode,
+        &drive_labels,
+        report.total_files,
+        report.succeeded_count,
+        report.failed_count,
+        report.cancelled_count,
+        report.shredded_bytes,
+        report.phase,
+    );
+    let audit_path = app_data.join(AUDIT_LOG_FILENAME);
+    append_audit_logs(&audit_path, vec![entry]).unwrap();
+
+    let raw_json = fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw_json.contains(sensitive_name));
+    assert!(!raw_json.contains("executive_vault_private"));
+    assert!(!raw_json.contains(&target.to_string_lossy().into_owned()));
+}

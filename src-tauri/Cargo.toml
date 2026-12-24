@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.12.0"
 sha2 = "0.11"
+getrandom = "0.3"
 trash = "5.4.0"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-updater = "2"
@@ -26,6 +27,9 @@ tauri-plugin-process = "2"
 [dev-dependencies]
 tempfile = "3.27.0"
 proptest = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"

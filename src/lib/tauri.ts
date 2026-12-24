@@ -23,6 +23,18 @@ import type {
   ScanResult,
 } from '../types/contract';
 import type { SurfaceScanProgress, SurfaceScanRequest } from './diskSurfaceScan';
+import {
+  SHREDDER_PROGRESS_EVENT,
+  type FreeSpaceWipePreflightResult,
+  type FreeSpaceWipeReport,
+  type FreeSpaceWipeRequest,
+  type ShredderProgressEvent,
+  type ShredFilesPreflightResult,
+  type ShredFilesReport,
+  type ShredFilesRequest,
+  type WipeLeftoverCleanupResult,
+  type WipeLeftoverEntry,
+} from './shredder';
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -1132,3 +1144,68 @@ export const cancelDiskSurfaceScan = () =>
 export const onDiskSurfaceScanProgress = (
   handler: (progress: SurfaceScanProgress) => void,
 ) => tauriListen<SurfaceScanProgress>(DISK_SURFACE_SCAN_PROGRESS_EVENT, handler);
+
+// ---------------------------------------------------------------------------
+// Isolated File Shredder & Free-Space Wiper (v1.5.0 Batch 4) IPC Wrappers
+// ---------------------------------------------------------------------------
+
+export async function pickFilesForShred(): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    throw new Error('当前为浏览器预览模式，无法打开系统文件选择器');
+  }
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title: '选择要彻底粉碎的普通文件（绕过回收站）',
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+  }
+  const single: unknown = selected;
+  if (typeof single === 'string' && single.trim().length > 0) {
+    return [single];
+  }
+  return [];
+}
+
+export const preflightShredFiles = (paths: string[]) =>
+  tauriStrict<ShredFilesPreflightResult>(
+    '当前为浏览器预览模式，无法预检待粉碎文件',
+    'preflight_shred_files',
+    { paths },
+  );
+
+export const startShredFiles = (request: ShredFilesRequest) =>
+  tauriStrict<ShredFilesReport>(
+    '当前为浏览器预览模式，无法执行文件粉碎',
+    'start_shred_files',
+    { request },
+  );
+
+export const preflightFreeSpaceWipe = () =>
+  tauriStrict<FreeSpaceWipePreflightResult>(
+    '当前为浏览器预览模式，无法读取磁盘卷信息',
+    'preflight_free_space_wipe',
+  );
+
+export const startFreeSpaceWipe = (request: FreeSpaceWipeRequest) =>
+  tauriStrict<FreeSpaceWipeReport>(
+    '当前为浏览器预览模式，无法执行空闲空间擦除',
+    'start_free_space_wipe',
+    { request },
+  );
+
+export const cancelShredderTask = () =>
+  tauriOr<void>(undefined, 'cancel_shredder_task');
+
+export const detectWipeLeftovers = () =>
+  tauriOr<WipeLeftoverEntry[]>([], 'detect_wipe_leftovers');
+
+export const cleanupWipeLeftovers = () =>
+  tauriStrict<WipeLeftoverCleanupResult>(
+    '当前为浏览器预览模式，无法清理擦除残留',
+    'cleanup_wipe_leftovers',
+  );
+
+export const onShredderProgress = (handler: (progress: ShredderProgressEvent) => void) =>
+  tauriListen<ShredderProgressEvent>(SHREDDER_PROGRESS_EVENT, handler);

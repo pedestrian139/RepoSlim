@@ -3,6 +3,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   Activity,
   Cpu,
+  Eraser,
   Files,
   FolderSync,
   HardDrive,
@@ -18,6 +19,7 @@ export type ViewKey =
   | 'migrator'
   | 'diskSmart'
   | 'memory'
+  | 'shredder'
   | 'logs'
   | 'settings';
 
@@ -77,6 +79,7 @@ export function Sidebar({
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
     ...(showDiskSmart ? [{ key: 'diskSmart' as const, label: '硬盘体检', Icon: Activity }] : []),
     ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
+    { key: 'shredder' as const, label: '文件粉碎', Icon: Eraser },
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },
   ];
 

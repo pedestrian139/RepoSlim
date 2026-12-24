@@ -13,6 +13,7 @@ pub mod migrator;
 pub mod models;
 pub mod rules;
 pub mod scanner;
+pub mod shredder;
 pub mod space_analyzer;
 pub mod sys_cleaner;
 
@@ -52,12 +53,16 @@ pub fn run() {
         .manage(space_analyzer::SpaceAnalyzerState::default())
         .manage(duplicate_finder::DuplicateScanState::default())
         .manage(disk_smart::surface_scan::SurfaceScanState::default())
+        .manage(shredder::ShredderState::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window
                     .state::<disk_smart::surface_scan::SurfaceScanState>()
                     .cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                window
+                    .state::<shredder::ShredderState>()
+                    .best_effort_cleanup_active_wipe_dir();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -111,6 +116,13 @@ pub fn run() {
             disk_smart::scan_disk_smart_health,
             disk_smart::surface_scan::start_disk_surface_scan,
             disk_smart::surface_scan::cancel_disk_surface_scan,
+            shredder::preflight_shred_files,
+            shredder::start_shred_files,
+            shredder::preflight_free_space_wipe,
+            shredder::start_free_space_wipe,
+            shredder::cancel_shredder_task,
+            shredder::detect_wipe_leftovers,
+            shredder::cleanup_wipe_leftovers,
             heavy_storage::inspect_heavy_storage_path,
             duplicate_finder::scan_duplicate_files,
             duplicate_finder::cancel_duplicate_scan,

@@ -14,6 +14,7 @@ import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
 import { SettingsView, type SettingsTab } from './components/SettingsView';
+import { ShredderView } from './components/ShredderView';
 import { Sidebar, type ViewKey } from './components/Sidebar';
 import { SpaceCleanupHub } from './components/SpaceCleanupHub';
 import { Titlebar, useWindowMaximized } from './components/Titlebar';
@@ -67,6 +68,7 @@ export default function App() {
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [diskSmartMounted, setDiskSmartMounted] = useState(false);
+  const [shredderMounted, setShredderMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
     tab: 'basic' | 'devCache' | 'analyzer';
@@ -263,6 +265,8 @@ export default function App() {
   useEffect(() => {
     if (view === 'duplicates' && !duplicatesMounted) {
       setDuplicatesMounted(true);
+    } else if (view === 'shredder' && !shredderMounted) {
+      setShredderMounted(true);
     } else if (
       !isWindows &&
       (view === 'migrator' || view === 'memory' || view === 'diskSmart')
@@ -282,6 +286,7 @@ export default function App() {
     migratorMounted,
     diskSmartMounted,
     memoryMounted,
+    shredderMounted,
   ]);
 
   useEffect(() => {
@@ -455,6 +460,16 @@ export default function App() {
                 onConsumePendingMigratePath={handleConsumePendingMigratePath}
                 onOpenDevCacheCleaner={openDevCacheCleaner}
                 onOpenDiskSmart={openDiskSmart}
+                onNotify={notify}
+              />
+            </div>
+          )}
+          {shredderMounted && (
+            <div className="h-full" hidden={view !== 'shredder'}>
+              <ShredderView
+                active={view === 'shredder'}
+                os={os}
+                onCompleted={() => setLogsVersion((v) => v + 1)}
                 onNotify={notify}
               />
             </div>

@@ -3,11 +3,12 @@ import { useEffect, useRef } from 'react';
 type Props = {
   checked: boolean;
   indeterminate?: boolean;
+  disabled?: boolean;
   label: string;
   onChange: (next: boolean) => void;
 };
 
-export function Checkbox({ checked, indeterminate = false, label, onChange }: Props) {
+export function Checkbox({ checked, indeterminate = false, disabled = false, label, onChange }: Props) {
   const ref = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -20,6 +21,7 @@ export function Checkbox({ checked, indeterminate = false, label, onChange }: Pr
       type="checkbox"
       className="rs-check"
       checked={checked}
+      disabled={disabled}
       aria-label={label}
       aria-checked={indeterminate ? 'mixed' : checked}
       onClick={(e) => e.stopPropagation()}
