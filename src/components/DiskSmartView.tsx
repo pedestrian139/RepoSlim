@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Check,
   ChevronDown,
   ChevronUp,
   CircleCheck,
+  Copy,
   Eye,
   EyeOff,
   HardDrive,
@@ -17,10 +19,13 @@ import { formatBytes, formatTimestamp, toErrorMessage } from '../lib/format';
 import {
   formatPowerOnHours,
   formatTbwBytes,
+  getAlignmentStatusMeta,
+  getDirtyBitStatusMeta,
   getHealthStatusMeta,
   maskSerialNumber,
   scanDiskSmartHealth,
   shouldShowElevationBanner,
+  summarizeDiskPartitionSignals,
   summarizeDiskSmartReport,
   type DiskSmartEntry,
   type DiskSmartReport,
@@ -55,7 +60,9 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [partitionExpandedIds, setPartitionExpandedIds] = useState<Record<string, boolean>>({});
   const [revealedSerialIds, setRevealedSerialIds] = useState<Record<string, boolean>>({});
+  const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
   const initialLoadedRef = useRef(initialReport !== null);
 
   const runScan = useCallback(
@@ -100,8 +107,25 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const togglePartitionExpand = (id: string) => {
+    setPartitionExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
   const toggleRevealSerial = (id: string) => {
     setRevealedSerialIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleCopyChkdsk = async (key: string, command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedCmdKey(key);
+      window.setTimeout(() => {
+        setCopiedCmdKey((curr) => (curr === key ? null : curr));
+      }, 1800);
+      onNotify({ type: 'success', message: `已复制只读排查命令：${command}` });
+    } catch {
+      onNotify({ type: 'error', message: '无法写入剪贴板，请手动选中命令复制' });
+    }
   };
 
   return (
@@ -203,7 +227,10 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                 {report?.disks.map((disk) => {
                   const meta = getHealthStatusMeta(disk.status);
                   const expanded = Boolean(expandedIds[disk.id]);
+                  const partitionExpanded = Boolean(partitionExpandedIds[disk.id]);
                   const serialRevealed = Boolean(revealedSerialIds[disk.id]);
+                  const layout = disk.partitionLayout ?? null;
+                  const partitionSignals = summarizeDiskPartitionSignals(layout);
                   const hasSmartMetrics =
                     disk.healthPercent !== null ||
                     disk.temperatureCelsius !== null ||
@@ -238,6 +265,16 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                           {disk.capacityBytes > 0 && (
                             <span className="text-xs text-muted tabular-nums">
                               {formatBytes(disk.capacityBytes)}
+                            </span>
+                          )}
+                          {partitionSignals.hasMisaligned && (
+                            <span className="rs-pill bg-warn/15 text-warn">
+                              存在未 4K 对齐分区
+                            </span>
+                          )}
+                          {partitionSignals.hasDirtyVolume && (
+                            <span className="rs-pill bg-warn/15 text-warn">
+                              卷脏位待排查 ({partitionSignals.dirtyDriveLetters.join(', ')})
                             </span>
                           )}
                         </div>
@@ -341,6 +378,214 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                               </span>
                             </div>
                           </div>
+                        </div>
+                      )}
+
+                      {layout && (
+                        <div className="border-t border-line pt-2.5">
+                          <button
+                            type="button"
+                            className="flex w-full flex-wrap items-center justify-between gap-2 text-xs text-muted hover:text-fg"
+                            aria-expanded={partitionExpanded}
+                            onClick={() => togglePartitionExpand(disk.id)}
+                          >
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span>分区布局、4K 对齐与卷状态</span>
+                              <span className="text-[11px] text-muted">
+                                {partitionSignals.requiresElevation
+                                  ? '需管理员权限查看分区布局'
+                                  : layout.status === 'available'
+                                    ? `${partitionSignals.tableStyleLabel} · ${layout.partitions.length} 个分区`
+                                    : layout.statusNote || '暂不可用'}
+                              </span>
+                            </span>
+                            {partitionExpanded ? (
+                              <ChevronUp size={14} />
+                            ) : (
+                              <ChevronDown size={14} />
+                            )}
+                          </button>
+
+                          {partitionExpanded && (
+                            <div className="mt-3 flex flex-col gap-3 text-xs">
+                              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-card border border-line bg-hover/30 px-3.5 py-2.5">
+                                <div>
+                                  <span className="text-muted">分区表：</span>
+                                  <span className="font-mono text-fg">
+                                    {partitionSignals.tableStyleLabel}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-muted">逻辑 / 物理扇区：</span>
+                                  <span className="font-mono tabular-nums text-fg">
+                                    {layout.logicalSectorSize ?? '—'} B /{' '}
+                                    {layout.physicalSectorSize ?? '—'} B
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-muted">对齐基准：</span>
+                                  <span className="font-mono tabular-nums text-fg">
+                                    {layout.alignmentUnitBytes} B
+                                  </span>
+                                </div>
+                              </div>
+
+                              {partitionSignals.requiresElevation && (
+                                <div className="rounded-card border border-line bg-hover/40 px-3.5 py-2 text-muted">
+                                  需管理员权限查看分区布局（已挂载卷的只读状态见下表，未提权不判定为异常或未对齐）。
+                                </div>
+                              )}
+
+                              {!partitionSignals.requiresElevation &&
+                                layout.status !== 'available' &&
+                                layout.statusNote && (
+                                  <div className="rounded-card border border-line bg-hover/40 px-3.5 py-2 text-muted">
+                                    {layout.statusNote}
+                                  </div>
+                                )}
+
+                              {layout.partitions.length > 0 && (
+                                <div className="overflow-x-auto rounded-card border border-line">
+                                  <table className="w-full text-left text-xs">
+                                    <thead className="border-b border-line bg-hover/40 text-muted">
+                                      <tr>
+                                        <th className="px-3 py-2 font-medium">#</th>
+                                        <th className="px-3 py-2 font-medium">盘符 / 卷标</th>
+                                        <th className="px-3 py-2 font-medium">分区类型</th>
+                                        <th className="px-3 py-2 text-right font-medium">大小</th>
+                                        <th className="px-3 py-2 font-medium">文件系统</th>
+                                        <th className="px-3 py-2 font-medium">4K 对齐</th>
+                                        <th className="px-3 py-2 font-medium">Dirty Bit</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-line">
+                                      {layout.partitions.map((part) => {
+                                        const alignMeta = getAlignmentStatusMeta(
+                                          part.alignmentStatus,
+                                        );
+                                        const dirtyMeta = getDirtyBitStatusMeta(part.dirtyBit);
+                                        return (
+                                          <tr
+                                            key={`${part.partitionNumber}-${part.startingOffset}`}
+                                          >
+                                            <td className="px-3 py-1.5 font-mono text-muted">
+                                              {part.partitionNumber > 0 ? part.partitionNumber : '—'}
+                                            </td>
+                                            <td className="px-3 py-1.5 text-fg">
+                                              {part.driveLetter ? (
+                                                <span className="font-mono">
+                                                  {part.driveLetter}
+                                                  {part.volumeLabel ? ` (${part.volumeLabel})` : ''}
+                                                </span>
+                                              ) : (
+                                                <span className="text-muted">—</span>
+                                              )}
+                                            </td>
+                                            <td className="px-3 py-1.5 text-fg">{part.typeLabel}</td>
+                                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-fg">
+                                              {formatBytes(part.sizeBytes)}
+                                            </td>
+                                            <td className="px-3 py-1.5 font-mono text-fg">
+                                              {part.filesystem || '—'}
+                                            </td>
+                                            <td className="px-3 py-1.5">
+                                              <span className={`rs-pill ${alignMeta.badgeClass}`}>
+                                                {alignMeta.label}
+                                              </span>
+                                            </td>
+                                            <td className="px-3 py-1.5">
+                                              <span
+                                                className={`rs-pill ${dirtyMeta.badgeClass}`}
+                                                title={part.dirtyNote ?? undefined}
+                                              >
+                                                {dirtyMeta.label}
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+
+                              {layout.partitions.length === 0 && layout.volumes.length > 0 && (
+                                <div className="overflow-x-auto rounded-card border border-line">
+                                  <table className="w-full text-left text-xs">
+                                    <thead className="border-b border-line bg-hover/40 text-muted">
+                                      <tr>
+                                        <th className="px-3 py-2 font-medium">盘符 / 卷标</th>
+                                        <th className="px-3 py-2 font-medium">文件系统</th>
+                                        <th className="px-3 py-2 font-medium">Dirty Bit</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-line">
+                                      {layout.volumes.map((vol) => {
+                                        const dirtyMeta = getDirtyBitStatusMeta(vol.dirtyBit);
+                                        return (
+                                          <tr key={vol.driveLetter}>
+                                            <td className="px-3 py-1.5 font-mono text-fg">
+                                              {vol.driveLetter}
+                                              {vol.volumeLabel ? ` (${vol.volumeLabel})` : ''}
+                                            </td>
+                                            <td className="px-3 py-1.5 font-mono text-fg">
+                                              {vol.filesystem || '—'}
+                                            </td>
+                                            <td className="px-3 py-1.5">
+                                              <span
+                                                className={`rs-pill ${dirtyMeta.badgeClass}`}
+                                                title={vol.dirtyNote ?? undefined}
+                                              >
+                                                {dirtyMeta.label}
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+
+                              {partitionSignals.dirtyCommands.length > 0 && (
+                                <div className="rounded-card border border-warn/40 bg-warn/10 px-3.5 py-2.5">
+                                  <div className="font-medium text-fg">
+                                    检测到文件系统脏位（Dirty Bit）已置位
+                                  </div>
+                                  <p className="mt-1 text-muted">
+                                    RepoSlim 仅做只读检测，绝不自动执行修复。可自行复制下方只读排查命令到管理员终端检查：
+                                  </p>
+                                  <div className="mt-2 flex flex-col gap-1.5">
+                                    {partitionSignals.dirtyCommands.map((item) => {
+                                      const cmdKey = `${disk.id}:${item.driveLetter}`;
+                                      return (
+                                        <div
+                                          key={cmdKey}
+                                          className="flex flex-wrap items-center justify-between gap-2 rounded-ctl border border-line bg-card px-3 py-1.5"
+                                        >
+                                          <code className="font-mono text-fg">{item.command}</code>
+                                          <button
+                                            type="button"
+                                            className="rs-btn rs-btn-sm"
+                                            onClick={() =>
+                                              void handleCopyChkdsk(cmdKey, item.command)
+                                            }
+                                          >
+                                            {copiedCmdKey === cmdKey ? (
+                                              <Check size={12} className="text-success" />
+                                            ) : (
+                                              <Copy size={12} />
+                                            )}
+                                            {copiedCmdKey === cmdKey ? '已复制' : '复制只读命令'}
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 

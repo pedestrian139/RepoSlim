@@ -6,11 +6,15 @@ import {
   findDiskForDrive,
   formatPowerOnHours,
   formatTbwBytes,
+  getAlignmentStatusMeta,
+  getDirtyBitStatusMeta,
   getMigrationTargetHealthWarning,
   maskSerialNumber,
   normalizeDriveLetterKey,
   shouldShowElevationBanner,
+  summarizeDiskPartitionSignals,
   summarizeDiskSmartReport,
+  type DiskPartitionLayout,
   type DiskSmartEntry,
   type DiskSmartReport,
 } from '../diskSmart';
@@ -43,6 +47,7 @@ function makeDisk(
     statusNote: overrides.statusNote ?? null,
     nvmeData: overrides.nvmeData ?? null,
     ataData: overrides.ataData ?? null,
+    partitionLayout: overrides.partitionLayout ?? null,
   };
 }
 
@@ -270,5 +275,125 @@ describe('DiskSmartView rendering', () => {
     );
 
     expect(html).toContain('当前平台暂不支持原生 S.M.A.R.T. 体检');
+  });
+
+  it('summarizes partition signals and only shows misaligned/dirty badges when confirmed', () => {
+    const cleanLayout: DiskPartitionLayout = {
+      status: 'available',
+      tableStyle: 'GPT',
+      logicalSectorSize: 512,
+      physicalSectorSize: 4096,
+      alignmentUnitBytes: 4096,
+      statusNote: null,
+      partitions: [
+        {
+          partitionNumber: 1,
+          startingOffset: 1_048_576,
+          sizeBytes: 100 * 1024 * 1024 * 1024,
+          typeLabel: '基本数据分区',
+          driveLetter: 'C:',
+          volumeLabel: 'OS',
+          filesystem: 'NTFS',
+          alignmentStatus: 'aligned',
+          alignmentUnitBytes: 4096,
+          dirtyBit: 'clean',
+          dirtyNote: null,
+          chkdskCommand: null,
+        },
+      ],
+      volumes: [],
+    };
+    const elevLayout: DiskPartitionLayout = {
+      status: 'requires_elevation',
+      tableStyle: 'Unknown',
+      logicalSectorSize: null,
+      physicalSectorSize: null,
+      alignmentUnitBytes: 4096,
+      statusNote: '需管理员权限查看分区布局',
+      partitions: [],
+      volumes: [
+        {
+          driveLetter: 'C:',
+          volumeLabel: 'OS',
+          filesystem: 'NTFS',
+          dirtyBit: 'unknown',
+          dirtyNote: '需管理员权限读取文件系统脏位',
+          chkdskCommand: null,
+        },
+      ],
+    };
+    const flaggedLayout: DiskPartitionLayout = {
+      status: 'available',
+      tableStyle: 'MBR',
+      logicalSectorSize: 512,
+      physicalSectorSize: 4096,
+      alignmentUnitBytes: 4096,
+      statusNote: null,
+      partitions: [
+        {
+          partitionNumber: 1,
+          startingOffset: 32_256,
+          sizeBytes: 50 * 1024 * 1024 * 1024,
+          typeLabel: '基本数据 (NTFS/exFAT)',
+          driveLetter: 'D:',
+          volumeLabel: 'Data',
+          filesystem: 'NTFS',
+          alignmentStatus: 'misaligned',
+          alignmentUnitBytes: 4096,
+          dirtyBit: 'dirty',
+          dirtyNote: '文件系统脏位已置位',
+          chkdskCommand: 'chkdsk D:',
+        },
+      ],
+      volumes: [],
+    };
+
+    expect(getAlignmentStatusMeta('aligned').label).toBe('已对齐');
+    expect(getAlignmentStatusMeta('misaligned').label).toBe('未对齐');
+    expect(getAlignmentStatusMeta('unknown').label).toBe('未知');
+    expect(getDirtyBitStatusMeta('clean').label).toBe('正常');
+    expect(getDirtyBitStatusMeta('dirty').label).toBe('Dirty 待排查');
+    expect(getDirtyBitStatusMeta('unknown').label).toBe('未知');
+
+    expect(summarizeDiskPartitionSignals(cleanLayout).hasMisaligned).toBe(false);
+    expect(summarizeDiskPartitionSignals(cleanLayout).hasDirtyVolume).toBe(false);
+    expect(summarizeDiskPartitionSignals(elevLayout).requiresElevation).toBe(true);
+    expect(summarizeDiskPartitionSignals(elevLayout).hasMisaligned).toBe(false);
+    expect(summarizeDiskPartitionSignals(elevLayout).hasDirtyVolume).toBe(false);
+
+    const flaggedSignals = summarizeDiskPartitionSignals(flaggedLayout);
+    expect(flaggedSignals.hasMisaligned).toBe(true);
+    expect(flaggedSignals.hasDirtyVolume).toBe(true);
+    expect(flaggedSignals.dirtyDriveLetters).toEqual(['D:']);
+    expect(flaggedSignals.dirtyCommands).toEqual([{ driveLetter: 'D:', command: 'chkdsk D:' }]);
+
+    const elevHtml = renderToStaticMarkup(
+      createElement(DiskSmartView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialReport: makeReport([
+          makeDisk({ id: 'd-elev', status: 'Healthy', partitionLayout: elevLayout }),
+        ]),
+      }),
+    );
+    expect(elevHtml).toContain('需管理员权限查看分区布局');
+    expect(elevHtml).not.toContain('存在未 4K 对齐分区');
+    expect(elevHtml).not.toContain('卷脏位待排查');
+
+    const flaggedHtml = renderToStaticMarkup(
+      createElement(DiskSmartView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialReport: makeReport([
+          makeDisk({ id: 'd-flag', status: 'Healthy', partitionLayout: flaggedLayout }),
+        ]),
+      }),
+    );
+    expect(flaggedHtml).toContain('存在未 4K 对齐分区');
+    expect(flaggedHtml).toContain('卷脏位待排查 (D:)');
+    // Default collapsed: full partition table not rendered initially
+    expect(flaggedHtml).not.toContain('chkdsk D:');
   });
 });

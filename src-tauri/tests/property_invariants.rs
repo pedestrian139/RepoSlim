@@ -19,6 +19,10 @@ use reposlim_lib::disk_smart::parser::{
     evaluate_disk_health, parse_ata_smart_attributes, parse_nvme_health_log, DiskHealthStatus,
     ParsedSmartPayload, ATA_SMART_DATA_LEN, NVME_HEALTH_LOG_LEN,
 };
+use reposlim_lib::disk_smart::partition::{
+    build_readonly_chkdsk_command, evaluate_partition_alignment, parse_dirty_bit_flags,
+    AlignmentStatus, DirtyBitStatus, DirtyQueryFailure, VOLUME_IS_DIRTY_FLAG,
+};
 use reposlim_lib::duplicate_finder::cleaner::trash_duplicate_groups_with_trasher;
 use reposlim_lib::duplicate_finder::safety::{
     classify_duplicate_groups, is_runtime_component_ext, SoftwareDirContext,
@@ -662,6 +666,44 @@ proptest! {
                 let eval = evaluate_disk_health(&ParsedSmartPayload::Ata(ata));
                 prop_assert_eq!(eval.status, DiskHealthStatus::Critical);
             }
+        }
+    }
+
+    #[test]
+    fn p23_partition_alignment_and_dirty_bit_invariants(
+        offset in any::<u64>(),
+        phys in proptest::option::of(0u32..131_072u32),
+        flags in any::<u32>(),
+        drive_input in ".{0,16}",
+    ) {
+        let (status, align_unit) = evaluate_partition_alignment(offset, phys);
+        prop_assert!(align_unit >= 4096 && align_unit.is_power_of_two());
+        if offset == 0 {
+            prop_assert_eq!(status, AlignmentStatus::Unknown);
+        } else if offset % u64::from(align_unit) == 0 {
+            prop_assert_eq!(status, AlignmentStatus::Aligned);
+        } else {
+            prop_assert_eq!(status, AlignmentStatus::Misaligned);
+        }
+
+        let (dirty_status, _) = parse_dirty_bit_flags(Ok(flags));
+        if (flags & VOLUME_IS_DIRTY_FLAG) != 0 {
+            prop_assert_eq!(dirty_status, DirtyBitStatus::Dirty);
+        } else {
+            prop_assert_eq!(dirty_status, DirtyBitStatus::Clean);
+        }
+        for failure in [
+            DirtyQueryFailure::AccessDenied,
+            DirtyQueryFailure::Unsupported,
+            DirtyQueryFailure::ShortRead,
+            DirtyQueryFailure::IoError(50),
+        ] {
+            prop_assert_eq!(parse_dirty_bit_flags(Err(failure)).0, DirtyBitStatus::Unknown);
+        }
+
+        if let Some(cmd) = build_readonly_chkdsk_command(&drive_input) {
+            prop_assert!(cmd.starts_with("chkdsk "));
+            prop_assert!(!cmd.contains("/f") && !cmd.contains("/r") && !cmd.contains("/x"));
         }
     }
 

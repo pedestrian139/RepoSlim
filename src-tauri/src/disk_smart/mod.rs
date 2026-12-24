@@ -1,4 +1,5 @@
 pub mod parser;
+pub mod partition;
 #[cfg(windows)]
 mod win_ioctl;
 
@@ -35,6 +36,7 @@ pub struct DiskSmartEntry {
     pub status_note: Option<String>,
     pub nvme_data: Option<NvmeSmartData>,
     pub ata_data: Option<AtaSmartData>,
+    pub partition_layout: partition::DiskPartitionLayout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

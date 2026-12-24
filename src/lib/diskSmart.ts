@@ -59,6 +59,63 @@ export interface AtaSmartData {
   attributes: AtaSmartAttribute[];
 }
 
+export type PartitionTableStyle = 'GPT' | 'MBR' | 'RAW' | 'Unknown';
+
+export type PartitionLayoutStatus =
+  | 'available'
+  | 'requires_elevation'
+  | 'unsupported'
+  | 'unavailable';
+
+export type AlignmentStatus = 'aligned' | 'misaligned' | 'unknown';
+
+export type DirtyBitStatus = 'clean' | 'dirty' | 'unknown';
+
+export interface MountedVolumeInfo {
+  driveLetter: string;
+  volumeLabel: string | null;
+  filesystem: string | null;
+  dirtyBit: DirtyBitStatus;
+  dirtyNote: string | null;
+  chkdskCommand: string | null;
+}
+
+export interface DiskPartitionEntry {
+  partitionNumber: number;
+  startingOffset: number;
+  sizeBytes: number;
+  typeLabel: string;
+  driveLetter: string | null;
+  volumeLabel: string | null;
+  filesystem: string | null;
+  alignmentStatus: AlignmentStatus;
+  alignmentUnitBytes: number;
+  dirtyBit: DirtyBitStatus;
+  dirtyNote: string | null;
+  chkdskCommand: string | null;
+}
+
+export interface DiskPartitionLayout {
+  status: PartitionLayoutStatus;
+  tableStyle: PartitionTableStyle;
+  logicalSectorSize: number | null;
+  physicalSectorSize: number | null;
+  alignmentUnitBytes: number;
+  statusNote: string | null;
+  partitions: DiskPartitionEntry[];
+  volumes: MountedVolumeInfo[];
+}
+
+export interface DiskPartitionSignals {
+  hasMisaligned: boolean;
+  misalignedCount: number;
+  hasDirtyVolume: boolean;
+  dirtyDriveLetters: string[];
+  dirtyCommands: Array<{ driveLetter: string; command: string }>;
+  requiresElevation: boolean;
+  tableStyleLabel: string;
+}
+
 export interface DiskSmartEntry {
   id: string;
   devicePath: string;
@@ -84,6 +141,7 @@ export interface DiskSmartEntry {
   statusNote: string | null;
   nvmeData: NvmeSmartData | null;
   ataData: AtaSmartData | null;
+  partitionLayout?: DiskPartitionLayout | null;
 }
 
 export interface DiskSmartReport {
@@ -314,5 +372,101 @@ export function getHealthStatusMeta(status: DiskHealthStatus): {
         badgeClass: 'bg-hover text-muted',
         barClass: 'bg-muted',
       };
+  }
+}
+
+export function summarizeDiskPartitionSignals(
+  layout?: DiskPartitionLayout | null,
+): DiskPartitionSignals {
+  if (!layout) {
+    return {
+      hasMisaligned: false,
+      misalignedCount: 0,
+      hasDirtyVolume: false,
+      dirtyDriveLetters: [],
+      dirtyCommands: [],
+      requiresElevation: false,
+      tableStyleLabel: '未知',
+    };
+  }
+
+  let misalignedCount = 0;
+  for (const part of layout.partitions) {
+    if (part.alignmentStatus === 'misaligned') {
+      misalignedCount += 1;
+    }
+  }
+
+  const seenDirty = new Set<string>();
+  const dirtyDriveLetters: string[] = [];
+  const dirtyCommands: Array<{ driveLetter: string; command: string }> = [];
+
+  const recordDirty = (
+    dirtyBit: DirtyBitStatus,
+    driveLetter: string | null,
+    chkdskCommand: string | null,
+  ) => {
+    if (dirtyBit !== 'dirty') return;
+    const key = driveLetter ?? '未知卷';
+    if (seenDirty.has(key)) return;
+    seenDirty.add(key);
+    dirtyDriveLetters.push(key);
+    if (chkdskCommand) {
+      dirtyCommands.push({ driveLetter: key, command: chkdskCommand });
+    }
+  };
+
+  for (const part of layout.partitions) {
+    recordDirty(part.dirtyBit, part.driveLetter, part.chkdskCommand);
+  }
+  for (const vol of layout.volumes) {
+    recordDirty(vol.dirtyBit, vol.driveLetter, vol.chkdskCommand);
+  }
+
+  const tableStyleLabel =
+    layout.tableStyle === 'GPT'
+      ? 'GPT'
+      : layout.tableStyle === 'MBR'
+        ? 'MBR'
+        : layout.tableStyle === 'RAW'
+          ? 'RAW'
+          : '未知';
+
+  return {
+    hasMisaligned: misalignedCount > 0,
+    misalignedCount,
+    hasDirtyVolume: dirtyDriveLetters.length > 0,
+    dirtyDriveLetters,
+    dirtyCommands,
+    requiresElevation: layout.status === 'requires_elevation',
+    tableStyleLabel,
+  };
+}
+
+export function getAlignmentStatusMeta(status: AlignmentStatus): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (status) {
+    case 'aligned':
+      return { label: '已对齐', badgeClass: 'bg-success/15 text-success' };
+    case 'misaligned':
+      return { label: '未对齐', badgeClass: 'bg-warn/15 text-warn' };
+    case 'unknown':
+      return { label: '未知', badgeClass: 'bg-hover text-muted' };
+  }
+}
+
+export function getDirtyBitStatusMeta(status: DirtyBitStatus): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (status) {
+    case 'clean':
+      return { label: '正常', badgeClass: 'bg-success/15 text-success' };
+    case 'dirty':
+      return { label: 'Dirty 待排查', badgeClass: 'bg-warn/15 text-warn' };
+    case 'unknown':
+      return { label: '未知', badgeClass: 'bg-hover text-muted' };
   }
 }

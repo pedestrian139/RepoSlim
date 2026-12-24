@@ -4,29 +4,39 @@ use std::mem::{offset_of, size_of};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
+    ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeRAID,
     BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, BusTypeVirtual,
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_NORMAL,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme,
+    NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme, StorageAccessAlignmentProperty,
     StorageAdapterProtocolSpecificProperty, StorageDeviceProperty,
-    StorageDeviceProtocolSpecificProperty, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, READ_ATTRIBUTES,
-    READ_ATTRIBUTE_BUFFER_SIZE, SENDCMDINPARAMS, SENDCMDOUTPARAMS, SMART_CMD, SMART_CYL_HI,
-    SMART_CYL_LOW, SMART_RCV_DRIVE_DATA, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
-    STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
+    StorageDeviceProtocolSpecificProperty, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_IS_VOLUME_DIRTY,
+    GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    READ_ATTRIBUTES, READ_ATTRIBUTE_BUFFER_SIZE, SENDCMDINPARAMS, SENDCMDOUTPARAMS, SMART_CMD,
+    SMART_CYL_HI, SMART_CYL_LOW, SMART_RCV_DRIVE_DATA, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+    STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::parser::{
     evaluate_disk_health, parse_ata_smart_attributes, parse_nvme_health_log, DiskHealthStatus,
     DiskProtocol, ParsedSmartPayload, ATA_SMART_DATA_LEN, NVME_HEALTH_LOG_LEN,
+};
+use super::partition::{
+    build_readonly_chkdsk_command, classify_gpt_partition_type, classify_layout_error,
+    classify_mbr_partition_type, evaluate_partition_alignment, is_mbr_extended_container,
+    map_partition_style, parse_dirty_bit_flags, resolve_alignment_unit, sanitize_sector_size,
+    DirtyBitStatus, DirtyQueryFailure, DiskPartitionEntry, DiskPartitionLayout, MountedVolumeInfo,
+    PartitionLayoutStatus, PartitionTableStyle,
 };
 use super::{current_unix_ms, DiskSmartEntry, DiskSmartReport};
 
@@ -91,9 +101,96 @@ fn open_device(path: &str, desired_access: u32) -> Result<OwnedHandle, u32> {
     }
 }
 
-fn map_logical_drives_to_physical() -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, u64>) {
+struct LogicalDriveMaps {
+    drive_map: BTreeMap<u32, Vec<String>>,
+    capacity_map: BTreeMap<u32, u64>,
+    partition_volume_map: BTreeMap<(u32, u32), MountedVolumeInfo>,
+    disk_volumes_map: BTreeMap<u32, Vec<MountedVolumeInfo>>,
+}
+
+fn wide_buf_to_opt_string(buf: &[u16]) -> Option<String> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn query_volume_info(root_path: &str) -> (Option<String>, Option<String>) {
+    let wide_root = to_wide_null(root_path);
+    let mut label_buf = [0u16; 261];
+    let mut fs_buf = [0u16; 64];
+    // SAFETY: wide_root is NUL-terminated; output buffers match their provided lengths.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            label_buf.as_mut_ptr(),
+            label_buf.len() as u32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return (None, None);
+    }
+    (
+        wide_buf_to_opt_string(&label_buf),
+        wide_buf_to_opt_string(&fs_buf),
+    )
+}
+
+fn query_volume_dirty_bit(letter: char) -> (DirtyBitStatus, Option<String>) {
+    let volume_path = format!(r"\\.\{letter}:");
+    let handle = match open_device(&volume_path, GENERIC_READ) {
+        Ok(h) => h,
+        Err(ERROR_ACCESS_DENIED) => return parse_dirty_bit_flags(Err(DirtyQueryFailure::AccessDenied)),
+        Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
+            return parse_dirty_bit_flags(Err(DirtyQueryFailure::Unsupported))
+        }
+        Err(code) => return parse_dirty_bit_flags(Err(DirtyQueryFailure::IoError(code))),
+    };
+
+    let mut flags = 0u32;
+    let mut bytes_returned = 0u32;
+    // SAFETY: output buffer matches u32 size required by FSCTL_IS_VOLUME_DIRTY.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            FSCTL_IS_VOLUME_DIRTY,
+            ptr::null(),
+            0,
+            (&mut flags as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        // SAFETY: immediate call after DeviceIoControl failure on same thread.
+        let code = unsafe { GetLastError() };
+        let failure = match code {
+            ERROR_ACCESS_DENIED => DirtyQueryFailure::AccessDenied,
+            ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => DirtyQueryFailure::Unsupported,
+            other => DirtyQueryFailure::IoError(other),
+        };
+        return parse_dirty_bit_flags(Err(failure));
+    }
+    if (bytes_returned as usize) < size_of::<u32>() {
+        return parse_dirty_bit_flags(Err(DirtyQueryFailure::ShortRead));
+    }
+    parse_dirty_bit_flags(Ok(flags))
+}
+
+fn map_logical_drives_to_physical() -> LogicalDriveMaps {
     let mut drive_map: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut capacity_map: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut partition_volume_map: BTreeMap<(u32, u32), MountedVolumeInfo> = BTreeMap::new();
+    let mut disk_volumes_map: BTreeMap<u32, Vec<MountedVolumeInfo>> = BTreeMap::new();
 
     // SAFETY: GetLogicalDrives takes no parameters and returns a 26-bit drive mask.
     let mask = unsafe { GetLogicalDrives() };
@@ -138,10 +235,37 @@ fn map_logical_drives_to_physical() -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32
             continue;
         }
 
+        let drive_letter = format!("{letter}:");
         drive_map
             .entry(dev_num.DeviceNumber)
             .or_default()
-            .push(format!("{letter}:"));
+            .push(drive_letter.clone());
+
+        let (volume_label, filesystem) = query_volume_info(&root_path);
+        let (dirty_bit, dirty_note) = query_volume_dirty_bit(letter);
+        let chkdsk_command = if dirty_bit == DirtyBitStatus::Dirty {
+            build_readonly_chkdsk_command(&drive_letter)
+        } else {
+            None
+        };
+        let vol_info = MountedVolumeInfo {
+            drive_letter,
+            volume_label,
+            filesystem,
+            dirty_bit,
+            dirty_note,
+            chkdsk_command,
+        };
+        if dev_num.PartitionNumber > 0 {
+            partition_volume_map.insert(
+                (dev_num.DeviceNumber, dev_num.PartitionNumber),
+                vol_info.clone(),
+            );
+        }
+        disk_volumes_map
+            .entry(dev_num.DeviceNumber)
+            .or_default()
+            .push(vol_info);
 
         let mut total_bytes = 0u64;
         // SAFETY: wide_root is NUL-terminated; total_bytes is valid writable memory.
@@ -161,7 +285,196 @@ fn map_logical_drives_to_physical() -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32
         }
     }
 
-    (drive_map, capacity_map)
+    LogicalDriveMaps {
+        drive_map,
+        capacity_map,
+        partition_volume_map,
+        disk_volumes_map,
+    }
+}
+
+fn query_access_alignment(handle: HANDLE) -> (Option<u32>, Option<u32>) {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageAccessAlignmentProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out_buf = [0u8; 256];
+    let mut bytes_returned = 0u32;
+    // SAFETY: input/output buffers match provided sizes.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out_buf.as_mut_ptr().cast::<c_void>(),
+            out_buf.len() as u32,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (bytes_returned as usize) < size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() {
+        return (None, None);
+    }
+    // SAFETY: bounds checked above.
+    let desc = unsafe {
+        ptr::read_unaligned(out_buf.as_ptr().cast::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>())
+    };
+    (
+        sanitize_sector_size(desc.BytesPerLogicalSector),
+        sanitize_sector_size(desc.BytesPerPhysicalSector),
+    )
+}
+
+fn query_drive_layout_ex(
+    handle: HANDLE,
+    physical_index: u32,
+    logical_sector_size: Option<u32>,
+    physical_sector_size: Option<u32>,
+    partition_volume_map: &BTreeMap<(u32, u32), MountedVolumeInfo>,
+    disk_volumes: &[MountedVolumeInfo],
+) -> Result<DiskPartitionLayout, u32> {
+    let header_size = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let entry_size = size_of::<PARTITION_INFORMATION_EX>();
+    let mut capacity_entries = 16usize;
+    let mut out_buf: Vec<u8>;
+    let valid_len: usize;
+
+    loop {
+        let alloc_len = size_of::<DRIVE_LAYOUT_INFORMATION_EX>()
+            .saturating_add(capacity_entries.saturating_mul(entry_size));
+        out_buf = vec![0u8; alloc_len];
+        let mut bytes_returned = 0u32;
+        // SAFETY: out_buf has alloc_len writable bytes.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                ptr::null(),
+                0,
+                out_buf.as_mut_ptr().cast::<c_void>(),
+                out_buf.len() as u32,
+                &mut bytes_returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            valid_len = (bytes_returned as usize).min(out_buf.len());
+            break;
+        }
+        // SAFETY: immediate call after DeviceIoControl failure on same thread.
+        let err = unsafe { GetLastError() };
+        if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && capacity_entries < 256 {
+            capacity_entries = (capacity_entries * 2).min(256);
+            continue;
+        }
+        return Err(err);
+    }
+
+    if valid_len < header_size {
+        return Err(0);
+    }
+    // SAFETY: valid_len >= header_size.
+    let style_raw = unsafe { ptr::read_unaligned(out_buf.as_ptr().cast::<u32>()) };
+    let partition_count =
+        unsafe { ptr::read_unaligned(out_buf.as_ptr().add(4).cast::<u32>()) } as usize;
+    let table_style = map_partition_style(style_raw);
+
+    let max_fit = valid_len.saturating_sub(header_size) / entry_size;
+    let count = partition_count.min(max_fit);
+    let mut partitions = Vec::new();
+
+    for i in 0..count {
+        let entry_offset = header_size.saturating_add(i.saturating_mul(entry_size));
+        if entry_offset.saturating_add(entry_size) > valid_len {
+            break;
+        }
+        // SAFETY: bounds checked above.
+        let entry = unsafe {
+            ptr::read_unaligned(
+                out_buf
+                    .as_ptr()
+                    .add(entry_offset)
+                    .cast::<PARTITION_INFORMATION_EX>(),
+            )
+        };
+        if entry.PartitionLength <= 0 {
+            continue;
+        }
+        let size_bytes = u64::try_from(entry.PartitionLength).unwrap_or(0);
+        let starting_offset = u64::try_from(entry.StartingOffset).unwrap_or(0);
+        let entry_style = map_partition_style(entry.PartitionStyle as u32);
+
+        let type_label = match entry_style {
+            PartitionTableStyle::Gpt => {
+                // SAFETY: entry_style == Gpt guarantees Anonymous.Gpt is active.
+                let guid = unsafe { entry.Anonymous.Gpt.PartitionType };
+                if guid.data1 == 0 && guid.data2 == 0 && guid.data3 == 0 && guid.data4 == [0; 8] {
+                    continue;
+                }
+                classify_gpt_partition_type(guid.data1, guid.data2, guid.data3, guid.data4)
+                    .to_string()
+            }
+            PartitionTableStyle::Mbr => {
+                // SAFETY: entry_style == Mbr guarantees Anonymous.Mbr is active.
+                let pty = unsafe { entry.Anonymous.Mbr.PartitionType };
+                if pty == 0 || (is_mbr_extended_container(pty) && entry.PartitionNumber == 0) {
+                    continue;
+                }
+                classify_mbr_partition_type(pty)
+            }
+            _ => "未识别分区".to_string(),
+        };
+
+        let (alignment_status, alignment_unit_bytes) =
+            evaluate_partition_alignment(starting_offset, physical_sector_size);
+
+        let mounted = if entry.PartitionNumber > 0 {
+            partition_volume_map.get(&(physical_index, entry.PartitionNumber))
+        } else {
+            None
+        };
+
+        let (drive_letter, volume_label, filesystem, dirty_bit, dirty_note, chkdsk_command) =
+            match mounted {
+                Some(vol) => (
+                    Some(vol.drive_letter.clone()),
+                    vol.volume_label.clone(),
+                    vol.filesystem.clone(),
+                    vol.dirty_bit,
+                    vol.dirty_note.clone(),
+                    vol.chkdsk_command.clone(),
+                ),
+                None => (None, None, None, DirtyBitStatus::Unknown, None, None),
+            };
+
+        partitions.push(DiskPartitionEntry {
+            partition_number: entry.PartitionNumber,
+            starting_offset,
+            size_bytes,
+            type_label,
+            drive_letter,
+            volume_label,
+            filesystem,
+            alignment_status,
+            alignment_unit_bytes,
+            dirty_bit,
+            dirty_note,
+            chkdsk_command,
+        });
+    }
+
+    Ok(DiskPartitionLayout {
+        status: PartitionLayoutStatus::Available,
+        table_style,
+        logical_sector_size,
+        physical_sector_size,
+        alignment_unit_bytes: resolve_alignment_unit(physical_sector_size),
+        status_note: None,
+        partitions,
+        volumes: disk_volumes.to_vec(),
+    })
 }
 
 fn read_ascii_at(buf: &[u8], offset: u32) -> Option<String> {
@@ -502,6 +815,7 @@ fn build_entry(
     capacity_bytes: u64,
     drive_letters: Vec<String>,
     payload: ParsedSmartPayload,
+    partition_layout: DiskPartitionLayout,
 ) -> DiskSmartEntry {
     let eval = evaluate_disk_health(&payload);
     let (nvme_data, ata_data) = match payload {
@@ -534,11 +848,16 @@ fn build_entry(
         status_note: eval.status_note,
         nvme_data,
         ata_data,
+        partition_layout,
     }
 }
 
 pub fn scan_physical_disks_smart() -> DiskSmartReport {
-    let (drive_map, capacity_map) = map_logical_drives_to_physical();
+    let maps = map_logical_drives_to_physical();
+    let drive_map = maps.drive_map;
+    let capacity_map = maps.capacity_map;
+    let partition_volume_map = maps.partition_volume_map;
+    let disk_volumes_map = maps.disk_volumes_map;
 
     let mut candidates = BTreeSet::new();
     for idx in 0..MAX_PHYSICAL_DRIVE_PROBE {
@@ -555,6 +874,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
         let device_path = format!(r"\\.\PhysicalDrive{idx}");
         let drive_letters = drive_map.get(&idx).cloned().unwrap_or_default();
         let fallback_capacity = capacity_map.get(&idx).copied().unwrap_or(0);
+        let disk_volumes = disk_volumes_map.get(&idx).cloned().unwrap_or_default();
 
         let meta_handle = match open_device(&device_path, 0) {
             Ok(h) => h,
@@ -576,6 +896,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
                         requires_elevation: true,
                         reason: Some("当前非管理员权限，无法打开该物理硬盘读取基础信息与 S.M.A.R.T. 数据".to_string()),
                     },
+                    DiskPartitionLayout::requires_elevation(None, None, disk_volumes),
                 ));
                 continue;
             }
@@ -600,6 +921,32 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             .and_then(|h| query_disk_capacity(h.0).ok())
             .filter(|&c| c > 0)
             .unwrap_or(fallback_capacity);
+
+        let (logical_sector_size, physical_sector_size) = query_access_alignment(meta_handle.0);
+        let layout_handle = read_handle.as_ref().map_or(meta_handle.0, |h| h.0);
+        let partition_layout = match query_drive_layout_ex(
+            layout_handle,
+            idx,
+            logical_sector_size,
+            physical_sector_size,
+            &partition_volume_map,
+            &disk_volumes,
+        ) {
+            Ok(layout) => layout,
+            Err(err) => {
+                let effective_err = if read_access_denied && err != ERROR_ACCESS_DENIED {
+                    ERROR_ACCESS_DENIED
+                } else {
+                    err
+                };
+                classify_layout_error(
+                    effective_err,
+                    logical_sector_size,
+                    physical_sector_size,
+                    disk_volumes,
+                )
+            }
+        };
 
         let mut resolved_protocol = descriptor.protocol;
         let payload = match descriptor.protocol {
@@ -659,6 +1006,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             capacity_bytes,
             drive_letters,
             payload,
+            partition_layout,
         ));
     }
 
