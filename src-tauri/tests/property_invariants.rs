@@ -23,6 +23,10 @@ use reposlim_lib::disk_smart::partition::{
     build_readonly_chkdsk_command, evaluate_partition_alignment, parse_dirty_bit_flags,
     AlignmentStatus, DirtyBitStatus, DirtyQueryFailure, VOLUME_IS_DIRTY_FLAG,
 };
+use reposlim_lib::disk_smart::surface_scan::{
+    build_quick_sample_plan, classify_win32_read_error, offset_to_bucket, AlignedBuffer,
+    LatencyGrade, ReadErrorKind, ScanChunk, SurfaceAggregator, DEFAULT_CHUNK_SIZE_BYTES,
+};
 use reposlim_lib::duplicate_finder::cleaner::trash_duplicate_groups_with_trasher;
 use reposlim_lib::duplicate_finder::safety::{
     classify_duplicate_groups, is_runtime_component_ext, SoftwareDirContext,
@@ -704,6 +708,62 @@ proptest! {
         if let Some(cmd) = build_readonly_chkdsk_command(&drive_input) {
             prop_assert!(cmd.starts_with("chkdsk "));
             prop_assert!(!cmd.contains("/f") && !cmd.contains("/r") && !cmd.contains("/x"));
+        }
+    }
+
+    #[test]
+    fn p24_surface_scan_geometry_plan_and_bucket_invariants(
+        offset in any::<u64>(),
+        disk_size in 1u64..=u64::MAX,
+        bucket_count in 1usize..=800,
+        scannable_mb in 1u64..=16_777_216u64, // up to 16 TiB in MiB
+        sample_count in 1usize..=512,
+        align_shift in 12u32..=16u32, // 4096..=65536
+        err_idx in 0usize..10,
+        latencies in proptest::collection::vec(0u32..2000u32, 1..=10),
+    ) {
+        // 1. u128 bucket mapping totality & bounds up to u64::MAX.
+        let b = offset_to_bucket(offset, disk_size, bucket_count);
+        prop_assert!(b < bucket_count);
+
+        // 2. Quick sample plan monotonicity, non-overlap, alignment, and bounds.
+        let scannable_bytes = scannable_mb.saturating_mul(DEFAULT_CHUNK_SIZE_BYTES);
+        let plan = build_quick_sample_plan(scannable_bytes, DEFAULT_CHUNK_SIZE_BYTES, 4096, sample_count);
+        prop_assert!(!plan.is_empty());
+        let mut prev_end = 0u64;
+        for (i, chunk) in plan.iter().enumerate() {
+            prop_assert_eq!(chunk.offset % 4096, 0);
+            prop_assert!(chunk.len > 0 && chunk.len % 4096 == 0);
+            if i > 0 {
+                prop_assert!(chunk.offset >= prev_end);
+            }
+            let end = chunk.offset.saturating_add(chunk.len);
+            prop_assert!(end <= scannable_bytes);
+            prev_end = end;
+        }
+
+        // 3. Zero-unsafe aligned heap buffer alignment invariant.
+        let align = 1usize << align_shift;
+        let buf = AlignedBuffer::new(4096, align).expect("valid alignment");
+        prop_assert_eq!((buf.as_slice().as_ptr() as usize) % align, 0);
+
+        // 4. Worst-case bucket aggregation monotonicity: any Error dominates bucket grade.
+        let mut agg = SurfaceAggregator::new(1000, 10, 16, 16, 256);
+        let err_pos = err_idx % latencies.len();
+        let target_chunk = ScanChunk { offset: 0, len: 10 };
+        for (i, &lat) in latencies.iter().enumerate() {
+            if i == err_pos {
+                let _ = agg.record_error(target_chunk, Some(23), "CRC".to_string(), lat, false);
+            } else {
+                agg.record_ok(target_chunk, lat);
+            }
+        }
+        prop_assert_eq!(agg.buckets[0].grade, LatencyGrade::Error);
+        prop_assert!(agg.buckets[0].error_count >= 1);
+
+        // 5. Disconnect codes never downgrade to MediaError.
+        for code in [1167u32, 21, 433, 55, 20, 1110, 1112, 1617, 2, 3, 6] {
+            prop_assert_eq!(classify_win32_read_error(code), ReadErrorKind::Disconnect);
         }
     }
 

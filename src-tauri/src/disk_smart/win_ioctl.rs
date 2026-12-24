@@ -17,9 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ioctl::{
     NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme, StorageAccessAlignmentProperty,
     StorageAdapterProtocolSpecificProperty, StorageDeviceProperty,
-    StorageDeviceProtocolSpecificProperty, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_IS_VOLUME_DIRTY,
-    GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    StorageDeviceProtocolSpecificProperty, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX,
+    FSCTL_IS_VOLUME_DIRTY, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
     READ_ATTRIBUTES, READ_ATTRIBUTE_BUFFER_SIZE, SENDCMDINPARAMS, SENDCMDOUTPARAMS, SMART_CMD,
     SMART_CYL_HI, SMART_CYL_LOW, SMART_RCV_DRIVE_DATA, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
     STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
@@ -46,7 +46,7 @@ const MAX_PHYSICAL_DRIVE_PROBE: u32 = 16;
 const MAX_PHYSICAL_DRIVE_INDEX: u32 = 64;
 const NVME_LOG_PAGE_HEALTH_INFO: u32 = 0x02;
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -75,7 +75,7 @@ struct NvmeLogQueryBuffer {
     data: [u8; NVME_HEALTH_LOG_LEN],
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -293,7 +293,7 @@ fn map_logical_drives_to_physical() -> LogicalDriveMaps {
     }
 }
 
-fn query_access_alignment(handle: HANDLE) -> (Option<u32>, Option<u32>) {
+pub(crate) fn query_access_alignment(handle: HANDLE) -> (Option<u32>, Option<u32>) {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageAccessAlignmentProperty,
         QueryType: PropertyStandardQuery,
@@ -576,7 +576,7 @@ fn query_device_descriptor(handle: HANDLE) -> Result<DeviceDescriptorInfo, u32> 
     })
 }
 
-fn query_disk_capacity(handle: HANDLE) -> Result<u64, u32> {
+pub(crate) fn query_disk_capacity(handle: HANDLE) -> Result<u64, u32> {
     let mut length_info = GET_LENGTH_INFORMATION { Length: 0 };
     let mut bytes_returned = 0u32;
     // SAFETY: output pointer and byte size match GET_LENGTH_INFORMATION.
@@ -597,6 +597,33 @@ fn query_disk_capacity(handle: HANDLE) -> Result<u64, u32> {
         return Err(unsafe { GetLastError() });
     }
     Ok(u64::try_from(length_info.Length).unwrap_or(0))
+}
+
+pub(crate) fn query_drive_geometry_fallback(handle: HANDLE) -> Option<(u64, Option<u32>)> {
+    // Use a byte buffer sized generously for variable-length trailing Data in DISK_GEOMETRY_EX.
+    let mut out_buf = [0u8; 256];
+    let mut bytes_returned = 0u32;
+    // SAFETY: out_buf is valid writable memory matching the length passed to DeviceIoControl.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            ptr::null(),
+            0,
+            out_buf.as_mut_ptr().cast::<c_void>(),
+            out_buf.len() as u32,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (bytes_returned as usize) < size_of::<DISK_GEOMETRY_EX>() {
+        return None;
+    }
+    // SAFETY: bytes_returned >= size_of::<DISK_GEOMETRY_EX>() and out_buf holds at least 256 bytes.
+    let geom = unsafe { ptr::read_unaligned(out_buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+    let disk_size = u64::try_from(geom.DiskSize).unwrap_or(0);
+    let sector_size = sanitize_sector_size(geom.Geometry.BytesPerSector);
+    Some((disk_size, sector_size))
 }
 
 fn query_nvme_health_log(handle: HANDLE) -> Result<[u8; NVME_HEALTH_LOG_LEN], u32> {

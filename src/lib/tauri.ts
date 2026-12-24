@@ -22,6 +22,7 @@ import type {
   RuntimeOS,
   ScanResult,
 } from '../types/contract';
+import type { SurfaceScanProgress, SurfaceScanRequest } from './diskSurfaceScan';
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -1111,3 +1112,23 @@ export function canTrashCliOldCache(
   if (!oldSize || !oldSize.exists || oldSize.sizeBytes <= 0) return false;
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Disk Surface Read-Only Latency Scan (v1.5.0 Batch 3) IPC Wrappers
+// ---------------------------------------------------------------------------
+
+export const DISK_SURFACE_SCAN_PROGRESS_EVENT = 'disk-surface-scan-progress';
+
+export const startDiskSurfaceScan = (request: SurfaceScanRequest) =>
+  tauriStrict<SurfaceScanProgress>(
+    '当前为浏览器预览模式，无法执行物理硬盘只读延迟扫描',
+    'start_disk_surface_scan',
+    { request },
+  );
+
+export const cancelDiskSurfaceScan = () =>
+  tauriOr<void>(undefined, 'cancel_disk_surface_scan');
+
+export const onDiskSurfaceScanProgress = (
+  handler: (progress: SurfaceScanProgress) => void,
+) => tauriListen<SurfaceScanProgress>(DISK_SURFACE_SCAN_PROGRESS_EVENT, handler);

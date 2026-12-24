@@ -51,6 +51,15 @@ pub fn run() {
         .manage(migrator::MigrationState::default())
         .manage(space_analyzer::SpaceAnalyzerState::default())
         .manage(duplicate_finder::DuplicateScanState::default())
+        .manage(disk_smart::surface_scan::SurfaceScanState::default())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window
+                    .state::<disk_smart::surface_scan::SurfaceScanState>()
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_rules,
             commands::v05::scan_workspace,
@@ -100,6 +109,8 @@ pub fn run() {
             commands::cli_paths_ipc::rollback_cli_path,
             cli_paths::old_cache_cleaner::trash_cli_old_cache,
             disk_smart::scan_disk_smart_health,
+            disk_smart::surface_scan::start_disk_surface_scan,
+            disk_smart::surface_scan::cancel_disk_surface_scan,
             heavy_storage::inspect_heavy_storage_path,
             duplicate_finder::scan_duplicate_files,
             duplicate_finder::cancel_duplicate_scan,

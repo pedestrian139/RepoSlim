@@ -8,14 +8,18 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Gauge,
   HardDrive,
   LoaderCircle,
+  Play,
   RefreshCw,
   ShieldAlert,
+  Square,
   Thermometer,
   TriangleAlert,
+  X,
 } from 'lucide-react';
-import { formatBytes, formatTimestamp, toErrorMessage } from '../lib/format';
+import { formatBytes, formatDuration, formatTimestamp, toErrorMessage } from '../lib/format';
 import {
   formatPowerOnHours,
   formatTbwBytes,
@@ -30,6 +34,26 @@ import {
   type DiskSmartEntry,
   type DiskSmartReport,
 } from '../lib/diskSmart';
+import {
+  buildDiskSurfaceContextHints,
+  calcScanPercent,
+  DEFAULT_SURFACE_BUCKET_COUNT,
+  formatBucketTooltip,
+  formatEtaMs,
+  formatScanSpeed,
+  formatSurfaceScanError,
+  getLatencyGradeMeta,
+  getSurfacePhaseMeta,
+  type LatencyGrade,
+  type SurfaceBucket,
+  type SurfaceScanMode,
+  type SurfaceScanProgress,
+} from '../lib/diskSurfaceScan';
+import {
+  cancelDiskSurfaceScan,
+  onDiskSurfaceScanProgress,
+  startDiskSurfaceScan,
+} from '../lib/tauri';
 import type { RuntimeOS } from '../types/contract';
 import type { ToastInput } from './DynamicIslandToast';
 import { Notice } from './Notice';
@@ -55,6 +79,22 @@ function formatAnomalySummary(disk: DiskSmartEntry): string {
   return parts.length > 0 ? parts.join(' / ') : '—';
 }
 
+const LEGEND_GRADES: ReadonlyArray<LatencyGrade> = [
+  'ok',
+  'mild',
+  'slow',
+  'severe',
+  'error',
+  'pending',
+];
+
+const EMPTY_BUCKETS: SurfaceBucket[] = Array.from({ length: DEFAULT_SURFACE_BUCKET_COUNT }, () => ({
+  grade: 'pending',
+  maxLatencyMs: 0,
+  sampledBlocks: 0,
+  errorCount: 0,
+}));
+
 export function DiskSmartView({ active, os, onNotify, initialReport = null }: Props) {
   const [report, setReport] = useState<DiskSmartReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
@@ -63,7 +103,20 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
   const [partitionExpandedIds, setPartitionExpandedIds] = useState<Record<string, boolean>>({});
   const [revealedSerialIds, setRevealedSerialIds] = useState<Record<string, boolean>>({});
   const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
+  const [scanPanelOpen, setScanPanelOpen] = useState(false);
+  const [selectedPhysicalIndex, setSelectedPhysicalIndex] = useState<number | null>(
+    initialReport?.disks[0]?.physicalIndex ?? null,
+  );
+  const [scanMode, setScanMode] = useState<SurfaceScanMode>('quick');
+  const [surfaceRunning, setSurfaceRunning] = useState(false);
+  const [surfaceCancelling, setSurfaceCancelling] = useState(false);
+  const [surfaceProgress, setSurfaceProgress] = useState<SurfaceScanProgress | null>(null);
+  const [surfaceError, setSurfaceError] = useState<string | null>(null);
+  const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
   const initialLoadedRef = useRef(initialReport !== null);
+  const startingScanRef = useRef(false);
+  const cancellingScanRef = useRef(false);
+  const latestScanIdRef = useRef<number>(0);
 
   const runScan = useCallback(
     async (forceRefresh = false) => {
@@ -99,9 +152,141 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
     void runScan(false);
   }, [active, runScan]);
 
+  useEffect(() => {
+    if (!report || report.disks.length === 0) return;
+    setSelectedPhysicalIndex((prev) => {
+      if (prev !== null && report.disks.some((d) => d.physicalIndex === prev)) {
+        return prev;
+      }
+      return report.disks[0].physicalIndex;
+    });
+  }, [report]);
+
+  useEffect(() => {
+    if (!surfaceRunning) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    onDiskSurfaceScanProgress((progress) => {
+      if (!alive) return;
+      if (progress.scanId < latestScanIdRef.current) return;
+      latestScanIdRef.current = progress.scanId;
+      setSurfaceProgress(progress);
+      if (progress.phase !== 'running') {
+        setSurfaceRunning(false);
+        setSurfaceCancelling(false);
+      }
+    })
+      .then((fn) => {
+        if (alive) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        /* ignore listener errors outside Tauri */
+      });
+    return () => {
+      alive = false;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, [surfaceRunning]);
+
+  const handleOpenSurfaceScan = (physicalIndex?: number) => {
+    if (physicalIndex !== undefined && !surfaceRunning) {
+      setSelectedPhysicalIndex(physicalIndex);
+    } else if (selectedPhysicalIndex === null && report && report.disks.length > 0) {
+      setSelectedPhysicalIndex(report.disks[0].physicalIndex);
+    }
+    setScanPanelOpen(true);
+  };
+
+  const handleStartSurfaceScan = async () => {
+    if (startingScanRef.current || surfaceRunning) return;
+    const targetIdx = selectedPhysicalIndex ?? report?.disks[0]?.physicalIndex ?? null;
+    if (targetIdx === null) return;
+
+    startingScanRef.current = true;
+    cancellingScanRef.current = false;
+    setSurfaceError(null);
+    setSurfaceCancelling(false);
+    setHoveredBucketIdx(null);
+    setSurfaceProgress(null);
+    setSurfaceRunning(true);
+
+    try {
+      const finalSnap = await startDiskSurfaceScan({
+        physicalIndex: targetIdx,
+        mode: scanMode,
+      });
+      if (finalSnap.scanId >= latestScanIdRef.current) {
+        latestScanIdRef.current = finalSnap.scanId;
+        setSurfaceProgress(finalSnap);
+      }
+      if (finalSnap.phase === 'completed') {
+        onNotify({
+          type: finalSnap.errorCount > 0 ? 'warning' : 'success',
+          message:
+            finalSnap.errorCount > 0
+              ? `只读延迟扫描完成，检测到 ${finalSnap.errorCount} 处读取错误/超时`
+              : `只读延迟扫描完成，最大单块耗时 ${finalSnap.maxLatencyMs} ms`,
+        });
+      } else if (finalSnap.phase === 'cancelled') {
+        onNotify({ type: 'info', message: '已取消只读延迟扫描' });
+      } else if (finalSnap.phase === 'disconnected') {
+        onNotify({ type: 'warning', message: finalSnap.stopReason || '检测到设备断开，已停止扫描' });
+      } else if (finalSnap.phase === 'aborted_error_limit') {
+        onNotify({ type: 'error', message: finalSnap.stopReason || '错误达到熔断上限，已自动停止扫描' });
+      }
+    } catch (e) {
+      const msg = toErrorMessage(e);
+      setSurfaceError(msg);
+      onNotify({ type: 'error', message: `延迟扫描未启动：${msg}` });
+    } finally {
+      startingScanRef.current = false;
+      cancellingScanRef.current = false;
+      setSurfaceRunning(false);
+      setSurfaceCancelling(false);
+    }
+  };
+
+  const handleCancelSurfaceScan = async () => {
+    if (cancellingScanRef.current || !surfaceRunning) return;
+    cancellingScanRef.current = true;
+    setSurfaceCancelling(true);
+    try {
+      await cancelDiskSurfaceScan();
+    } catch (e) {
+      onNotify({ type: 'error', message: toErrorMessage(e) });
+      cancellingScanRef.current = false;
+      setSurfaceCancelling(false);
+    }
+  };
+
   const summary = summarizeDiskSmartReport(report);
   const showElevationBanner = shouldShowElevationBanner(report);
   const unsupportedPlatform = os !== 'windows' || (report !== null && !report.supported);
+  const selectedDisk =
+    report?.disks.find((d) => d.physicalIndex === selectedPhysicalIndex) ??
+    report?.disks[0] ??
+    null;
+  const surfaceContextHints = buildDiskSurfaceContextHints(selectedDisk);
+  const surfaceErrorMeta = surfaceError ? formatSurfaceScanError(surfaceError) : null;
+  const displayBuckets =
+    surfaceProgress && surfaceProgress.buckets.length > 0
+      ? surfaceProgress.buckets
+      : EMPTY_BUCKETS;
+  const displayBucketCount =
+    surfaceProgress && surfaceProgress.bucketCount > 0
+      ? surfaceProgress.bucketCount
+      : displayBuckets.length;
+  const surfacePhaseMeta = surfaceProgress ? getSurfacePhaseMeta(surfaceProgress.phase) : null;
+  const surfacePercent = surfaceProgress
+    ? calcScanPercent(surfaceProgress.scannedBytes, surfaceProgress.plannedBytes, surfaceProgress.phase)
+    : 0;
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -143,15 +328,29 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
             </p>
           </div>
           {!unsupportedPlatform && (
-            <button
-              type="button"
-              className="rs-btn rs-btn-primary shrink-0"
-              disabled={loading}
-              onClick={() => void runScan(true)}
-            >
-              {loading ? <LoaderCircle size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-              {loading ? '正在体检…' : '重新体检'}
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              {report && report.disks.length > 0 && (
+                <button
+                  type="button"
+                  className="rs-btn shrink-0"
+                  onClick={() =>
+                    scanPanelOpen ? setScanPanelOpen(false) : handleOpenSurfaceScan()
+                  }
+                >
+                  <Gauge size={14} />
+                  {surfaceRunning ? '查看扫描进度' : '只读延迟扫描'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="rs-btn rs-btn-primary shrink-0"
+                disabled={loading}
+                onClick={() => void runScan(true)}
+              >
+                {loading ? <LoaderCircle size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+                {loading ? '正在体检…' : '重新体检'}
+              </button>
+            </div>
           )}
         </header>
 
@@ -208,6 +407,285 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                 </div>
               </div>
             </section>
+
+            {scanPanelOpen && report && report.disks.length > 0 && (
+              <section
+                className="rs-card flex flex-col gap-3.5 p-4"
+                aria-label="只读坏道与慢扇区延迟扫描"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Gauge size={16} className="shrink-0 text-accent" />
+                      <h2 className="text-sm font-semibold text-fg">
+                        只读延迟 / 坏道风险扫描
+                      </h2>
+                      {surfacePhaseMeta && (
+                        <span className={`rs-pill ${surfacePhaseMeta.badgeClass}`}>
+                          {surfacePhaseMeta.label}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-muted">
+                      以只读方式检测全盘响应延迟分布与读取报错，辅助识别慢响应区间或疑似坏扇区。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="rs-btn rs-btn-ghost rs-btn-sm px-1.5"
+                    aria-label="收起扫描面板"
+                    onClick={() => setScanPanelOpen(false)}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    className="rs-input max-w-xs flex-1 text-xs"
+                    aria-label="选择扫描物理硬盘"
+                    disabled={surfaceRunning}
+                    value={selectedDisk?.physicalIndex ?? ''}
+                    onChange={(e) => setSelectedPhysicalIndex(Number(e.target.value))}
+                  >
+                    {report.disks.map((disk) => (
+                      <option key={disk.id} value={disk.physicalIndex}>
+                        {disk.model}
+                        {disk.driveLetters.length > 0 ? ` (${disk.driveLetters.join(', ')})` : ''}
+                        {disk.capacityBytes > 0 ? ` · ${formatBytes(disk.capacityBytes)}` : ''}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="flex items-center rounded-ctl border border-line bg-hover/40 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      className={`rounded-ctl px-2.5 py-1 transition-colors ${
+                        scanMode === 'quick'
+                          ? 'bg-card font-medium text-fg shadow-sm'
+                          : 'text-muted hover:text-fg'
+                      }`}
+                      disabled={surfaceRunning}
+                      onClick={() => setScanMode('quick')}
+                    >
+                      快速抽样（400 点）
+                    </button>
+                    <button
+                      type="button"
+                      className={`rounded-ctl px-2.5 py-1 transition-colors ${
+                        scanMode === 'full'
+                          ? 'bg-card font-medium text-fg shadow-sm'
+                          : 'text-muted hover:text-fg'
+                      }`}
+                      disabled={surfaceRunning}
+                      onClick={() => setScanMode('full')}
+                    >
+                      全盘顺序只读
+                    </button>
+                  </div>
+
+                  {surfaceRunning ? (
+                    <button
+                      type="button"
+                      className="rs-btn shrink-0"
+                      disabled={surfaceCancelling}
+                      onClick={() => void handleCancelSurfaceScan()}
+                    >
+                      {surfaceCancelling ? (
+                        <LoaderCircle size={13} className="animate-spin" />
+                      ) : (
+                        <Square size={12} />
+                      )}
+                      {surfaceCancelling ? '正在取消…' : '取消扫描'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="rs-btn rs-btn-primary shrink-0"
+                      onClick={() => void handleStartSurfaceScan()}
+                    >
+                      <Play size={13} />
+                      开始只读扫描
+                    </button>
+                  )}
+                </div>
+
+                <div className="rounded-card border border-line bg-hover/30 px-3.5 py-2.5 text-[11px] leading-relaxed text-muted">
+                  <ul className="list-disc space-y-1 pl-4">
+                    {surfaceContextHints.map((hint) => (
+                      <li key={hint}>{hint}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                {surfaceErrorMeta && (
+                  <Notice
+                    tone={surfaceErrorMeta.needsElevation ? 'warn' : 'danger'}
+                    title={surfaceErrorMeta.needsElevation ? '需管理员权限执行只读扫描' : '扫描启动失败'}
+                  >
+                    {surfaceErrorMeta.message}
+                  </Notice>
+                )}
+
+                {surfaceProgress?.stopReason && surfaceProgress.phase !== 'completed' && (
+                  <Notice
+                    tone={
+                      surfaceProgress.phase === 'cancelled'
+                        ? 'info'
+                        : surfaceProgress.phase === 'disconnected' ||
+                            surfaceProgress.requiresElevation
+                          ? 'warn'
+                          : 'danger'
+                    }
+                    title={surfacePhaseMeta?.label || '扫描已停止'}
+                  >
+                    {surfaceProgress.stopReason}
+                  </Notice>
+                )}
+
+                {surfaceProgress && surfaceProgress.suspendJumpsDetected > 0 && (
+                  <Notice tone="info" title="检测到系统休眠或时钟跳变">
+                    扫描期间检测到 {surfaceProgress.suspendJumpsDetected} 次长间隔暂停，已从单块耗时与超时统计中剔除休眠时长，避免误标高延迟块。
+                  </Notice>
+                )}
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium tabular-nums text-fg">
+                      {surfaceProgress
+                        ? `进度 ${surfacePercent}%（${surfaceProgress.scannedBlocks.toLocaleString('zh-CN')} / ${surfaceProgress.totalBlocks.toLocaleString('zh-CN')} 块）`
+                        : '尚未开始扫描'}
+                    </span>
+                    {surfaceProgress && (
+                      <div className="flex flex-wrap items-center gap-3 tabular-nums text-muted">
+                        <span>速率 {formatScanSpeed(surfaceProgress.speedBytesPerSec)}</span>
+                        <span>预计剩余 {formatEtaMs(surfaceProgress.etaMs)}</span>
+                        <span>已用 {formatDuration(surfaceProgress.elapsedMs)}</span>
+                        <span>最大耗时 {surfaceProgress.maxLatencyMs} ms</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-hover">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        surfaceProgress && surfaceProgress.errorCount > 0
+                          ? 'bg-danger'
+                          : 'bg-accent'
+                      }`}
+                      style={{ width: `${surfacePercent}%` }}
+                    />
+                  </div>
+                </div>
+
+                {surfaceProgress && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-nums text-muted">
+                    <span className="text-success">正常(&lt;50ms): {surfaceProgress.tiers.ok}</span>
+                    <span>轻度波动(50–150ms): {surfaceProgress.tiers.mild}</span>
+                    <span className="text-warn">偏慢(150–500ms): {surfaceProgress.tiers.slow}</span>
+                    <span className="text-warn">高延迟(≥500ms): {surfaceProgress.tiers.severe}</span>
+                    <span className={surfaceProgress.tiers.error > 0 ? 'font-medium text-danger' : ''}>
+                      读取错误/超时: {surfaceProgress.tiers.error}
+                    </span>
+                    <span>
+                      块大小 {formatBytes(surfaceProgress.chunkSizeBytes)} · 对齐 {surfaceProgress.bufferAlignBytes} B
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2">
+                  <div
+                    className="grid gap-0.5 rounded-card border border-line bg-card p-2"
+                    style={{ gridTemplateColumns: 'repeat(20, minmax(0, 1fr))' }}
+                    role="img"
+                    aria-label="硬盘区间延迟热力图"
+                  >
+                    {displayBuckets.map((bucket, idx) => {
+                      const gradeMeta = getLatencyGradeMeta(bucket.grade);
+                      const tooltip = surfaceProgress
+                        ? formatBucketTooltip(
+                            idx,
+                            bucket,
+                            displayBucketCount,
+                            surfaceProgress.diskSizeBytes,
+                          )
+                        : `区间 #${idx + 1}/${displayBucketCount} · 未采样`;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          className={`h-2.5 w-full rounded-[1px] transition-opacity hover:opacity-80 focus-visible:opacity-100 ${gradeMeta.cellClass}`}
+                          title={tooltip}
+                          aria-label={tooltip}
+                          onMouseEnter={() => setHoveredBucketIdx(idx)}
+                          onFocus={() => setHoveredBucketIdx(idx)}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+                    <div className="flex flex-wrap items-center gap-3">
+                      {LEGEND_GRADES.map((g) => {
+                        const meta = getLatencyGradeMeta(g);
+                        return (
+                          <span key={g} className="inline-flex items-center gap-1">
+                            <span className={`inline-block h-2.5 w-2.5 rounded-[1px] ${meta.cellClass}`} />
+                            <span>
+                              {meta.label}
+                              {g !== 'pending' && g !== 'error' ? ` (${meta.rangeLabel})` : ''}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                    {hoveredBucketIdx !== null &&
+                      surfaceProgress &&
+                      displayBuckets[hoveredBucketIdx] && (
+                        <span className="font-mono text-[11px] text-fg">
+                          {formatBucketTooltip(
+                            hoveredBucketIdx,
+                            displayBuckets[hoveredBucketIdx],
+                            displayBucketCount,
+                            surfaceProgress.diskSizeBytes,
+                          )}
+                        </span>
+                      )}
+                  </div>
+                </div>
+
+                {surfaceProgress && surfaceProgress.errorSamples.length > 0 && (
+                  <div className="rounded-card border border-danger/30 bg-danger/5 px-3.5 py-2.5 text-xs">
+                    <div className="font-medium text-danger">
+                      读取错误 / 超时偏移采样（最多记录 50 条）
+                    </div>
+                    <div className="mt-2 max-h-36 overflow-y-auto">
+                      <table className="w-full text-left font-mono text-[11px]">
+                        <thead className="border-b border-line text-muted">
+                          <tr>
+                            <th className="py-1 pr-3 font-medium">字节偏移</th>
+                            <th className="py-1 pr-3 font-medium">长度</th>
+                            <th className="py-1 font-medium">原因</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line/60">
+                          {surfaceProgress.errorSamples.map((sample, idx) => (
+                            <tr key={`${sample.offsetBytes}-${idx}`}>
+                              <td className="py-1 pr-3 text-fg">
+                                0x{sample.offsetBytes.toString(16).toUpperCase()}
+                              </td>
+                              <td className="py-1 pr-3 text-muted">
+                                {formatBytes(sample.lengthBytes)}
+                              </td>
+                              <td className="py-1 font-sans text-fg">{sample.message}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
 
             {loading && !report ? (
               <section className="rs-card flex items-center justify-center gap-2.5 p-10 text-sm text-muted">
@@ -278,12 +756,22 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                             </span>
                           )}
                         </div>
-                        <span className={`rs-pill shrink-0 ${meta.badgeClass}`}>
-                          {disk.status === 'Healthy' && <CircleCheck size={12} />}
-                          {disk.status === 'Warning' && <TriangleAlert size={12} />}
-                          {disk.status === 'Critical' && <ShieldAlert size={12} />}
-                          {meta.label}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            className="rs-btn rs-btn-ghost rs-btn-sm"
+                            onClick={() => handleOpenSurfaceScan(disk.physicalIndex)}
+                          >
+                            <Gauge size={12} />
+                            延迟扫描
+                          </button>
+                          <span className={`rs-pill shrink-0 ${meta.badgeClass}`}>
+                            {disk.status === 'Healthy' && <CircleCheck size={12} />}
+                            {disk.status === 'Warning' && <TriangleAlert size={12} />}
+                            {disk.status === 'Critical' && <ShieldAlert size={12} />}
+                            {meta.label}
+                          </span>
+                        </div>
                       </div>
 
                       {disk.warnings.length > 0 && (
