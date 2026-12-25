@@ -45,10 +45,7 @@
       "endpoints": [
         "https://github.com/pedestrian139/RepoSlim/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc3QkMwRUFCQzU3OTg1RDAKUldUUWhYbkZxdzY4ZC9CY3d5YmdlQWt5aEpLMHhTRDhVNTFFSXBnMkRGL1hWWGxoUWVDVUNuY2EK",
-      "windows": {
-        "installMode": "passive"
-      }
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc3QkMwRUFCQzU3OTg1RDAKUldUUWhYbkZxdzY4ZC9CY3d5YmdlQWt5aEpLMHhTRDhVNTFFSXBnMkRGL1hWWGxoUWVDVUNuY2EK"
     }
   }
 }

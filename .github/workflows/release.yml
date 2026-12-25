@@ -54,21 +54,85 @@ jobs:
           fi
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-windows:
     needs: [ci, create-release]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            rust_target: ""
-            args: "--bundles nsis"
-          - platform: macos-latest
-            rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
-            args: "--target universal-apple-darwin"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
 
-    runs-on: ${{ matrix.platform }}
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: npm
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build standalone Windows executable
+        shell: pwsh
+        run: |
+          npx tauri build --no-bundle --ci
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to build Windows executable"
+            exit $LASTEXITCODE
+          }
+
+      - name: Stage, sign, and upload RepoSlim.exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $bin = Get-Item -LiteralPath "src-tauri\target\release\reposlim.exe" -ErrorAction SilentlyContinue
+          if (-not $bin) {
+            $bin = Get-ChildItem "src-tauri\target\release\*.exe" |
+              Where-Object { $_.Name -notlike "*setup*" } |
+              Select-Object -First 1
+          }
+          if (-not $bin) {
+            Write-Error "Portable .exe not found in src-tauri\target\release"
+            exit 1
+          }
+          $stageDir = Join-Path $env:RUNNER_TEMP "reposlim-win-release"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          $portable = Join-Path $stageDir "RepoSlim.exe"
+          $sigPath = "$portable.sig"
+          if (Test-Path -LiteralPath $sigPath) {
+            Remove-Item -LiteralPath $sigPath -Force
+          }
+          Copy-Item -LiteralPath $bin.FullName -Destination $portable -Force
+
+          $appVersion = $env:TAG -replace '^v', ''
+          npx tauri signer sign --app-version $appVersion "$portable"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to sign portable executable: $portable"
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path -LiteralPath $sigPath)) {
+            Write-Error "Missing signature file after signing: $sigPath"
+            exit 1
+          }
+          gh release upload "$env:TAG" "$portable" "$sigPath" --clobber
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to upload RepoSlim.exe and RepoSlim.exe.sig"
+            exit $LASTEXITCODE
+          }
+
+  build-macos:
+    needs: [ci, create-release]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -81,7 +145,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -89,9 +153,9 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Build and upload installers
+      - name: Build and upload macOS universal bundle and updater artifacts
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -103,49 +167,48 @@ jobs:
           releaseName: "RepoSlim ${{ github.ref_name }}"
           releaseDraft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-          args: ${{ matrix.args }}
+          args: "--target universal-apple-darwin"
 
-      - name: Sign and upload Windows portable exe
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          $bin = Get-ChildItem "src-tauri\target\release\*.exe" |
-            Where-Object { $_.Name -notlike "*setup*" } |
-            Select-Object -First 1
-          if (-not $bin) {
-            Write-Error "Portable .exe not found in src-tauri\target\release"
-            exit 1
-          }
-          $portable = "RepoSlim_${env:TAG}_x64_portable.exe"
-          $appVersion = $env:TAG -replace '^v', ''
-          Copy-Item $bin.FullName $portable -Force
-          npx tauri signer sign --app-version $appVersion $portable
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to sign portable executable: $portable"
-            exit $LASTEXITCODE
-          }
-          if (-not (Test-Path "$portable.sig")) {
-            Write-Error "Missing signature file after signing: $portable.sig"
-            exit 1
-          }
-          gh release upload "$env:TAG" $portable "$portable.sig" --clobber
-
-  finalize-latest-json:
-    needs: [create-release, build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download release assets metadata, latest.json, and portable signature
+      - name: Upload unified RepoSlim.dmg and remove versioned DMG assets
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          DMG_DIR="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
+          shopt -s nullglob
+          DMG_FILES=("${DMG_DIR}"/*.dmg)
+          shopt -u nullglob
+          if [[ "${#DMG_FILES[@]}" -eq 0 ]]; then
+            echo "::error::No universal .dmg found in ${DMG_DIR}"
+            exit 1
+          fi
+          STAGE_DIR="${RUNNER_TEMP}/reposlim-macos-release"
+          mkdir -p "$STAGE_DIR"
+          cp -f "${DMG_FILES[0]}" "${STAGE_DIR}/RepoSlim.dmg"
+          gh release upload "$TAG" "${STAGE_DIR}/RepoSlim.dmg" --clobber
+
+          gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" |
+            jq -rs 'add // [] | map(select((.name | endswith(".dmg")) and .name != "RepoSlim.dmg")) | .[].id' |
+            while IFS= read -r ASSET_ID; do
+              if [[ -n "$ASSET_ID" ]]; then
+                gh api --method DELETE "repos/${GH_REPO}/releases/assets/${ASSET_ID}"
+                echo "Removed legacy versioned DMG asset id=${ASSET_ID}"
+              fi
+            done
+
+  finalize-latest-json:
+    needs: [create-release, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets metadata, latest.json, and RepoSlim.exe.sig
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
         run: |
           set -euo pipefail
           gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" |
@@ -158,16 +221,16 @@ jobs:
           gh api -H "Accept: application/octet-stream" \
             "repos/${GH_REPO}/releases/assets/${LATEST_JSON_ID}" > latest.json
 
-          PORTABLE_SIG_NAME="RepoSlim_${TAG}_x64_portable.exe.sig"
+          PORTABLE_SIG_NAME="RepoSlim.exe.sig"
           PORTABLE_SIG_ID="$(jq -r --arg name "$PORTABLE_SIG_NAME" 'map(select(.name == $name)) | .[0].id // empty' assets.json)"
           if [[ -z "$PORTABLE_SIG_ID" ]]; then
             echo "::error::${PORTABLE_SIG_NAME} asset not found in release ${RELEASE_ID}"
             exit 1
           fi
           gh api -H "Accept: application/octet-stream" \
-            "repos/${GH_REPO}/releases/assets/${PORTABLE_SIG_ID}" > portable.exe.sig
+            "repos/${GH_REPO}/releases/assets/${PORTABLE_SIG_ID}" > RepoSlim.exe.sig
 
-      - name: Rewrite latest.json URLs and generate portable-latest.json
+      - name: Rewrite latest.json (macOS only) and generate portable-latest.json
         env:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
@@ -181,6 +244,36 @@ jobs:
           if (!repo || !tag) {
             throw new Error('GH_REPO and TAG must be set');
           }
+
+          const decodeMaybeBase64Utf8 = (input, label) => {
+            const trimmed = input.trim();
+            if (!trimmed) {
+              throw new Error(`${label} is empty`);
+            }
+            if (trimmed.startsWith('untrusted comment:')) {
+              return trimmed;
+            }
+            return Buffer.from(trimmed, 'base64').toString('utf8');
+          };
+
+          const extractSignedVersion = (sigText) => {
+            const trustedLine = sigText
+              .split(/\r?\n/)
+              .find((line) => line.startsWith('trusted comment:'));
+            if (!trustedLine) {
+              throw new Error('RepoSlim.exe.sig is missing trusted comment line');
+            }
+            const comment = trustedLine.slice('trusted comment:'.length).trim();
+            const versionField = comment
+              .split('\t')
+              .find((field) => field.startsWith('version:'));
+            if (!versionField) {
+              throw new Error('RepoSlim.exe.sig trusted comment is missing version:<semver>');
+            }
+            return versionField.slice('version:'.length).trim();
+          };
+
+          const normalizeSemver = (v) => v.trim().replace(/^v/, '');
 
           const manifest = JSON.parse(fs.readFileSync('latest.json', 'utf8'));
           const assets = JSON.parse(fs.readFileSync('assets.json', 'utf8'));
@@ -208,14 +301,17 @@ jobs:
             throw new Error('latest.json is missing a valid platforms object');
           }
 
-          const entries = Object.entries(manifest.platforms);
-          if (entries.length === 0) {
-            throw new Error('latest.json has no platform entries');
+          // Keep only macOS (darwin-*) platform entries; Windows uses portable-latest.json exclusively.
+          const darwinEntries = Object.entries(manifest.platforms).filter(([platform]) =>
+            platform.toLowerCase().startsWith('darwin'),
+          );
+          if (darwinEntries.length === 0) {
+            throw new Error('latest.json has no darwin platform entries');
           }
-
+          const prunedPlatforms = {};
           const expectedPrefix = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
 
-          for (const [platform, entry] of entries) {
+          for (const [platform, entry] of darwinEntries) {
             if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
               throw new Error(`Platform "${platform}" entry must be an object`);
             }
@@ -254,23 +350,46 @@ jobs:
               throw new Error(`Platform "${platform}" URL references missing release asset "${decodedName}"`);
             }
 
+            prunedPlatforms[platform] = entry;
             console.log(`${platform} -> ${entry.url}`);
           }
 
+          manifest.platforms = prunedPlatforms;
           const output = `${JSON.stringify(manifest, null, 2)}\n`;
           if (output.includes('api.github.com')) {
             throw new Error('Rewritten latest.json still contains api.github.com');
           }
           fs.writeFileSync('latest.rewritten.json', output, 'utf8');
 
-          const portableName = `RepoSlim_${tag}_x64_portable.exe`;
+          // Enforce clean unified download assets.
+          if (!assetNames.has('RepoSlim.dmg')) {
+            throw new Error('Missing unified macOS asset "RepoSlim.dmg"');
+          }
+          const extraDmgs = [...assetNames].filter(
+            (name) => name.endsWith('.dmg') && name !== 'RepoSlim.dmg',
+          );
+          if (extraDmgs.length > 0) {
+            throw new Error(`Unexpected versioned DMG asset(s) remain: ${extraDmgs.join(', ')}`);
+          }
+
+          const portableName = 'RepoSlim.exe';
           if (!assetNames.has(portableName)) {
-            throw new Error(`Missing portable executable asset "${portableName}"`);
+            throw new Error(`Missing unified Windows asset "${portableName}"`);
           }
-          const portableSig = fs.readFileSync('portable.exe.sig', 'utf8').trim();
-          if (!portableSig) {
-            throw new Error('portable.exe.sig is empty');
+          if (!assetNames.has('RepoSlim.exe.sig')) {
+            throw new Error('Missing Windows signature asset "RepoSlim.exe.sig"');
           }
+
+          const portableSig = fs.readFileSync('RepoSlim.exe.sig', 'utf8').trim();
+          const decodedSig = decodeMaybeBase64Utf8(portableSig, 'RepoSlim.exe.sig');
+          const signedVersion = extractSignedVersion(decodedSig);
+          const expectedVersion = normalizeSemver(manifest.version);
+          if (normalizeSemver(signedVersion) !== expectedVersion) {
+            throw new Error(
+              `RepoSlim.exe.sig version mismatch: signed "${signedVersion}", expected "${expectedVersion}"`,
+            );
+          }
+
           const portableUrl = `${expectedPrefix}${encodeURIComponent(portableName)}`;
           if (
             portableUrl.includes('api.github.com') ||
@@ -290,7 +409,7 @@ jobs:
           if (portableOutput.includes('api.github.com')) {
             throw new Error('portable-latest.json still contains api.github.com');
           }
-          console.log(`portable -> ${portableUrl}`);
+          console.log(`portable -> ${portableUrl} (signed version=${signedVersion})`);
           fs.writeFileSync('portable-latest.json', portableOutput, 'utf8');
           EOF
 

@@ -24,11 +24,12 @@
 
 无需配置环境，前往 [**GitHub Releases**](https://github.com/pedestrian139/RepoSlim/releases) 的 **Assets** 区域按系统下载即可：
 
-| 系统 | 推荐文件 | 适用场景 |
-| :--- | :--- | :--- |
-| **Windows（安装版）** | `RepoSlim_1.5.0_x64-setup.exe` | 标准安装向导，自动创建快捷方式与卸载入口，支持原目录原地更新 |
-| **Windows（绿色版）** | `RepoSlim_v1.5.0_x64_portable.exe` | 单文件免安装，双击直接运行，支持验签原子热替换原地更新 |
-| **macOS（通用版）** | `RepoSlim_1.5.0_universal.dmg` | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
+| 系统 | 推荐文件 | 固定最新直链 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **Windows（便携版）** | `RepoSlim.exe` | [下载 `RepoSlim.exe`](https://github.com/pedestrian139/RepoSlim/releases/latest/download/RepoSlim.exe) | 单文件免安装，双击直接运行，支持验签原子热替换原地更新 |
+| **macOS（通用版）** | `RepoSlim.dmg` | [下载 `RepoSlim.dmg`](https://github.com/pedestrian139/RepoSlim/releases/latest/download/RepoSlim.dmg) | Apple Silicon (M 系列) 与 Intel 通用，拖入应用程序即可 |
+
+> 说明：Release Assets 中的 `latest.json`、`portable-latest.json`、`.app.tar.gz` 与 `.sig` 均为应用内自动更新元数据/签名文件，普通用户只需下载 `RepoSlim.exe` 或 `RepoSlim.dmg`。
 
 <details>
 <summary>💡 首次启动弹出「未知发布者 / 无法验证开发者」提示？（点此展开解决方法）</summary>
@@ -112,7 +113,7 @@
 - **硬盘 S.M.A.R.T. 健康体检、分区与只读延迟扫描（Windows 专属）**：通过原生只读 Win32 IOCTL 探测 NVMe / SATA 物理硬盘健康度、剩余寿命、实时温度、通电时长、TBW 与媒体错误/坏扇区计数，自动关联盘符并在「软件搬家」选择目标盘时提供健康预警，非管理员权限下优雅降级提示。新增只读 GPT/MBR 分区布局、`StorageAccessAlignmentProperty` 4K 对齐校验与 `FSCTL_IS_VOLUME_DIRTY` 卷脏位检查（仅提供 `chkdsk X:` 只读排查指引），以及可取消的只读坏道 / 慢扇区延迟扫描（快速 400 点抽样 / 全盘顺序扫描、固定 400 格最差优先级延迟热力图、设备断开中止与连续错误熔断，并如实区分 SSD 温控/活跃系统盘负载与物理坏道）。
 - **独立隔离的「文件粉碎与空闲空间擦除」（Windows / macOS）**：与默认回收站流程完全隔离；支持 1 遍全零 / 1 遍随机（RFC 8439 ChaCha20）/ 3 遍覆写与短名重命名移除，严格复用 C1–C7 黑名单与迁移账本并拦截目录、重解析点、多硬链接、云占位及稀疏文件，审计日志全程脱敏不记录明文路径。空闲空间擦除支持 `<= 1 GiB` FAT32 兼容分片、同卷安全回退、有界动态余量监控、RAII 自动清理与断电残留检测恢复，并通过 `StorageDeviceSeekPenaltyProperty` 免管理员识别 SSD/HDD 并给出如实提示。
 - **一键清理按盘符筛选与毫秒级扫描**：Windows 扫描引擎采用原生 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）与 Rayon 全并发实现，一次全盘扫描后纯前端按盘符即时筛选（隐藏无关项、所见即所清），回收站支持全盘汇总与单盘精准清空。
-- **应用内原目录原地更新（零静默联网 + Ed25519 签名）**：无后台静默联网请求，仅在用户手动触发时检查更新。Windows 自动区分 NSIS 安装版（沿用原安装目录覆盖升级）与便携版（Ed25519 / minisign 验签后零脚本原子热替换，保留原目录与原文件名，启动静默清理 `.old`，不可写目录自动拦截提示）；弹窗支持可折叠查看原始错误详情与 GitHub 公开直链手动下载兜底。
+- **应用内原目录原地更新（零静默联网 + Ed25519 签名）**：无后台静默联网请求，仅在用户手动触发时检查更新。Windows 仅发布便携版 `RepoSlim.exe`（通过 `portable-latest.json` 与 `RepoSlim.exe.sig` 进行 Ed25519 / minisign 验签与防降级校验，零脚本原子热替换保留原目录与原文件名，启动静默清理 `.old`，不可写目录自动拦截提示）；macOS 保留 Universal `.app.tar.gz` + `latest.json` 自动更新链路；弹窗支持可折叠查看原始错误详情与 GitHub 公开直链手动下载兜底。
 
 ---
 
