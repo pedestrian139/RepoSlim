@@ -76,6 +76,11 @@ use reposlim_lib::recovery::ntfs::scanner::{
     FileHealth,
 };
 use reposlim_lib::recovery::reader::{FaultInjectingReader, SliceVolumeReader};
+use reposlim_lib::recovery::worker_protocol::{
+    decode_frame_header, decode_request_frame, decode_response_frame, encode_frame_header,
+    read_frame, FrameHeader, ProtocolError, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_BYTES, OP_PING,
+    PROTOCOL_VERSION,
+};
 use reposlim_lib::rules::path_norm::has_reparse_ancestor;
 use reposlim_lib::rules::{
     default_rules, is_blacklisted_with_home, match_directory, normalize_windows_long_path_str,
@@ -1909,5 +1914,50 @@ proptest! {
         prop_assert_ne!(&p1, &p2);
         prop_assert_eq!(fs::read(&p1).unwrap(), b"FIRST");
         prop_assert_eq!(fs::read(&p2).unwrap(), b"SECOND");
+    }
+
+    #[test]
+    fn p29_worker_protocol_decoder_zero_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=4096),
+    ) {
+        let _ = decode_frame_header(&bytes);
+        let _ = decode_request_frame(&bytes);
+        let _ = decode_response_frame(&bytes);
+        let mut cur = std::io::Cursor::new(&bytes);
+        let _ = read_frame(&mut cur);
+
+        // Crafted oversize payload_len MUST be rejected before allocation.
+        if bytes.len() >= 4 {
+            let bogus_len = (MAX_FRAME_PAYLOAD_BYTES as u32)
+                .saturating_add(1)
+                .saturating_add(u32::from(bytes[0]));
+            let mut hdr_bytes = [0u8; FRAME_HEADER_LEN];
+            hdr_bytes[0..4].copy_from_slice(b"RSRW");
+            hdr_bytes[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+            hdr_bytes[6..8].copy_from_slice(&OP_PING.to_le_bytes());
+            hdr_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+            hdr_bytes[12..16].copy_from_slice(&bogus_len.to_le_bytes());
+            let hdr_too_large = matches!(
+                decode_frame_header(&hdr_bytes),
+                Err(ProtocolError::FrameTooLarge { .. })
+            );
+            prop_assert!(hdr_too_large);
+            let mut bogus_cur = std::io::Cursor::new(&hdr_bytes);
+            let stream_too_large = matches!(
+                read_frame(&mut bogus_cur),
+                Err(ProtocolError::FrameTooLarge { .. })
+            );
+            prop_assert!(stream_too_large);
+        }
+
+        // Valid encoded header always round-trips through decode_frame_header.
+        let hdr = FrameHeader {
+            version: PROTOCOL_VERSION,
+            opcode: OP_PING,
+            req_id: 7,
+            payload_len: (bytes.len().min(MAX_FRAME_PAYLOAD_BYTES)) as u32,
+        };
+        let encoded = encode_frame_header(hdr);
+        prop_assert_eq!(decode_frame_header(&encoded), Ok(hdr));
     }
 }

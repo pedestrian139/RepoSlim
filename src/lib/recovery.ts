@@ -49,6 +49,7 @@ export interface RecoveryVolumeListResponse {
   volumes: RecoveryVolumeInfo[];
   isElevated: boolean;
   platformSupported: boolean;
+  workerConnected: boolean;
 }
 
 export interface StartRecoveryScanRequest {

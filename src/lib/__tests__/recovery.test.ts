@@ -199,6 +199,7 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
       volumes: [sampleNtfsSsd, sampleExfatUsb],
       isElevated: false,
       platformSupported: true,
+      workerConnected: false,
     };
     const page: RecoveryPage = {
       totalMatched: 2,
@@ -260,7 +261,10 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
       }),
     );
 
-    expect(html).toContain('以管理员身份运行');
+    expect(html).toContain('首次扫描将请求一次 UAC 只读授权');
+    expect(html).toContain('无需重启 RepoSlim');
+    expect(html).toContain('开始只读扫描');
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>[^<]*<svg[\s\S]{0,400}开始只读扫描/);
     expect(html).toContain('SSD TRIM 说明');
     expect(html).toContain('.env');
     expect(html).toContain('回收站还原');
@@ -272,6 +276,26 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
     expect(html).not.toContain('<object');
     expect(html).not.toContain('<embed');
     expect(html).not.toContain('dangerouslySetInnerHTML');
+  });
+
+  it('renders ready badge and release button when read-only elevated worker is connected', () => {
+    const volumeList: RecoveryVolumeListResponse = {
+      volumes: [sampleNtfsSsd],
+      isElevated: false,
+      platformSupported: true,
+      workerConnected: true,
+    };
+    const html = renderToStaticMarkup(
+      createElement(DataRecoveryView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialVolumeList: volumeList,
+      }),
+    );
+    expect(html).toContain('只读提权助手已就绪');
+    expect(html).toContain('释放提权助手');
+    expect(html).not.toContain('首次扫描将请求一次 UAC 只读授权');
   });
 
   it('renders graceful unsupported state on macOS', () => {

@@ -38,6 +38,8 @@ pub struct RecoveryVolumeListResponse {
     pub volumes: Vec<RecoveryVolumeInfo>,
     pub is_elevated: bool,
     pub platform_supported: bool,
+    #[serde(default)]
+    pub worker_connected: bool,
 }
 
 /// Canonical identity snapshot used for accurate same-volume detection (handles mounted folders
@@ -129,6 +131,9 @@ pub use imp::{
 };
 
 #[cfg(windows)]
+pub(crate) use imp::{SleepInhibitGuard, ThreadPriorityGuard, WinVolumeReader};
+
+#[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -193,10 +198,10 @@ mod imp {
         starting_lcn: i64,
     }
 
-    struct SleepInhibitGuard(bool);
+    pub(crate) struct SleepInhibitGuard(bool);
 
     impl SleepInhibitGuard {
-        fn acquire() -> Self {
+        pub(crate) fn acquire() -> Self {
             // SAFETY: thread-local power flag API taking no pointers.
             let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
             Self(prev != 0)
@@ -214,10 +219,10 @@ mod imp {
         }
     }
 
-    struct ThreadPriorityGuard(bool);
+    pub(crate) struct ThreadPriorityGuard(bool);
 
     impl ThreadPriorityGuard {
-        fn lower() -> Self {
+        pub(crate) fn lower() -> Self {
             // SAFETY: GetCurrentThread returns a valid pseudo-handle.
             let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             Self(ok != 0)
@@ -563,7 +568,12 @@ mod imp {
         (final_size, geom_opt.and_then(|(_, sec)| sec))
     }
 
-    struct WinVolumeReader {
+    pub(crate) struct WinVolumeOpenError {
+        pub(crate) access_denied: bool,
+        pub(crate) message: String,
+    }
+
+    pub(crate) struct WinVolumeReader {
         handle: OwnedHandle,
         event: OwnedEvent,
         geometry: ScanGeometry,
@@ -572,7 +582,14 @@ mod imp {
     }
 
     impl WinVolumeReader {
-        fn open(letter: char, cancel_flag: Arc<AtomicBool>) -> Result<Self, String> {
+        pub(crate) fn buffer_align_bytes(&self) -> u32 {
+            self.geometry.buffer_align_bytes.min(u32::MAX as usize) as u32
+        }
+
+        pub(crate) fn open_checked(
+            letter: char,
+            cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self, WinVolumeOpenError> {
             let upper = letter.to_ascii_uppercase();
             let path = format!(r"\\.\{upper}:");
             let wide = to_wide_null(&path);
@@ -593,20 +610,26 @@ mod imp {
                 // SAFETY: immediate call after CreateFileW failure on same thread.
                 let code = unsafe { GetLastError() };
                 if code == ERROR_ACCESS_DENIED {
-                    return Err(
-                        format!(
-                            "只读打开卷 {upper}: 需要管理员权限。请退出后右键 RepoSlim，选择「以管理员身份运行」再执行扫描、预览或导出。"
+                    return Err(WinVolumeOpenError {
+                        access_denied: true,
+                        message: format!(
+                            "只读打开卷 {upper}: 需要管理员权限。请在 UAC 提示中允许只读提权助手运行，或以管理员身份启动 RepoSlim。"
                         ),
-                    );
+                    });
                 }
-                return Err(format!(
-                    "无法以只读方式打开卷 {upper}:：{}",
-                    describe_win32_read_error(code)
-                ));
+                return Err(WinVolumeOpenError {
+                    access_denied: false,
+                    message: format!(
+                        "无法以只读方式打开卷 {upper}:：{}",
+                        describe_win32_read_error(code)
+                    ),
+                });
             }
             let handle = OwnedHandle(raw);
-            let event = OwnedEvent::new_manual_reset()
-                .map_err(|code| format!("创建异步只读 I/O 事件失败（错误码 {code}）"))?;
+            let event = OwnedEvent::new_manual_reset().map_err(|code| WinVolumeOpenError {
+                access_denied: false,
+                message: format!("创建异步只读 I/O 事件失败（错误码 {code}）"),
+            })?;
 
             let (mut logical_sector, physical_sector) =
                 query_access_alignment_overlapped(handle.0, event.0);
@@ -620,10 +643,22 @@ mod imp {
                 vol_size = total;
             }
 
-            let geometry = resolve_scan_geometry(vol_size, logical_sector, physical_sector)?;
+            let geometry = resolve_scan_geometry(vol_size, logical_sector, physical_sector)
+                .map_err(|message| WinVolumeOpenError {
+                    access_denied: false,
+                    message,
+                })?;
             let buf_len = usize::try_from((READER_BUF_BYTES as u64).min(geometry.scannable_bytes))
-                .map_err(|_| "只读缓冲区尺寸溢出".to_string())?;
-            let buffer = AlignedBuffer::new(buf_len, geometry.buffer_align_bytes)?;
+                .map_err(|_| WinVolumeOpenError {
+                    access_denied: false,
+                    message: "只读缓冲区尺寸溢出".to_string(),
+                })?;
+            let buffer = AlignedBuffer::new(buf_len, geometry.buffer_align_bytes).map_err(
+                |message| WinVolumeOpenError {
+                    access_denied: false,
+                    message,
+                },
+            )?;
 
             Ok(Self {
                 handle,
@@ -634,10 +669,14 @@ mod imp {
             })
         }
 
+        fn open(letter: char, cancel_flag: Arc<AtomicBool>) -> Result<Self, String> {
+            Self::open_checked(letter, cancel_flag).map_err(|err| err.message)
+        }
+
         /// Queries live cluster allocation bitmap via `FSCTL_GET_VOLUME_BITMAP` in bounded
         /// chunks. Gracefully returns `None` on permission failure, unsupported FS, or oversize
         /// volumes so the scanner falls back to MFT #6 `$Bitmap`.
-        fn query_live_volume_bitmap(&mut self) -> Option<VolumeBitmapView> {
+        pub(crate) fn query_live_volume_bitmap(&mut self) -> Option<VolumeBitmapView> {
             let mut ioctl_buf = vec![0u8; 16 + BITMAP_IOCTL_CHUNK_BYTES];
             let mut assembled: Vec<u8> = Vec::new();
             let mut starting_lcn: u64 = 0;
@@ -784,11 +823,7 @@ mod imp {
             let mut total_copied = 0usize;
             while total_copied < buf.len() {
                 if self.cancel_flag.load(Ordering::SeqCst) {
-                    return Err(ReadFault::MediaError {
-                        offset: offset + total_copied as u64,
-                        len: buf.len() - total_copied,
-                        message: "操作已取消".to_string(),
-                    });
+                    return Err(ReadFault::Cancelled);
                 }
                 let remaining = buf.len() - total_copied;
                 let max_aligned =
@@ -877,11 +912,7 @@ mod imp {
                             let drain_ok =
                                 unsafe { GetOverlappedResult(self.handle.0, &ov, &mut drained, 1) };
                             if cancelled {
-                                return Err(ReadFault::MediaError {
-                                    offset: cur_offset,
-                                    len: step,
-                                    message: "操作已取消".to_string(),
-                                });
+                                return Err(ReadFault::Cancelled);
                             }
                             if timed_out {
                                 return Err(ReadFault::MediaError {
@@ -937,7 +968,7 @@ mod imp {
         }
     }
 
-    pub fn list_recovery_volumes_impl() -> RecoveryVolumeListResponse {
+    pub fn list_recovery_volumes_impl(worker_connected: bool) -> RecoveryVolumeListResponse {
         let sys_letter = system_drive_letter_upper();
         let is_elevated = is_current_process_elevated();
         // SAFETY: GetLogicalDrives takes no parameters and returns a 26-bit drive mask.
@@ -1004,6 +1035,7 @@ mod imp {
             volumes,
             is_elevated,
             platform_supported: true,
+            worker_connected,
         }
     }
 
@@ -1100,11 +1132,12 @@ mod imp {
     use crate::recovery::ntfs::scanner::VolumeBitmapView;
     use crate::recovery::reader::VolumeReader;
 
-    pub fn list_recovery_volumes_impl() -> RecoveryVolumeListResponse {
+    pub fn list_recovery_volumes_impl(_worker_connected: bool) -> RecoveryVolumeListResponse {
         RecoveryVolumeListResponse {
             volumes: Vec::new(),
             is_elevated: false,
             platform_supported: false,
+            worker_connected: false,
         }
     }
 

@@ -17,6 +17,7 @@ pub enum ReadFault {
     Disconnected {
         message: String,
     },
+    Cancelled,
     OutOfBounds {
         offset: u64,
         len: usize,
@@ -38,6 +39,7 @@ impl fmt::Display for ReadFault {
                 message,
             } => write!(f, "介质读取错误（偏移 {offset}, 长度 {len}）：{message}"),
             Self::Disconnected { message } => write!(f, "设备已断开连接：{message}"),
+            Self::Cancelled => write!(f, "操作已取消"),
             Self::OutOfBounds {
                 offset,
                 len,

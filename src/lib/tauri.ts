@@ -1233,9 +1233,12 @@ export const onShredderProgress = (handler: (progress: ShredderProgressEvent) =>
 
 export const listRecoveryVolumes = () =>
   tauriOr<RecoveryVolumeListResponse>(
-    { volumes: [], isElevated: false, platformSupported: false },
+    { volumes: [], isElevated: false, platformSupported: false, workerConnected: false },
     'list_recovery_volumes',
   );
+
+export const releaseRecoveryWorker = () =>
+  tauriOr<void>(undefined, 'release_recovery_worker');
 
 export const startRecoveryScan = (request: StartRecoveryScanRequest) =>
   tauriStrict<RecoveryScanSummary>(

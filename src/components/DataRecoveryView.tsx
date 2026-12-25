@@ -50,6 +50,7 @@ import {
   cancelRecoveryScan,
   clearRecoverySession,
   exportRecoveryFiles,
+  isUserCancelledUacError,
   listRecoveryVolumes,
   onRecoveryExportProgress,
   onRecoveryScanProgress,
@@ -59,6 +60,7 @@ import {
   preflightRecoveryExport,
   previewRecoveryFile,
   queryRecoveryEntries,
+  releaseRecoveryWorker,
   startRecoveryScan,
 } from '../lib/tauri';
 import type { RuntimeOS } from '../types/contract';
@@ -108,6 +110,7 @@ export function DataRecoveryView({
     initialVolumeList,
   );
   const [loadingVolumes, setLoadingVolumes] = useState(false);
+  const [releasingWorker, setReleasingWorker] = useState(false);
   const [selectedDrive, setSelectedDrive] = useState<string | null>(
     () =>
       initialVolumeList?.volumes.find((v) => v.supported)?.driveLetter ??
@@ -411,6 +414,11 @@ export function DataRecoveryView({
 
     try {
       const summary = await startRecoveryScan({ driveLetter: selectedVolume.driveLetter });
+      setVolumeList((prev) =>
+        prev && !prev.isElevated && !prev.workerConnected
+          ? { ...prev, workerConnected: true }
+          : prev,
+      );
       setScanVersion((v) => v + 1);
       if (summary.phase === 'cancelled') {
         onNotify({
@@ -425,14 +433,21 @@ export function DataRecoveryView({
       }
     } catch (e) {
       const msg = toErrorMessage(e);
-      setScanError(msg);
-      onNotify({ type: 'error', message: msg });
+      if (isUserCancelledUacError(msg)) {
+        onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行任何操作' });
+      } else {
+        setScanError(msg);
+        onNotify({ type: 'error', message: msg });
+        if (volumeList && !volumeList.isElevated) {
+          void loadVolumes(false);
+        }
+      }
     } finally {
       scanningRef.current = false;
       setScanning(false);
       setCancelling(false);
     }
-  }, [selectedVolume, onNotify, resetSelectionAndPreview]);
+  }, [selectedVolume, volumeList, loadVolumes, onNotify, resetSelectionAndPreview]);
 
   const handleCancel = useCallback(async () => {
     setCancelling(true);
@@ -459,6 +474,20 @@ export function DataRecoveryView({
     }
   }, [onNotify, resetSelectionAndPreview]);
 
+  const handleReleaseWorker = useCallback(async () => {
+    if (scanningRef.current || exportingRef.current || releasingWorker) return;
+    setReleasingWorker(true);
+    try {
+      await releaseRecoveryWorker();
+      setVolumeList((prev) => (prev ? { ...prev, workerConnected: false } : prev));
+      onNotify({ type: 'info', message: '已释放只读提权助手' });
+    } catch (e) {
+      onNotify({ type: 'error', message: toErrorMessage(e) });
+    } finally {
+      setReleasingWorker(false);
+    }
+  }, [releasingWorker, onNotify]);
+
   const runPreview = useCallback(
     async (entry: DeletedFileEntry, mode: PreviewMode) => {
       const reqId = ++previewRequestIdRef.current;
@@ -470,20 +499,33 @@ export function DataRecoveryView({
       try {
         const res = await previewRecoveryFile({ frn: entry.frn, mode });
         if (reqId !== previewRequestIdRef.current) return;
+        setVolumeList((prev) =>
+          prev && !prev.isElevated && !prev.workerConnected
+            ? { ...prev, workerConnected: true }
+            : prev,
+        );
         setPreviewData(res);
         if (res.suspectedTrim === true) {
           setTrimOverrides((prev) => ({ ...prev, [entry.frn]: true }));
         }
       } catch (e) {
         if (reqId !== previewRequestIdRef.current) return;
-        setPreviewError(toErrorMessage(e));
+        const msg = toErrorMessage(e);
+        if (isUserCancelledUacError(msg)) {
+          onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行读取' });
+        } else {
+          setPreviewError(msg);
+          if (volumeList && !volumeList.isElevated) {
+            void loadVolumes(false);
+          }
+        }
       } finally {
         if (reqId === previewRequestIdRef.current) {
           setPreviewLoading(false);
         }
       }
     },
-    [],
+    [volumeList, loadVolumes, onNotify],
   );
 
   const toggleSelectEntry = useCallback((entry: DeletedFileEntry) => {
@@ -594,6 +636,11 @@ export function DataRecoveryView({
         pathMode: exportPathMode,
         allowSameVolume,
       });
+      setVolumeList((prev) =>
+        prev && !prev.isElevated && !prev.workerConnected
+          ? { ...prev, workerConnected: true }
+          : prev,
+      );
       setExportResult(res);
       if (res.cancelled) {
         onNotify({ type: 'warning', message: '已取消导出' });
@@ -615,13 +662,29 @@ export function DataRecoveryView({
       }
     } catch (e) {
       const msg = toErrorMessage(e);
-      setExportError(msg);
-      onNotify({ type: 'error', message: `导出失败：${msg}` });
+      if (isUserCancelledUacError(msg)) {
+        onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行导出' });
+      } else {
+        setExportError(msg);
+        onNotify({ type: 'error', message: `导出失败：${msg}` });
+        if (volumeList && !volumeList.isElevated) {
+          void loadVolumes(false);
+        }
+      }
     } finally {
       exportingRef.current = false;
       setExporting(false);
     }
-  }, [exportPreflight, allowSameVolume, selectedEntries, exportTargetDir, exportPathMode, onNotify]);
+  }, [
+    exportPreflight,
+    allowSameVolume,
+    selectedEntries,
+    exportTargetDir,
+    exportPathMode,
+    volumeList,
+    loadVolumes,
+    onNotify,
+  ]);
 
   const pageItems = pageData?.items ?? [];
   const totalMatched = pageData?.totalMatched ?? 0;
@@ -660,6 +723,21 @@ export function DataRecoveryView({
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {volumeList && !volumeList.isElevated && volumeList.workerConnected && (
+            <>
+              <span className="rs-pill bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
+                只读提权助手已就绪
+              </span>
+              <button
+                type="button"
+                className="rs-btn rs-btn-sm"
+                disabled={scanning || exporting || releasingWorker}
+                onClick={() => void handleReleaseWorker()}
+              >
+                释放提权助手
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="rs-btn rs-btn-sm"
@@ -681,9 +759,9 @@ export function DataRecoveryView({
         </div>
       </header>
 
-      {volumeList && !volumeList.isElevated && (
-        <Notice tone="warn" title="需要管理员权限以只读访问逻辑卷">
-          当前可正常查看卷列表与介质信息。若要扫描、预览或导出已删文件，请退出 RepoSlim 后右键程序图标，选择「以管理员身份运行」。
+      {volumeList && !volumeList.isElevated && !volumeList.workerConnected && (
+        <Notice tone="info" title="按需免重启 UAC 只读授权">
+          首次扫描将请求一次 UAC 只读授权，无需重启 RepoSlim；扫描与导出结束后自动释放卷锁。
         </Notice>
       )}
 

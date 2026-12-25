@@ -13,6 +13,12 @@ fn main() {
             };
             std::process::exit(exit_code);
         }
+        if first == reposlim_lib::recovery::elevated_worker::RECOVERY_WORKER_ARG {
+            let worker_args: Vec<std::ffi::OsString> = args.collect();
+            let exit_code =
+                reposlim_lib::recovery::elevated_worker::run_worker_from_cli(&worker_args);
+            std::process::exit(exit_code);
+        }
     }
 
     reposlim_lib::run()

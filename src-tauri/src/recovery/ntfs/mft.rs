@@ -934,6 +934,9 @@ pub fn resolve_complete_record(
                         message,
                     }));
                 }
+                Err(ReadFault::Cancelled) => {
+                    return Err(MftParseError::ReadFailed(ReadFault::Cancelled));
+                }
                 Err(_) => {
                     fixup_degraded = true;
                     continue;

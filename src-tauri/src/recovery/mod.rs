@@ -1,6 +1,7 @@
 //! Pure cross-platform read-only data recovery core engine, Windows logical volume driver,
 //! safe streaming exporter, XSS-hardened previewer, and Tauri IPC command layer.
 
+pub mod elevated_worker;
 pub mod exfat;
 pub mod export;
 pub mod export_policy;
@@ -8,6 +9,7 @@ pub mod ntfs;
 pub mod reader;
 pub mod recycle_bin;
 pub mod win_volume;
+pub mod worker_protocol;
 
 #[cfg(test)]
 mod test_fixtures;
@@ -19,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
+use elevated_worker::ElevatedWorkerManager;
 use exfat::bpb::EXFAT_OEM_ID;
 use exfat::scanner::{scan_exfat_volume_with_progress, ExfatScanSession};
 use export::{
@@ -30,7 +33,7 @@ use export_policy::PreviewMode;
 use ntfs::bpb::NTFS_OEM_ID;
 use ntfs::scanner::{
     scan_ntfs_volume_with_progress, DeletedFileEntry, ExtractError, ExtractReport, NtfsScanOptions,
-    NtfsScanSession, NtfsScanStats, RecoveryPage, RecoveryQuery, ScanError,
+    NtfsScanSession, NtfsScanStats, RecoveryPage, RecoveryQuery, ScanError, VolumeBitmapView,
 };
 use reader::{read_exact_unaligned, VolumeReader};
 use win_volume::{
@@ -162,6 +165,13 @@ pub struct RecoveryState {
     pub cancel_flag: Arc<AtomicBool>,
     pub next_op_id: Arc<AtomicU64>,
     pub session: Arc<Mutex<Option<RecoverySession>>>,
+    pub worker: Arc<ElevatedWorkerManager>,
+}
+
+impl RecoveryState {
+    pub fn shutdown_recovery_worker(&self) {
+        self.worker.shutdown_best_effort();
+    }
 }
 
 /// RAII guard guaranteeing `running` resets on return, cancel, error, or panic unwind.
@@ -244,9 +254,42 @@ fn resolve_app_dirs(app: &tauri::AppHandle) -> (Option<PathBuf>, Option<PathBuf>
     (app_data, exe_dir)
 }
 
+fn with_volume_for_scan<T, F>(
+    worker: &ElevatedWorkerManager,
+    drive_letter: char,
+    cancel_flag: Arc<AtomicBool>,
+    query_live_bitmap: bool,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut dyn VolumeReader, Option<VolumeBitmapView>) -> Result<T, String>,
+{
+    if crate::migrator::elevated::is_current_process_elevated() {
+        with_open_volume_for_scan(drive_letter, cancel_flag, query_live_bitmap, f)
+    } else {
+        worker.with_remote_volume_for_scan(drive_letter, cancel_flag, query_live_bitmap, f)
+    }
+}
+
+fn with_volume_for_io<T, F>(
+    worker: &ElevatedWorkerManager,
+    drive_letter: char,
+    cancel_flag: Arc<AtomicBool>,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut dyn VolumeReader) -> Result<T, String>,
+{
+    if crate::migrator::elevated::is_current_process_elevated() {
+        with_open_volume_for_io(drive_letter, cancel_flag, f)
+    } else {
+        worker.with_remote_volume_for_io(drive_letter, cancel_flag, f)
+    }
+}
+
 #[tauri::command]
-pub fn list_recovery_volumes() -> RecoveryVolumeListResponse {
-    list_recovery_volumes_impl()
+pub fn list_recovery_volumes(state: tauri::State<'_, RecoveryState>) -> RecoveryVolumeListResponse {
+    list_recovery_volumes_impl(state.worker.is_connected())
 }
 
 #[tauri::command]
@@ -278,6 +321,7 @@ pub async fn start_recovery_scan(
     let running = Arc::clone(&state.running);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let session_slot = Arc::clone(&state.session);
+    let worker = Arc::clone(&state.worker);
     let emitter = app.clone();
     let panic_emitter = app.clone();
     let panic_drive = drive_label.clone();
@@ -312,18 +356,44 @@ pub async fn start_recovery_scan(
         let prog_emitter = emitter.clone();
         let prog_drive = drive_label.clone();
 
-        let scan_res = with_open_volume_for_scan(
+        let scan_res = with_volume_for_scan(
+            &worker,
             drive_char,
             cancel_flag,
             expect_ntfs,
             |reader, live_bitmap| {
                 let mut boot = [0u8; 512];
-                read_exact_unaligned(reader, 0, &mut boot).map_err(|err| match err {
-                    reader::ReadFault::Disconnected { message } => {
-                        format!("DISCONNECTED:{message}")
+                match read_exact_unaligned(reader, 0, &mut boot) {
+                    Ok(()) => {}
+                    Err(reader::ReadFault::Disconnected { message }) => {
+                        return Err(format!("DISCONNECTED:{message}"));
                     }
-                    other => other.to_string(),
-                })?;
+                    Err(reader::ReadFault::Cancelled) => {
+                        return Ok(RecoveryEngineSession::Ntfs(NtfsScanSession {
+                            bpb: ntfs::bpb::NtfsBpb {
+                                bytes_per_sector: 512,
+                                sectors_per_cluster: 8,
+                                bytes_per_cluster: 4096,
+                                total_sectors: 0,
+                                volume_size_bytes: 0,
+                                total_clusters: 0,
+                                mft_start_lcn: 0,
+                                mft_mirror_start_lcn: 0,
+                                mft_record_size: 1024,
+                                index_record_size: 4096,
+                                volume_serial: 0,
+                            },
+                            mft_runs: Vec::new(),
+                            mft_real_size: 0,
+                            entries: Vec::new(),
+                            stats: NtfsScanStats {
+                                cancelled: true,
+                                ..Default::default()
+                            },
+                        }));
+                    }
+                    Err(other) => return Err(other.to_string()),
+                }
 
                 let oem = &boot[3..11];
                 if oem == NTFS_OEM_ID {
@@ -470,7 +540,16 @@ pub async fn start_recovery_scan(
 #[tauri::command]
 pub fn cancel_recovery_scan(state: tauri::State<'_, RecoveryState>) -> Result<(), String> {
     state.cancel_flag.store(true, Ordering::SeqCst);
+    state.worker.signal_cancel();
     Ok(())
+}
+
+#[tauri::command]
+pub fn release_recovery_worker(state: tauri::State<'_, RecoveryState>) -> Result<(), String> {
+    if state.running.load(Ordering::SeqCst) {
+        return Err("当前有扫描或导出任务正在运行，请先取消后再释放提权助手".to_string());
+    }
+    state.worker.release_worker()
 }
 
 #[tauri::command]
@@ -537,9 +616,10 @@ pub async fn preview_recovery_file(
         (session.source_drive, is_ssd, entry, mini)
     };
 
+    let worker = Arc::clone(&state.worker);
     let join_res = tauri::async_runtime::spawn_blocking(move || {
         let preview_cancel = Arc::new(AtomicBool::new(false));
-        with_open_volume_for_io(source_drive, Arc::clone(&preview_cancel), |reader| {
+        with_volume_for_io(&worker, source_drive, Arc::clone(&preview_cancel), |reader| {
             run_preview_with_reader(
                 &mini_session,
                 reader,
@@ -634,6 +714,7 @@ pub async fn export_recovery_files(
 
     let running = Arc::clone(&state.running);
     let cancel_flag = Arc::clone(&state.cancel_flag);
+    let worker = Arc::clone(&state.worker);
     let emitter = app.clone();
     let panic_emitter = app.clone();
 
@@ -660,7 +741,7 @@ pub async fn export_recovery_files(
         let io_cancel = Arc::clone(&cancel_flag);
         let prog_emitter = emitter.clone();
 
-        let res = with_open_volume_for_io(source_drive, cancel_flag, |reader| {
+        let res = with_volume_for_io(&worker, source_drive, cancel_flag, |reader| {
             Ok(run_export_with_reader(
                 &mini_session,
                 reader,

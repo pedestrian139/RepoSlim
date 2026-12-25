@@ -80,6 +80,14 @@ impl VolumeBitmapView {
         })
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn total_clusters(&self) -> u64 {
+        self.total_clusters
+    }
+
     pub fn is_cluster_allocated(&self, lcn: u64) -> bool {
         if lcn >= self.total_clusters {
             return false;
@@ -753,6 +761,10 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 drop(bitmap);
                 return Err(ScanError::Disconnected(message));
             }
+            Err(ReadFault::Cancelled) => {
+                stats.cancelled = true;
+                break;
+            }
             Err(_) => {
                 stats.skipped_bad_chunks = stats.skipped_bad_chunks.saturating_add(1);
                 consecutive_errors = consecutive_errors.saturating_add(1);
@@ -813,6 +825,10 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 Err(MftParseError::ReadFailed(ReadFault::Disconnected { message })) => {
                     drop(bitmap);
                     return Err(ScanError::Disconnected(message));
+                }
+                Err(MftParseError::ReadFailed(ReadFault::Cancelled)) => {
+                    stats.cancelled = true;
+                    break;
                 }
                 Err(_) => continue,
             };
@@ -1184,6 +1200,9 @@ pub(crate) fn write_phys_chunk_with_fallback<W: Write>(
             Err(ReadFault::Disconnected { message }) => {
                 return Err(ExtractError::Disconnected(message));
             }
+            Err(ReadFault::Cancelled) => {
+                return Err(ExtractError::Cancelled);
+            }
             Err(ReadFault::MediaError { .. }) => {
                 // Degrade to per-sector reads so good sectors are preserved intact.
                 let mut sec_off = cursor;
@@ -1206,6 +1225,9 @@ pub(crate) fn write_phys_chunk_with_fallback<W: Write>(
                         }
                         Err(ReadFault::Disconnected { message }) => {
                             return Err(ExtractError::Disconnected(message));
+                        }
+                        Err(ReadFault::Cancelled) => {
+                            return Err(ExtractError::Cancelled);
                         }
                         Err(ReadFault::MediaError { .. }) | Ok(_) => {
                             written += write_zeros(writer, len as u64)?;
@@ -1326,6 +1348,7 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
     let mft = MftTable::from_runs(session.mft_runs.clone(), session.mft_real_size, &session.bpb);
     let raw = mft.read_record(reader, entry.frn).map_err(|err| match err {
         ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        ReadFault::Cancelled => ExtractError::Cancelled,
         other => ExtractError::Io(other.to_string()),
     })?;
     let base = parse_mft_record_raw(&raw, entry.frn).map_err(|e| ExtractError::Parse(e.to_string()))?;
@@ -1347,6 +1370,7 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
         MftParseError::ReadFailed(ReadFault::Disconnected { message }) => {
             ExtractError::Disconnected(message)
         }
+        MftParseError::ReadFailed(ReadFault::Cancelled) => ExtractError::Cancelled,
         other => ExtractError::Parse(other.to_string()),
     })?;
 
@@ -1509,6 +1533,9 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
                                 Err(ReadFault::Disconnected { message }) => {
                                     return Err(ExtractError::Disconnected(message));
                                 }
+                                Err(ReadFault::Cancelled) => {
+                                    return Err(ExtractError::Cancelled);
+                                }
                                 Err(_) => {
                                     // Degrade only this unreadable CU without aborting the file.
                                     bytes_written += write_zeros(writer, cu_need)?;
@@ -1579,6 +1606,7 @@ pub fn probe_entry_trim_on_demand(
     let mft = MftTable::from_runs(session.mft_runs.clone(), session.mft_real_size, &session.bpb);
     let raw = mft.read_record(reader, entry.frn).map_err(|err| match err {
         ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        ReadFault::Cancelled => ExtractError::Cancelled,
         other => ExtractError::Io(other.to_string()),
     })?;
     let base = parse_mft_record_raw(&raw, entry.frn).map_err(|e| ExtractError::Parse(e.to_string()))?;
@@ -1594,6 +1622,7 @@ pub fn probe_entry_trim_on_demand(
         MftParseError::ReadFailed(ReadFault::Disconnected { message }) => {
             ExtractError::Disconnected(message)
         }
+        MftParseError::ReadFailed(ReadFault::Cancelled) => ExtractError::Cancelled,
         other => ExtractError::Parse(other.to_string()),
     })?;
     match resolved.data {

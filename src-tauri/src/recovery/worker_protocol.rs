@@ -1,0 +1,1119 @@
+//! Pure cross-platform compact binary IPC protocol for the headless read-only recovery worker.
+//!
+//! Design invariants:
+//! - Zero JSON/Base64 encoding on raw disk bytes (little-endian framed binary stream).
+//! - Strictly read-only request opcodes (`Ping`, `OpenVolume`, `ReadAt`, `QueryVolumeBitmap`,
+//!   `CloseVolume`, `Shutdown`); zero file creation or write-to-disk primitives exist here.
+//! - Hard frame and payload caps (`MAX_FRAME_PAYLOAD_BYTES = 16 MiB`, `MAX_READ_AT_BYTES = 8 MiB`,
+//!   `MAX_BITMAP_BYTES = 128 MiB` streamed in `4 MiB` chunks) prevent OOM and panics on malformed
+//!   or adversarial input.
+//! - Generic over `S: Read + Write` so Windows and macOS CI run identical end-to-end tests.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::recovery::ntfs::scanner::{VolumeBitmapView, MAX_BITMAP_BYTES};
+use crate::recovery::reader::{ReadFault, VolumeReader};
+
+pub const PROTOCOL_MAGIC: [u8; 4] = *b"RSRW";
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const FRAME_HEADER_LEN: usize = 16;
+
+/// Hard upper bound for any single frame payload (prevents OOM on malformed length prefixes).
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound for a single `ReadAt` request/response payload.
+pub const MAX_READ_AT_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size used when streaming `VolumeBitmapView` over the pipe.
+pub const BITMAP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Hard upper bound for UTF-8 error/fault messages inside protocol frames.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+// Request opcodes (client -> worker).
+pub const OP_PING: u16 = 0x0001;
+pub const OP_OPEN_VOLUME: u16 = 0x0002;
+pub const OP_READ_AT: u16 = 0x0003;
+pub const OP_QUERY_VOLUME_BITMAP: u16 = 0x0004;
+pub const OP_CLOSE_VOLUME: u16 = 0x0005;
+pub const OP_SHUTDOWN: u16 = 0x0006;
+
+// Response opcodes (worker -> client).
+pub const OP_RESP_OK: u16 = 0x8001;
+pub const OP_RESP_VOLUME_OPENED: u16 = 0x8002;
+pub const OP_RESP_READ_DATA: u16 = 0x8003;
+pub const OP_RESP_BITMAP_NONE: u16 = 0x8004;
+pub const OP_RESP_BITMAP_META: u16 = 0x8005;
+pub const OP_RESP_BITMAP_CHUNK: u16 = 0x8006;
+pub const OP_RESP_BITMAP_END: u16 = 0x8007;
+pub const OP_RESP_READ_FAULT: u16 = 0x8010;
+pub const OP_RESP_ERROR: u16 = 0x80FF;
+
+// ReadFault wire tags.
+const FAULT_MEDIA_ERROR: u8 = 1;
+const FAULT_DISCONNECTED: u8 = 2;
+const FAULT_CANCELLED: u8 = 3;
+const FAULT_OUT_OF_BOUNDS: u8 = 4;
+const FAULT_INVALID_ALIGNMENT: u8 = 5;
+
+// Worker error wire tags.
+const ERR_ACCESS_DENIED: u8 = 1;
+const ERR_INVALID_REQUEST: u8 = 2;
+const ERR_NO_VOLUME_OPEN: u8 = 3;
+const ERR_IO: u8 = 4;
+
+/// Fixed-size 16-byte frame header (`magic[4] | version: u16 | opcode: u16 | req_id: u32 | payload_len: u32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub version: u16,
+    pub opcode: u16,
+    pub req_id: u32,
+    pub payload_len: u32,
+}
+
+/// Framing and decoding errors (all non-panicking).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    Eof,
+    InvalidMagic,
+    UnsupportedVersion(u16),
+    FrameTooLarge { len: usize, max: usize },
+    UnknownOpcode(u16),
+    MalformedPayload(&'static str),
+    ReqIdMismatch { expected: u32, actual: u32 },
+    Io(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => write!(f, "IPC 通道已关闭"),
+            Self::InvalidMagic => write!(f, "IPC 协议帧魔数无效"),
+            Self::UnsupportedVersion(v) => write!(f, "IPC 协议版本不受支持：{v}"),
+            Self::FrameTooLarge { len, max } => {
+                write!(f, "IPC 协议帧超出长度上限（{len} > {max}）")
+            }
+            Self::UnknownOpcode(op) => write!(f, "未知 IPC 指令码：0x{op:04X}"),
+            Self::MalformedPayload(reason) => write!(f, "IPC 协议载荷格式异常：{reason}"),
+            Self::ReqIdMismatch { expected, actual } => {
+                write!(f, "IPC 请求序号不匹配（期望 {expected}，收到 {actual}）")
+            }
+            Self::Io(msg) => write!(f, "IPC 通道 I/O 失败：{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// Volume geometry returned when the worker opens a logical volume read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenedVolumeMeta {
+    pub volume_size: u64,
+    pub sector_size: u32,
+    pub buffer_align_bytes: u32,
+}
+
+/// Worker-side error kind carried in `OP_RESP_ERROR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerErrorKind {
+    AccessDenied,
+    InvalidRequest,
+    NoVolumeOpen,
+    IoError,
+}
+
+/// Open failure classification for [`WorkerVolumeOpener`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerOpenError {
+    AccessDenied(String),
+    Io(String),
+}
+
+/// Decoded client-to-worker request payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerRequest {
+    Ping,
+    OpenVolume { drive_letter: char },
+    ReadAt { offset: u64, len: u32 },
+    QueryVolumeBitmap,
+    CloseVolume,
+    Shutdown,
+}
+
+/// Decoded worker-to-client response payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerResponse {
+    Ok,
+    VolumeOpened(OpenedVolumeMeta),
+    ReadData(Vec<u8>),
+    BitmapNone,
+    BitmapMeta {
+        total_clusters: u64,
+        total_bytes: u64,
+    },
+    BitmapChunk(Vec<u8>),
+    BitmapEnd,
+    ReadFault(ReadFault),
+    Error {
+        kind: WorkerErrorKind,
+        message: String,
+    },
+}
+
+/// Client-side error returned by [`RemoteVolumeClient`] and [`RemoteVolumeReader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    AccessDenied(String),
+    Disconnected(String),
+    Protocol(String),
+    WorkerIo(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AccessDenied(msg) => write!(f, "{msg}"),
+            Self::Disconnected(msg) => write!(f, "{msg}"),
+            Self::Protocol(msg) => write!(f, "{msg}"),
+            Self::WorkerIo(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// Encodes a 16-byte frame header without allocation.
+pub fn encode_frame_header(header: FrameHeader) -> [u8; FRAME_HEADER_LEN] {
+    let mut out = [0u8; FRAME_HEADER_LEN];
+    out[0..4].copy_from_slice(&PROTOCOL_MAGIC);
+    out[4..6].copy_from_slice(&header.version.to_le_bytes());
+    out[6..8].copy_from_slice(&header.opcode.to_le_bytes());
+    out[8..12].copy_from_slice(&header.req_id.to_le_bytes());
+    out[12..16].copy_from_slice(&header.payload_len.to_le_bytes());
+    out
+}
+
+/// Decodes and validates a 16-byte frame header BEFORE any payload allocation.
+pub fn decode_frame_header(buf: &[u8]) -> Result<FrameHeader, ProtocolError> {
+    if buf.len() < FRAME_HEADER_LEN {
+        return Err(ProtocolError::MalformedPayload("帧头长度不足 16 字节"));
+    }
+    if buf[0..4] != PROTOCOL_MAGIC {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    let version = u16::from_le_bytes([buf[4], buf[5]]);
+    if version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(version));
+    }
+    let opcode = u16::from_le_bytes([buf[6], buf[7]]);
+    let req_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let payload_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let payload_len_usize = usize::try_from(payload_len).map_err(|_| ProtocolError::FrameTooLarge {
+        len: usize::MAX,
+        max: MAX_FRAME_PAYLOAD_BYTES,
+    })?;
+    if payload_len_usize > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            len: payload_len_usize,
+            max: MAX_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    Ok(FrameHeader {
+        version,
+        opcode,
+        req_id,
+        payload_len,
+    })
+}
+
+/// Writes one framed binary message and flushes the stream.
+pub fn write_frame<W: Write>(
+    writer: &mut W,
+    opcode: u16,
+    req_id: u32,
+    payload: &[u8],
+) -> Result<(), ProtocolError> {
+    if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            len: payload.len(),
+            max: MAX_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    let payload_len = u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge {
+        len: payload.len(),
+        max: MAX_FRAME_PAYLOAD_BYTES,
+    })?;
+    let header = encode_frame_header(FrameHeader {
+        version: PROTOCOL_VERSION,
+        opcode,
+        req_id,
+        payload_len,
+    });
+    writer
+        .write_all(&header)
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+    if !payload.is_empty() {
+        writer
+            .write_all(payload)
+            .map_err(|e| ProtocolError::Io(e.to_string()))?;
+    }
+    writer.flush().map_err(|e| ProtocolError::Io(e.to_string()))
+}
+
+/// Reads one framed binary message strictly enforcing `MAX_FRAME_PAYLOAD_BYTES` before allocation.
+/// Distinguishes clean EOF at frame boundary (`ProtocolError::Eof`) from mid-frame truncation.
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<(FrameHeader, Vec<u8>), ProtocolError> {
+    let mut header_buf = [0u8; FRAME_HEADER_LEN];
+    match reader.read(&mut header_buf[..1]) {
+        Ok(0) => return Err(ProtocolError::Eof),
+        Ok(_) => {}
+        Err(e) => return Err(ProtocolError::Io(e.to_string())),
+    }
+    reader
+        .read_exact(&mut header_buf[1..])
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+
+    let header = decode_frame_header(&header_buf)?;
+    let len = header.payload_len as usize;
+    if len == 0 {
+        return Ok((header, Vec::new()));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+    Ok((header, payload))
+}
+
+fn push_bounded_utf8(out: &mut Vec<u8>, text: &str) {
+    let mut end = text.len().min(MAX_ERROR_MESSAGE_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text.as_bytes()[..end];
+    out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+    out.extend_from_slice(slice);
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, ProtocolError> {
+    let end = off
+        .checked_add(4)
+        .ok_or(ProtocolError::MalformedPayload("整数偏移溢出"))?;
+    let slice = buf
+        .get(off..end)
+        .ok_or(ProtocolError::MalformedPayload("u32 字段截断"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, ProtocolError> {
+    let end = off
+        .checked_add(8)
+        .ok_or(ProtocolError::MalformedPayload("整数偏移溢出"))?;
+    let slice = buf
+        .get(off..end)
+        .ok_or(ProtocolError::MalformedPayload("u64 字段截断"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_bounded_utf8(buf: &[u8], off: usize) -> Result<String, ProtocolError> {
+    let msg_len = read_u32_le(buf, off)? as usize;
+    if msg_len > MAX_ERROR_MESSAGE_BYTES {
+        return Err(ProtocolError::MalformedPayload("错误消息超出长度上限"));
+    }
+    let start = off
+        .checked_add(4)
+        .ok_or(ProtocolError::MalformedPayload("消息偏移溢出"))?;
+    let end = start
+        .checked_add(msg_len)
+        .ok_or(ProtocolError::MalformedPayload("消息长度溢出"))?;
+    if end != buf.len() {
+        return Err(ProtocolError::MalformedPayload("消息字段长度与帧不匹配"));
+    }
+    let slice = buf
+        .get(start..end)
+        .ok_or(ProtocolError::MalformedPayload("消息内容截断"))?;
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Decodes a request `(header, payload)` into a typed [`WorkerRequest`].
+pub fn decode_request(header: &FrameHeader, payload: &[u8]) -> Result<WorkerRequest, ProtocolError> {
+    match header.opcode {
+        OP_PING => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("Ping 载荷必须为空"));
+            }
+            Ok(WorkerRequest::Ping)
+        }
+        OP_OPEN_VOLUME => {
+            if payload.len() != 1 || !payload[0].is_ascii_alphabetic() {
+                return Err(ProtocolError::MalformedPayload("OpenVolume 盘符字节非法"));
+            }
+            Ok(WorkerRequest::OpenVolume {
+                drive_letter: (payload[0] as char).to_ascii_uppercase(),
+            })
+        }
+        OP_READ_AT => {
+            if payload.len() != 12 {
+                return Err(ProtocolError::MalformedPayload("ReadAt 载荷必须为 12 字节"));
+            }
+            let offset = read_u64_le(payload, 0)?;
+            let len = read_u32_le(payload, 8)?;
+            if len as usize > MAX_READ_AT_BYTES {
+                return Err(ProtocolError::FrameTooLarge {
+                    len: len as usize,
+                    max: MAX_READ_AT_BYTES,
+                });
+            }
+            Ok(WorkerRequest::ReadAt { offset, len })
+        }
+        OP_QUERY_VOLUME_BITMAP => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("QueryVolumeBitmap 载荷必须为空"));
+            }
+            Ok(WorkerRequest::QueryVolumeBitmap)
+        }
+        OP_CLOSE_VOLUME => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("CloseVolume 载荷必须为空"));
+            }
+            Ok(WorkerRequest::CloseVolume)
+        }
+        OP_SHUTDOWN => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("Shutdown 载荷必须为空"));
+            }
+            Ok(WorkerRequest::Shutdown)
+        }
+        other => Err(ProtocolError::UnknownOpcode(other)),
+    }
+}
+
+/// Decodes a single complete request frame from an in-memory byte slice (0 panic / 0 OOM).
+pub fn decode_request_frame(buf: &[u8]) -> Result<(u32, WorkerRequest), ProtocolError> {
+    let header = decode_frame_header(buf)?;
+    let expected_end = FRAME_HEADER_LEN
+        .checked_add(header.payload_len as usize)
+        .ok_or(ProtocolError::MalformedPayload("帧总长度溢出"))?;
+    if expected_end != buf.len() {
+        return Err(ProtocolError::MalformedPayload("帧实际长度与帧头不一致"));
+    }
+    let req = decode_request(&header, &buf[FRAME_HEADER_LEN..expected_end])?;
+    Ok((header.req_id, req))
+}
+
+/// Decodes a response `(header, payload)` into a typed [`WorkerResponse`].
+pub fn decode_response(
+    header: &FrameHeader,
+    payload: &[u8],
+) -> Result<WorkerResponse, ProtocolError> {
+    match header.opcode {
+        OP_RESP_OK => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("OK 载荷必须为空"));
+            }
+            Ok(WorkerResponse::Ok)
+        }
+        OP_RESP_VOLUME_OPENED => {
+            if payload.len() != 16 {
+                return Err(ProtocolError::MalformedPayload(
+                    "VolumeOpened 载荷必须为 16 字节",
+                ));
+            }
+            Ok(WorkerResponse::VolumeOpened(OpenedVolumeMeta {
+                volume_size: read_u64_le(payload, 0)?,
+                sector_size: read_u32_le(payload, 8)?,
+                buffer_align_bytes: read_u32_le(payload, 12)?,
+            }))
+        }
+        OP_RESP_READ_DATA => {
+            if payload.len() > MAX_READ_AT_BYTES {
+                return Err(ProtocolError::FrameTooLarge {
+                    len: payload.len(),
+                    max: MAX_READ_AT_BYTES,
+                });
+            }
+            Ok(WorkerResponse::ReadData(payload.to_vec()))
+        }
+        OP_RESP_BITMAP_NONE => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("BitmapNone 载荷必须为空"));
+            }
+            Ok(WorkerResponse::BitmapNone)
+        }
+        OP_RESP_BITMAP_META => {
+            if payload.len() != 16 {
+                return Err(ProtocolError::MalformedPayload("BitmapMeta 载荷必须为 16 字节"));
+            }
+            let total_clusters = read_u64_le(payload, 0)?;
+            let total_bytes = read_u64_le(payload, 8)?;
+            if total_bytes > MAX_BITMAP_BYTES as u64 {
+                return Err(ProtocolError::FrameTooLarge {
+                    len: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+                    max: MAX_BITMAP_BYTES,
+                });
+            }
+            Ok(WorkerResponse::BitmapMeta {
+                total_clusters,
+                total_bytes,
+            })
+        }
+        OP_RESP_BITMAP_CHUNK => {
+            if payload.len() > BITMAP_CHUNK_BYTES {
+                return Err(ProtocolError::FrameTooLarge {
+                    len: payload.len(),
+                    max: BITMAP_CHUNK_BYTES,
+                });
+            }
+            Ok(WorkerResponse::BitmapChunk(payload.to_vec()))
+        }
+        OP_RESP_BITMAP_END => {
+            if !payload.is_empty() {
+                return Err(ProtocolError::MalformedPayload("BitmapEnd 载荷必须为空"));
+            }
+            Ok(WorkerResponse::BitmapEnd)
+        }
+        OP_RESP_READ_FAULT => {
+            let Some(&tag) = payload.first() else {
+                return Err(ProtocolError::MalformedPayload("ReadFault 缺少类型字节"));
+            };
+            match tag {
+                FAULT_MEDIA_ERROR => {
+                    let offset = read_u64_le(payload, 1)?;
+                    let len = read_u32_le(payload, 9)? as usize;
+                    let message = read_bounded_utf8(payload, 13)?;
+                    Ok(WorkerResponse::ReadFault(ReadFault::MediaError {
+                        offset,
+                        len,
+                        message,
+                    }))
+                }
+                FAULT_DISCONNECTED => {
+                    let message = read_bounded_utf8(payload, 1)?;
+                    Ok(WorkerResponse::ReadFault(ReadFault::Disconnected { message }))
+                }
+                FAULT_CANCELLED => {
+                    if payload.len() != 1 {
+                        return Err(ProtocolError::MalformedPayload(
+                            "Cancelled ReadFault 载荷长度异常",
+                        ));
+                    }
+                    Ok(WorkerResponse::ReadFault(ReadFault::Cancelled))
+                }
+                FAULT_OUT_OF_BOUNDS => {
+                    if payload.len() != 21 {
+                        return Err(ProtocolError::MalformedPayload(
+                            "OutOfBounds ReadFault 载荷长度异常",
+                        ));
+                    }
+                    Ok(WorkerResponse::ReadFault(ReadFault::OutOfBounds {
+                        offset: read_u64_le(payload, 1)?,
+                        len: read_u32_le(payload, 9)? as usize,
+                        volume_size: read_u64_le(payload, 13)?,
+                    }))
+                }
+                FAULT_INVALID_ALIGNMENT => {
+                    if payload.len() != 17 {
+                        return Err(ProtocolError::MalformedPayload(
+                            "InvalidAlignment ReadFault 载荷长度异常",
+                        ));
+                    }
+                    Ok(WorkerResponse::ReadFault(ReadFault::InvalidAlignment {
+                        offset: read_u64_le(payload, 1)?,
+                        len: read_u32_le(payload, 9)? as usize,
+                        sector_size: read_u32_le(payload, 13)?,
+                    }))
+                }
+                _ => Err(ProtocolError::MalformedPayload("未知 ReadFault 类型")),
+            }
+        }
+        OP_RESP_ERROR => {
+            let Some(&kind_tag) = payload.first() else {
+                return Err(ProtocolError::MalformedPayload("Error 缺少错误类别字节"));
+            };
+            let kind = match kind_tag {
+                ERR_ACCESS_DENIED => WorkerErrorKind::AccessDenied,
+                ERR_INVALID_REQUEST => WorkerErrorKind::InvalidRequest,
+                ERR_NO_VOLUME_OPEN => WorkerErrorKind::NoVolumeOpen,
+                ERR_IO => WorkerErrorKind::IoError,
+                _ => return Err(ProtocolError::MalformedPayload("未知 Worker 错误类别")),
+            };
+            let message = read_bounded_utf8(payload, 1)?;
+            Ok(WorkerResponse::Error { kind, message })
+        }
+        other => Err(ProtocolError::UnknownOpcode(other)),
+    }
+}
+
+/// Decodes a single complete response frame from an in-memory byte slice (0 panic / 0 OOM).
+pub fn decode_response_frame(buf: &[u8]) -> Result<(u32, WorkerResponse), ProtocolError> {
+    let header = decode_frame_header(buf)?;
+    let expected_end = FRAME_HEADER_LEN
+        .checked_add(header.payload_len as usize)
+        .ok_or(ProtocolError::MalformedPayload("帧总长度溢出"))?;
+    if expected_end != buf.len() {
+        return Err(ProtocolError::MalformedPayload("帧实际长度与帧头不一致"));
+    }
+    let resp = decode_response(&header, &buf[FRAME_HEADER_LEN..expected_end])?;
+    Ok((header.req_id, resp))
+}
+
+fn encode_read_fault(fault: &ReadFault) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    match fault {
+        ReadFault::MediaError {
+            offset,
+            len,
+            message,
+        } => {
+            out.push(FAULT_MEDIA_ERROR);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(*len as u32).to_le_bytes());
+            push_bounded_utf8(&mut out, message);
+        }
+        ReadFault::Disconnected { message } => {
+            out.push(FAULT_DISCONNECTED);
+            push_bounded_utf8(&mut out, message);
+        }
+        ReadFault::Cancelled => {
+            out.push(FAULT_CANCELLED);
+        }
+        ReadFault::OutOfBounds {
+            offset,
+            len,
+            volume_size,
+        } => {
+            out.push(FAULT_OUT_OF_BOUNDS);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(*len as u32).to_le_bytes());
+            out.extend_from_slice(&volume_size.to_le_bytes());
+        }
+        ReadFault::InvalidAlignment {
+            offset,
+            len,
+            sector_size,
+        } => {
+            out.push(FAULT_INVALID_ALIGNMENT);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(*len as u32).to_le_bytes());
+            out.extend_from_slice(&sector_size.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn encode_worker_error(kind: WorkerErrorKind, message: &str) -> Vec<u8> {
+    let tag = match kind {
+        WorkerErrorKind::AccessDenied => ERR_ACCESS_DENIED,
+        WorkerErrorKind::InvalidRequest => ERR_INVALID_REQUEST,
+        WorkerErrorKind::NoVolumeOpen => ERR_NO_VOLUME_OPEN,
+        WorkerErrorKind::IoError => ERR_IO,
+    };
+    let mut out = Vec::with_capacity(16 + message.len().min(MAX_ERROR_MESSAGE_BYTES));
+    out.push(tag);
+    push_bounded_utf8(&mut out, message);
+    out
+}
+
+/// Read-only volume handle managed by the worker loop.
+/// Automatically closed via `Drop` on `CloseVolume`, `Shutdown`, EOF, or error unwind.
+pub trait WorkerVolumeHandle: VolumeReader {
+    fn buffer_align_bytes(&self) -> u32 {
+        self.sector_size().max(4096)
+    }
+
+    fn query_live_volume_bitmap(&mut self) -> Option<VolumeBitmapView> {
+        None
+    }
+}
+
+/// Factory opening a read-only [`WorkerVolumeHandle`] inside the worker loop.
+pub trait WorkerVolumeOpener {
+    type Volume: WorkerVolumeHandle;
+
+    fn open_volume(
+        &mut self,
+        drive_letter: char,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self::Volume, WorkerOpenError>;
+}
+
+/// Runs the strictly read-only worker request loop on any duplex stream.
+/// Guarantees any opened volume handle is dropped on `CloseVolume`, `Shutdown`, EOF, or error.
+pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
+    stream: &mut S,
+    opener: &mut O,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(), ProtocolError> {
+    let mut active_volume: Option<O::Volume> = None;
+    let mut scratch: Vec<u8> = Vec::new();
+
+    loop {
+        let (header, payload) = match read_frame(stream) {
+            Ok(pair) => pair,
+            Err(ProtocolError::Eof) => break,
+            Err(err) => {
+                drop(active_volume);
+                return Err(err);
+            }
+        };
+
+        let req = match decode_request(&header, &payload) {
+            Ok(r) => r,
+            Err(err) => {
+                let err_payload =
+                    encode_worker_error(WorkerErrorKind::InvalidRequest, &err.to_string());
+                let _ = write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload);
+                drop(active_volume);
+                return Err(err);
+            }
+        };
+
+        match req {
+            WorkerRequest::Ping => {
+                write_frame(stream, OP_RESP_OK, header.req_id, &[])?;
+            }
+            WorkerRequest::OpenVolume { drive_letter } => {
+                // Ensure any previous volume handle is released immediately before opening anew.
+                active_volume = None;
+                match opener.open_volume(drive_letter, Arc::clone(&cancel_flag)) {
+                    Ok(vol) => {
+                        let mut resp = [0u8; 16];
+                        resp[0..8].copy_from_slice(&vol.volume_size().to_le_bytes());
+                        resp[8..12].copy_from_slice(&vol.sector_size().to_le_bytes());
+                        resp[12..16].copy_from_slice(&vol.buffer_align_bytes().to_le_bytes());
+                        active_volume = Some(vol);
+                        write_frame(stream, OP_RESP_VOLUME_OPENED, header.req_id, &resp)?;
+                    }
+                    Err(WorkerOpenError::AccessDenied(msg)) => {
+                        let err_payload = encode_worker_error(WorkerErrorKind::AccessDenied, &msg);
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    }
+                    Err(WorkerOpenError::Io(msg)) => {
+                        let err_payload = encode_worker_error(WorkerErrorKind::IoError, &msg);
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    }
+                }
+            }
+            WorkerRequest::ReadAt { offset, len } => {
+                let Some(vol) = active_volume.as_mut() else {
+                    let err_payload =
+                        encode_worker_error(WorkerErrorKind::NoVolumeOpen, "尚未打开只读卷句柄");
+                    write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    continue;
+                };
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let fault_payload = encode_read_fault(&ReadFault::Cancelled);
+                    write_frame(stream, OP_RESP_READ_FAULT, header.req_id, &fault_payload)?;
+                    continue;
+                }
+                let want = len as usize;
+                if scratch.len() < want {
+                    scratch.resize(want, 0);
+                }
+                match vol.read_at(offset, &mut scratch[..want]) {
+                    Ok(n) => {
+                        let valid_n = n.min(want);
+                        write_frame(stream, OP_RESP_READ_DATA, header.req_id, &scratch[..valid_n])?;
+                    }
+                    Err(fault) => {
+                        let fault_payload = encode_read_fault(&fault);
+                        write_frame(stream, OP_RESP_READ_FAULT, header.req_id, &fault_payload)?;
+                    }
+                }
+            }
+            WorkerRequest::QueryVolumeBitmap => {
+                let Some(vol) = active_volume.as_mut() else {
+                    let err_payload =
+                        encode_worker_error(WorkerErrorKind::NoVolumeOpen, "尚未打开只读卷句柄");
+                    write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    continue;
+                };
+                if cancel_flag.load(Ordering::SeqCst) {
+                    write_frame(stream, OP_RESP_BITMAP_NONE, header.req_id, &[])?;
+                    continue;
+                }
+                match vol.query_live_volume_bitmap() {
+                    Some(bm) if bm.as_bytes().len() <= MAX_BITMAP_BYTES => {
+                        let bytes = bm.as_bytes();
+                        let mut meta = [0u8; 16];
+                        meta[0..8].copy_from_slice(&bm.total_clusters().to_le_bytes());
+                        meta[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        write_frame(stream, OP_RESP_BITMAP_META, header.req_id, &meta)?;
+                        for chunk in bytes.chunks(BITMAP_CHUNK_BYTES) {
+                            write_frame(stream, OP_RESP_BITMAP_CHUNK, header.req_id, chunk)?;
+                        }
+                        write_frame(stream, OP_RESP_BITMAP_END, header.req_id, &[])?;
+                    }
+                    _ => {
+                        write_frame(stream, OP_RESP_BITMAP_NONE, header.req_id, &[])?;
+                    }
+                }
+            }
+            WorkerRequest::CloseVolume => {
+                active_volume = None;
+                write_frame(stream, OP_RESP_OK, header.req_id, &[])?;
+            }
+            WorkerRequest::Shutdown => {
+                active_volume = None;
+                let _ = write_frame(stream, OP_RESP_OK, header.req_id, &[]);
+                break;
+            }
+        }
+    }
+
+    drop(active_volume);
+    Ok(())
+}
+
+/// Thin synchronous RPC client running over any duplex stream.
+/// Serializes request IDs and tracks broken-transport state so dead workers fail closed.
+pub struct RemoteVolumeClient<S: Read + Write> {
+    stream: S,
+    next_req_id: u32,
+    broken: bool,
+}
+
+impl<S: Read + Write> RemoteVolumeClient<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream,
+            next_req_id: 1,
+            broken: false,
+        }
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    fn alloc_req_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn map_transport_err(&mut self, err: ProtocolError) -> ClientError {
+        self.broken = true;
+        match err {
+            ProtocolError::Eof | ProtocolError::Io(_) => {
+                ClientError::Disconnected(
+                    "只读提权助手连接已断开，已自动清理失效连接。请再次点击操作以重新请求 UAC 只读授权。"
+                        .to_string(),
+                )
+            }
+            other => ClientError::Protocol(other.to_string()),
+        }
+    }
+
+    fn send_and_recv(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<(u32, WorkerResponse), ClientError> {
+        if self.broken {
+            return Err(ClientError::Disconnected(
+                "只读提权助手连接已失效，请重新发起操作。".to_string(),
+            ));
+        }
+        let req_id = self.alloc_req_id();
+        if let Err(err) = write_frame(&mut self.stream, opcode, req_id, payload) {
+            return Err(self.map_transport_err(err));
+        }
+        let (header, resp_payload) = match read_frame(&mut self.stream) {
+            Ok(pair) => pair,
+            Err(err) => return Err(self.map_transport_err(err)),
+        };
+        if header.req_id != req_id {
+            let err = ProtocolError::ReqIdMismatch {
+                expected: req_id,
+                actual: header.req_id,
+            };
+            return Err(self.map_transport_err(err));
+        }
+        match decode_response(&header, &resp_payload) {
+            Ok(resp) => Ok((req_id, resp)),
+            Err(err) => Err(self.map_transport_err(err)),
+        }
+    }
+
+    pub fn ping(&mut self) -> Result<(), ClientError> {
+        match self.send_and_recv(OP_PING, &[])?.1 {
+            WorkerResponse::Ok => Ok(()),
+            WorkerResponse::Error { kind, message } => Err(map_worker_error(kind, message)),
+            _ => {
+                self.broken = true;
+                Err(ClientError::Protocol("Ping 返回了意外的响应帧".to_string()))
+            }
+        }
+    }
+
+    pub fn open_volume(&mut self, drive_letter: char) -> Result<OpenedVolumeMeta, ClientError> {
+        if !drive_letter.is_ascii_alphabetic() {
+            return Err(ClientError::WorkerIo("无效的盘符格式".to_string()));
+        }
+        let upper = drive_letter.to_ascii_uppercase() as u8;
+        match self.send_and_recv(OP_OPEN_VOLUME, &[upper])?.1 {
+            WorkerResponse::VolumeOpened(meta) => Ok(meta),
+            WorkerResponse::Error { kind, message } => Err(map_worker_error(kind, message)),
+            _ => {
+                self.broken = true;
+                Err(ClientError::Protocol(
+                    "OpenVolume 返回了意外的响应帧".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub fn read_at_chunk(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+        if self.broken {
+            return Err(ReadFault::Disconnected {
+                message: "只读提权助手连接已断开".to_string(),
+            });
+        }
+        if buf.len() > MAX_READ_AT_BYTES {
+            return Err(ReadFault::InvalidAlignment {
+                offset,
+                len: buf.len(),
+                sector_size: 0,
+            });
+        }
+        let mut req_payload = [0u8; 12];
+        req_payload[0..8].copy_from_slice(&offset.to_le_bytes());
+        req_payload[8..12].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        match self.send_and_recv(OP_READ_AT, &req_payload) {
+            Ok((_, WorkerResponse::ReadData(data))) => {
+                if data.len() > buf.len() {
+                    self.broken = true;
+                    return Err(ReadFault::Disconnected {
+                        message: "只读提权助手返回的数据长度超出请求".to_string(),
+                    });
+                }
+                let n = data.len();
+                buf[..n].copy_from_slice(&data);
+                Ok(n)
+            }
+            Ok((_, WorkerResponse::ReadFault(fault))) => Err(fault),
+            Ok((_, WorkerResponse::Error { message, .. })) => Err(ReadFault::MediaError {
+                offset,
+                len: buf.len(),
+                message,
+            }),
+            Ok(_) => {
+                self.broken = true;
+                Err(ReadFault::Disconnected {
+                    message: "只读提权助手返回了意外的响应帧".to_string(),
+                })
+            }
+            Err(err) => Err(ReadFault::Disconnected {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    pub fn query_volume_bitmap(&mut self) -> Result<Option<VolumeBitmapView>, ClientError> {
+        if self.broken {
+            return Err(ClientError::Disconnected(
+                "只读提权助手连接已失效，请重新发起操作。".to_string(),
+            ));
+        }
+        let req_id = self.alloc_req_id();
+        if let Err(err) = write_frame(&mut self.stream, OP_QUERY_VOLUME_BITMAP, req_id, &[]) {
+            return Err(self.map_transport_err(err));
+        }
+
+        let (total_clusters, expected_bytes) = match self.read_checked_response(req_id)? {
+            WorkerResponse::BitmapNone => return Ok(None),
+            WorkerResponse::BitmapMeta {
+                total_clusters,
+                total_bytes,
+            } => (total_clusters, total_bytes),
+            WorkerResponse::Error { kind, message } => {
+                return Err(map_worker_error(kind, message));
+            }
+            _ => {
+                self.broken = true;
+                return Err(ClientError::Protocol(
+                    "QueryVolumeBitmap 返回了意外的响应帧".to_string(),
+                ));
+            }
+        };
+
+        let expected_usize = usize::try_from(expected_bytes)
+            .map_err(|_| ClientError::Protocol("位图长度溢出".to_string()))?;
+        if expected_usize > MAX_BITMAP_BYTES {
+            self.broken = true;
+            return Err(ClientError::Protocol("位图载荷超出 128 MiB 上限".to_string()));
+        }
+
+        let mut assembled = Vec::with_capacity(expected_usize);
+        loop {
+            match self.read_checked_response(req_id)? {
+                WorkerResponse::BitmapChunk(chunk) => {
+                    if assembled.len().checked_add(chunk.len()).is_none_or(|n| n > expected_usize) {
+                        self.broken = true;
+                        return Err(ClientError::Protocol("位图分块总长度超出声明".to_string()));
+                    }
+                    assembled.extend_from_slice(&chunk);
+                }
+                WorkerResponse::BitmapEnd => break,
+                WorkerResponse::Error { kind, message } => {
+                    return Err(map_worker_error(kind, message));
+                }
+                _ => {
+                    self.broken = true;
+                    return Err(ClientError::Protocol(
+                        "位图传输过程中收到意外帧".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if assembled.len() != expected_usize {
+            self.broken = true;
+            return Err(ClientError::Protocol("位图接收长度与元数据不匹配".to_string()));
+        }
+        Ok(VolumeBitmapView::from_bytes(assembled, total_clusters))
+    }
+
+    fn read_checked_response(&mut self, expected_req_id: u32) -> Result<WorkerResponse, ClientError> {
+        let (header, payload) = match read_frame(&mut self.stream) {
+            Ok(pair) => pair,
+            Err(err) => return Err(self.map_transport_err(err)),
+        };
+        if header.req_id != expected_req_id {
+            let err = ProtocolError::ReqIdMismatch {
+                expected: expected_req_id,
+                actual: header.req_id,
+            };
+            return Err(self.map_transport_err(err));
+        }
+        match decode_response(&header, &payload) {
+            Ok(resp) => Ok(resp),
+            Err(err) => Err(self.map_transport_err(err)),
+        }
+    }
+
+    pub fn close_volume(&mut self) -> Result<(), ClientError> {
+        match self.send_and_recv(OP_CLOSE_VOLUME, &[])?.1 {
+            WorkerResponse::Ok => Ok(()),
+            WorkerResponse::Error { kind, message } => Err(map_worker_error(kind, message)),
+            _ => {
+                self.broken = true;
+                Err(ClientError::Protocol(
+                    "CloseVolume 返回了意外的响应帧".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), ClientError> {
+        if self.broken {
+            return Ok(());
+        }
+        match self.send_and_recv(OP_SHUTDOWN, &[])?.1 {
+            WorkerResponse::Ok => Ok(()),
+            WorkerResponse::Error { kind, message } => Err(map_worker_error(kind, message)),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn map_worker_error(kind: WorkerErrorKind, message: String) -> ClientError {
+    match kind {
+        WorkerErrorKind::AccessDenied => ClientError::AccessDenied(message),
+        WorkerErrorKind::InvalidRequest
+        | WorkerErrorKind::NoVolumeOpen
+        | WorkerErrorKind::IoError => ClientError::WorkerIo(message),
+    }
+}
+
+/// RAII remote `VolumeReader` guard.
+/// Guarantees `CloseVolume` is sent immediately on normal completion, error, cancel, or unwind
+/// so the elevated worker never keeps `\\.\X:` open between operations.
+pub struct RemoteVolumeReader<'a, S: Read + Write> {
+    client: &'a mut RemoteVolumeClient<S>,
+    meta: OpenedVolumeMeta,
+    cancel_flag: Arc<AtomicBool>,
+    closed: bool,
+}
+
+impl<'a, S: Read + Write> RemoteVolumeReader<'a, S> {
+    pub fn open(
+        client: &'a mut RemoteVolumeClient<S>,
+        drive_letter: char,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self, ClientError> {
+        let meta = client.open_volume(drive_letter)?;
+        Ok(Self {
+            client,
+            meta,
+            cancel_flag,
+            closed: false,
+        })
+    }
+
+    pub fn query_volume_bitmap(&mut self) -> Result<Option<VolumeBitmapView>, ClientError> {
+        self.client.query_volume_bitmap()
+    }
+
+    pub fn close(mut self) -> Result<(), ClientError> {
+        self.closed = true;
+        if self.client.is_broken() {
+            return Ok(());
+        }
+        self.client.close_volume()
+    }
+}
+
+impl<S: Read + Write> Drop for RemoteVolumeReader<'_, S> {
+    fn drop(&mut self) {
+        if !self.closed && !self.client.is_broken() {
+            let _ = self.client.close_volume();
+        }
+    }
+}
+
+impl<S: Read + Write> VolumeReader for RemoteVolumeReader<'_, S> {
+    fn volume_size(&self) -> u64 {
+        self.meta.volume_size
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.meta.sector_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let sector_usize = usize::try_from(self.meta.sector_size.max(1)).unwrap_or(512);
+        let max_chunk = if MAX_READ_AT_BYTES >= sector_usize {
+            MAX_READ_AT_BYTES - (MAX_READ_AT_BYTES % sector_usize)
+        } else {
+            MAX_READ_AT_BYTES
+        };
+        let mut total = 0usize;
+        while total < buf.len() {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Err(ReadFault::Cancelled);
+            }
+            let remaining = buf.len() - total;
+            let step = remaining.min(max_chunk);
+            let cur_off = offset
+                .checked_add(total as u64)
+                .ok_or(ReadFault::OutOfBounds {
+                    offset,
+                    len: buf.len(),
+                    volume_size: self.meta.volume_size,
+                })?;
+            let n = self.client.read_at_chunk(cur_off, &mut buf[total..total + step])?;
+            total += n;
+            if n < step {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}

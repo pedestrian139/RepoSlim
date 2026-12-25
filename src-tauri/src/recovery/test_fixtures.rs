@@ -1811,7 +1811,7 @@ impl ExfatImageBuilder {
         first_cluster: u32,
         valid_len: u64,
         data_len: u64,
-        checksum: u16,
+        _legacy_checksum: u16,
     ) -> Vec<[u8; 32]> {
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let name_entries = utf16.len().div_ceil(15).max(1);
@@ -1821,7 +1821,6 @@ impl ExfatImageBuilder {
         let mut primary = [0u8; 32];
         primary[0] = if deleted { 0x05 } else { 0x85 };
         primary[1] = secondary_count;
-        primary[2..4].copy_from_slice(&checksum.to_le_bytes());
         primary[4..6].copy_from_slice(&attrs.to_le_bytes());
         // Valid DOS timestamp: 2024-05-01 12:30:00 UTC (+08:00 => +32 * 15min => 0x80 | 32 = 0xA0)
         let dos_ts: u32 = ((2024 - 1980) << 25) | (5 << 21) | (1 << 16) | (12 << 11) | (30 << 5);
@@ -1850,6 +1849,9 @@ impl ExfatImageBuilder {
             }
             out.push(ne);
         }
+        // Real exFAT spec checksum computed with bit 7 set (matches Windows delete behavior).
+        let checksum = super::exfat::scanner::compute_exfat_entry_set_checksum(&out, true);
+        out[0][2..4].copy_from_slice(&checksum.to_le_bytes());
         out
     }
 
@@ -2089,4 +2091,1135 @@ fn exfat_512b_and_4kn_full_recovery_matrix() {
         .unwrap_err();
         assert!(matches!(reused_err, ExtractError::RecordReused { now_in_use: true, .. }));
     }
+}
+
+#[test]
+fn exfat_deleted_dir_cluster_reused_by_live_dir_not_hijacked() {
+    use super::exfat::scanner::{
+        extract_exfat_file_to_writer_with_options, parse_exfat_dir_entries, scan_exfat_volume,
+        EXFAT_ATTR_DIRECTORY,
+    };
+
+    // 512 B/sector, 4 KiB/cluster, 40 clusters.
+    let mut b = ExfatImageBuilder::new(9, 3, 40);
+    // Mark root (2), bitmap (3), reused $RECYCLE.BIN (10, 11), LiveDir (26) as allocated.
+    b.write_bitmap_cluster(3, &[2, 3, 10, 11, 26]);
+
+    // Cluster 10: originally deleted `CameraRoll`, now REUSED by active `$RECYCLE.BIN`.
+    b.write_cluster(12, b"DESKTOP-INI-LIVE");
+    b.write_cluster(13, b"LIVE-META-DATA");
+    let mut dir10 = Vec::new();
+    dir10.extend(ExfatImageBuilder::make_entry_set(
+        false, "desktop.ini", 0x20, true, 12, 16, 16, 0,
+    ));
+    dir10.extend(ExfatImageBuilder::make_entry_set(
+        false, "S-1-5-21-999", EXFAT_ATTR_DIRECTORY, true, 11, 4096, 4096, 0,
+    ));
+    b.write_dir_entries(10, &dir10);
+    b.set_fat(10, 0xFFFF_FFFF);
+
+    let dir11 = ExfatImageBuilder::make_entry_set(
+        false, "live_meta.txt", 0x20, true, 13, 14, 14, 0,
+    );
+    b.write_dir_entries(11, &dir11);
+    b.set_fat(11, 0xFFFF_FFFF);
+
+    // Cluster 20: genuinely deleted `IntactDeleted` (NOT reused) containing 0x85 `photo.bin`.
+    let photo_payload = b"INTACT-PHOTO-DATA";
+    b.write_cluster(21, photo_payload);
+    let dir20 = ExfatImageBuilder::make_entry_set(
+        false, "photo.bin", 0x20, true, 21, photo_payload.len() as u64, photo_payload.len() as u64, 0,
+    );
+    b.write_dir_entries(20, &dir20);
+
+    // Partial reuse: deleted `PartialReuse` spans clusters 25..=26 (NoFatChain=true),
+    // cluster 25 is still unallocated (holds `kept.txt`), cluster 26 is reused by active `LiveDir`.
+    b.write_cluster(27, b"KEPT-CHILD");
+    b.write_cluster(28, b"SECRET-LIVE");
+    let dir25 = ExfatImageBuilder::make_entry_set(false, "kept.txt", 0x20, true, 27, 10, 10, 0);
+    b.write_dir_entries(25, &dir25);
+    let dir26 = ExfatImageBuilder::make_entry_set(false, "secret_live.txt", 0x20, true, 28, 11, 11, 0);
+    b.write_dir_entries(26, &dir26);
+    b.set_fat(26, 0xFFFF_FFFF);
+
+    // Root directory: deliberately place deleted `CameraRoll (0x05)` BEFORE active `$RECYCLE.BIN (0x85)`.
+    let mut root_entries = vec![ExfatImageBuilder::make_bitmap_entry(3, 5)];
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true, "CameraRoll", EXFAT_ATTR_DIRECTORY, true, 10, 4096, 4096, 0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        false, "$RECYCLE.BIN", EXFAT_ATTR_DIRECTORY, true, 10, 4096, 4096, 0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true, "IntactDeleted", EXFAT_ATTR_DIRECTORY, true, 20, 4096, 4096, 0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true, "PartialReuse", EXFAT_ATTR_DIRECTORY, true, 25, 8192, 8192, 0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        false, "LiveDir", EXFAT_ATTR_DIRECTORY, true, 26, 4096, 4096, 0,
+    ));
+    b.write_dir_entries(2, &root_entries);
+
+    let mut reader = SliceVolumeReader::new(&b.volume, 512).unwrap();
+    let session =
+        scan_exfat_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    // Must NOT hijack any active file from `$RECYCLE.BIN`, `S-1-5-21-999`, or `LiveDir`.
+    for forbidden in ["desktop.ini", "live_meta.txt", "secret_live.txt"] {
+        assert!(
+            !session.entries.iter().any(|e| e.name.eq_ignore_ascii_case(forbidden)),
+            "live file {forbidden} must not be hijacked as deleted: {:?}",
+            session.entries.iter().map(|e| &e.full_path).collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        !session.entries.iter().any(|e| e.full_path.to_lowercase().contains("cameraroll")),
+        "deleted CameraRoll must not steal reused cluster entries"
+    );
+
+    // IntactDeleted\photo.bin (0x85 fake in-use inside non-reused deleted dir) MUST recover 100%.
+    let photo_e = session
+        .entries
+        .iter()
+        .find(|e| e.full_path == r"\IntactDeleted\photo.bin")
+        .expect("IntactDeleted\\photo.bin must be recovered");
+    let mut out = Vec::new();
+    extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        photo_e,
+        &mut out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out, photo_payload);
+
+    // PartialReuse\kept.txt on non-reused cluster 25 MUST still recover.
+    assert!(
+        session.entries.iter().any(|e| e.full_path == r"\PartialReuse\kept.txt"),
+        "non-reused cluster 25 inside PartialReuse must still be recovered"
+    );
+
+    // Structurally valid deleted entries are accepted even when SetChecksum drifted during
+    // teardown; structurally invalid entries (e.g. bad secondary type or NUL in filename) are rejected.
+    let valid_del: Vec<u8> = ExfatImageBuilder::make_entry_set(true, "win_del.txt", 0x20, true, 5, 1, 1, 0)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(parse_exfat_dir_entries(&valid_del).len(), 1);
+    let mut drifted_del = valid_del.clone();
+    drifted_del[2] ^= 0xFF;
+    assert_eq!(parse_exfat_dir_entries(&drifted_del).len(), 1);
+    let mut bad_secondary = valid_del.clone();
+    bad_secondary[32] = 0x01; // invalid secondary entry type
+    assert!(parse_exfat_dir_entries(&bad_secondary).is_empty());
+    let mut nul_name = valid_del;
+    nul_name[66] = 0; // NUL code unit in filename
+    nul_name[67] = 0;
+    assert!(parse_exfat_dir_entries(&nul_name).is_empty());
+}
+
+#[test]
+fn exfat_duplicate_deleted_dir_names_nested_fat_cleared_and_vdl_zero() {
+    use super::exfat::scanner::{
+        extract_exfat_file_to_writer_with_options, scan_exfat_volume, EXFAT_ATTR_DIRECTORY,
+    };
+
+    // Reproduces real Windows `exfat.sys` R: VHDX layout:
+    // - Root contains deleted `CameraRoll` #1 sharing cluster 10 with active `$RECYCLE.BIN` (`desktop.ini`).
+    // - Root contains deleted `CameraRoll` #2 on independent cluster 15 (NoFatChain=0, FAT[15]=0, VDL=0,
+    //   drifted SetChecksum) -> nested deleted `Trip2026` on cluster 16 (NoFatChain=0, FAT[16]=0, VDL=0)
+    //   -> deleted `readme.txt` (cluster 17) & `photo.bin` (cluster 18).
+    let mut b = ExfatImageBuilder::new(9, 3, 40);
+    b.write_bitmap_cluster(3, &[2, 3, 10]);
+
+    // Cluster 10: active `$RECYCLE.BIN` reusing `CameraRoll` #1's freed cluster.
+    b.write_cluster(12, b"DESKTOP-INI-ACTIVE");
+    b.write_dir_entries(
+        10,
+        &ExfatImageBuilder::make_entry_set(false, "desktop.ini", 0x20, true, 12, 18, 18, 0),
+    );
+    b.set_fat(10, 0xFFFF_FFFF);
+
+    // Cluster 15: `CameraRoll` #2 (FAT cleared to 0) containing deleted `Trip2026` (NoFatChain=0, VDL=0).
+    let mut trip_set = ExfatImageBuilder::make_entry_set(
+        true,
+        "Trip2026",
+        EXFAT_ATTR_DIRECTORY,
+        false,
+        16,
+        0,
+        4096,
+        0,
+    );
+    // Simulate metadata drift during teardown without recomputing SetChecksum.
+    trip_set[0][2] ^= 0x5A;
+    b.write_dir_entries(15, &trip_set);
+    b.set_fat(15, 0);
+
+    // Cluster 16: `Trip2026` (FAT cleared to 0) containing deleted `readme.txt` & `photo.bin`,
+    // with a zeroed 32-byte gap slot between them.
+    let readme_payload = b"TRIP-README-2026";
+    let photo_payload = b"TRIP-PHOTO-BINARY";
+    b.write_cluster(17, readme_payload);
+    b.write_cluster(18, photo_payload);
+    let mut dir16 = Vec::new();
+    dir16.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "readme.txt",
+        0x20,
+        true,
+        17,
+        readme_payload.len() as u64,
+        readme_payload.len() as u64,
+        0,
+    ));
+    dir16.push([0u8; 32]); // cleared slot between entries
+    dir16.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "photo.bin",
+        0x20,
+        true,
+        18,
+        photo_payload.len() as u64,
+        photo_payload.len() as u64,
+        0,
+    ));
+    b.write_dir_entries(16, &dir16);
+    b.set_fat(16, 0);
+
+    // Root entries: CameraRoll #1 (reused cluster 10) -> $RECYCLE.BIN (active cluster 10) ->
+    // CameraRoll #2 (independent cluster 15, NoFatChain=0, VDL=0, drifted SetChecksum).
+    let mut cam2_set = ExfatImageBuilder::make_entry_set(
+        true,
+        "CameraRoll",
+        EXFAT_ATTR_DIRECTORY,
+        false,
+        15,
+        0,
+        4096,
+        0,
+    );
+    cam2_set[0][2] ^= 0xA5;
+    let mut root_entries = vec![ExfatImageBuilder::make_bitmap_entry(3, 5)];
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "CameraRoll",
+        EXFAT_ATTR_DIRECTORY,
+        false,
+        10,
+        0,
+        4096,
+        0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        false,
+        "$RECYCLE.BIN",
+        EXFAT_ATTR_DIRECTORY,
+        true,
+        10,
+        4096,
+        4096,
+        0,
+    ));
+    root_entries.extend(cam2_set);
+    b.write_dir_entries(2, &root_entries);
+
+    let mut reader = SliceVolumeReader::new(&b.volume, 512).unwrap();
+    let session =
+        scan_exfat_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    // Must NEVER hijack `$RECYCLE.BIN\desktop.ini`.
+    assert!(
+        !session
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("desktop.ini")),
+        "active desktop.ini must never be hijacked: {:?}",
+        session.entries.iter().map(|e| &e.full_path).collect::<Vec<_>>()
+    );
+
+    // Both nested deleted files under the second `CameraRoll\Trip2026` must be recovered intact.
+    for (expected_path, expected_data) in [
+        (r"\CameraRoll\Trip2026\readme.txt", readme_payload.as_slice()),
+        (r"\CameraRoll\Trip2026\photo.bin", photo_payload.as_slice()),
+    ] {
+        let entry = session
+            .entries
+            .iter()
+            .find(|e| e.full_path == expected_path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected {expected_path} to be recovered, got {:?}",
+                    session.entries.iter().map(|e| &e.full_path).collect::<Vec<_>>()
+                )
+            });
+        let mut out = Vec::new();
+        extract_exfat_file_to_writer_with_options(
+            &session,
+            &mut reader,
+            entry,
+            &mut out,
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, expected_data);
+    }
+}
+
+// =========================================================================
+// Recovery Batch 5: Cross-Platform RemoteVolumeClient <-> Worker Loop Tests
+// =========================================================================
+
+type DuplexChannel =
+    std::sync::Arc<(std::sync::Mutex<(std::collections::VecDeque<u8>, bool)>, std::sync::Condvar)>;
+
+struct DuplexHalf {
+    rx: DuplexChannel,
+    tx: DuplexChannel,
+}
+
+impl std::io::Read for DuplexHalf {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (lock, cvar) = &*self.rx;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.0.is_empty() && !guard.1 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if guard.0.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(guard.0.len());
+        for slot in &mut buf[..n] {
+            *slot = guard.0.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Write for DuplexHalf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let (lock, cvar) = &*self.tx;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "peer closed",
+            ));
+        }
+        guard.0.extend(buf);
+        cvar.notify_all();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for DuplexHalf {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.tx;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        cvar.notify_all();
+    }
+}
+
+fn memory_duplex_pair() -> (DuplexHalf, DuplexHalf) {
+    let a = std::sync::Arc::new((
+        std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+        std::sync::Condvar::new(),
+    ));
+    let b = std::sync::Arc::new((
+        std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+        std::sync::Condvar::new(),
+    ));
+    (
+        DuplexHalf {
+            rx: std::sync::Arc::clone(&a),
+            tx: std::sync::Arc::clone(&b),
+        },
+        DuplexHalf { rx: b, tx: a },
+    )
+}
+
+struct TrackingVolume<R> {
+    inner: R,
+    live_bitmap: Option<VolumeBitmapView>,
+    close_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<R: crate::recovery::reader::VolumeReader> crate::recovery::reader::VolumeReader
+    for TrackingVolume<R>
+{
+    fn volume_size(&self) -> u64 {
+        self.inner.volume_size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, crate::recovery::reader::ReadFault> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl<R: crate::recovery::reader::VolumeReader>
+    crate::recovery::worker_protocol::WorkerVolumeHandle for TrackingVolume<R>
+{
+    fn query_live_volume_bitmap(&mut self) -> Option<VolumeBitmapView> {
+        self.live_bitmap.clone()
+    }
+}
+
+impl<R> Drop for TrackingVolume<R> {
+    fn drop(&mut self) {
+        self.close_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct ImageMockOpener {
+    data: std::sync::Arc<Vec<u8>>,
+    sector_size: u32,
+    live_bitmap: Option<VolumeBitmapView>,
+    media_faults: Vec<std::ops::Range<u64>>,
+    disconnect_at: Option<u64>,
+    access_denied: bool,
+    open_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    close_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::recovery::worker_protocol::WorkerVolumeOpener for ImageMockOpener {
+    type Volume = TrackingVolume<FaultInjectingReader<SliceVolumeReader<'static>>>;
+
+    fn open_volume(
+        &mut self,
+        drive_letter: char,
+        _cancel_flag: std::sync::Arc<AtomicBool>,
+    ) -> Result<Self::Volume, crate::recovery::worker_protocol::WorkerOpenError> {
+        if self.access_denied {
+            return Err(
+                crate::recovery::worker_protocol::WorkerOpenError::AccessDenied(format!(
+                    "只读打开卷 {drive_letter}: 需要管理员权限。"
+                )),
+            );
+        }
+        self.open_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY-free leak avoided by cloning only inside test scope via Box::leak on tiny image.
+        let leaked: &'static [u8] = Box::leak(self.data.as_ref().clone().into_boxed_slice());
+        let slice_reader = SliceVolumeReader::new(leaked, self.sector_size).unwrap();
+        let mut faulty = FaultInjectingReader::new(slice_reader);
+        for r in &self.media_faults {
+            faulty.inject_media_fault(r.clone());
+        }
+        if let Some(off) = self.disconnect_at {
+            faulty.inject_disconnect_at(off);
+        }
+        Ok(TrackingVolume {
+            inner: faulty,
+            live_bitmap: self.live_bitmap.clone(),
+            close_count: std::sync::Arc::clone(&self.close_count),
+        })
+    }
+}
+
+#[test]
+fn remote_worker_proxy_ntfs_lznt1_4kn_and_exfat_e2e_scan_preview_export() {
+    use sha2::{Digest, Sha256};
+    use tempfile::TempDir;
+    use super::exfat::scanner::{scan_exfat_volume_with_progress, EXFAT_ATTR_DIRECTORY};
+    use super::export::{
+        run_export_with_reader, run_preview_with_reader, ExportFilesRequest, ExportPathMode,
+        RecoveryOpPhase, RecoverySessionBackend,
+    };
+    use super::ntfs::lznt1::compress_lznt1_unit;
+    use super::ntfs::scanner::scan_ntfs_volume_with_progress;
+    use super::win_volume::VolumeIdentityInfo;
+    use super::worker_protocol::{serve_worker_loop, RemoteVolumeClient, RemoteVolumeReader};
+    use super::RecoveryEngineSession;
+
+    // 1) NTFS 4Kn volume with plain + LZNT1 compressed deleted files + live bitmap.
+    // Clusters 1..=16 hold MFT (64 records of 1024 B = 64 KiB = 16 clusters of 4096 B).
+    let mut ntfs = NtfsImageBuilder::new(
+        4096,
+        1,
+        64,
+        vec![DataRun {
+            lcn: Some(1),
+            cluster_count: 16,
+        }],
+    );
+    let plain_data = b"PROXY-NTFS-PLAIN-PAYLOAD-4KN".to_vec();
+    let lznt_plain = b"REPO_SLIM_LZNT1_PROXY_BLOCK_".repeat(300);
+    let lznt_comp = compress_lznt1_unit(&lznt_plain);
+    let comp_clusters = lznt_comp.len().div_ceil(4096) as u64;
+    let cu_runs = vec![
+        DataRun {
+            lcn: Some(40),
+            cluster_count: comp_clusters,
+        },
+        DataRun {
+            lcn: None,
+            cluster_count: 16 - comp_clusters,
+        },
+    ];
+    ntfs.write_cluster(40, &lznt_comp);
+    let plain_rec = build_mft_record(
+        1024,
+        2,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(0, 0, 0x20),
+            build_file_name(5, 5, "plain.txt", 3, 0, 0, plain_data.len() as u64),
+            build_resident_attr(ATTR_DATA, "", 0, &plain_data),
+        ],
+        false,
+    );
+    ntfs.write_mft_record(24, &plain_rec);
+
+    let lznt_rec = build_mft_record(
+        1024,
+        3,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(0, 0, 0x20),
+            build_file_name(5, 5, "comp.txt", 3, 0, 0, lznt_plain.len() as u64),
+            build_compressed_non_resident_attr(
+                4,
+                comp_clusters * 4096,
+                lznt_plain.len() as u64,
+                lznt_plain.len() as u64,
+                15,
+                &cu_runs,
+            ),
+        ],
+        false,
+    );
+    ntfs.write_mft_record(25, &lznt_rec);
+
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (client_stream, server_stream) = memory_duplex_pair();
+    let cancel_worker = std::sync::Arc::new(AtomicBool::new(false));
+    let bm = VolumeBitmapView::from_bytes(vec![0u8; 8], 64).unwrap();
+    let mut opener = ImageMockOpener {
+        data: std::sync::Arc::new(ntfs.volume),
+        sector_size: 4096,
+        live_bitmap: Some(bm),
+        media_faults: Vec::new(),
+        disconnect_at: None,
+        access_denied: false,
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let srv_cancel = std::sync::Arc::clone(&cancel_worker);
+    let server = std::thread::spawn(move || {
+        let mut s = server_stream;
+        serve_worker_loop(&mut s, &mut opener, srv_cancel)
+    });
+
+    let mut client = RemoteVolumeClient::new(client_stream);
+    client.ping().unwrap();
+
+    // Scan via RemoteVolumeReader.
+    let session = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'E', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let live_bm = remote.query_volume_bitmap().unwrap();
+        assert!(live_bm.is_some());
+        let opts = NtfsScanOptions {
+            external_bitmap: live_bm,
+            probe_ssd_trim: false,
+            ..Default::default()
+        };
+        let s = scan_ntfs_volume_with_progress(
+            &mut remote,
+            &opts,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        RecoveryEngineSession::Ntfs(s)
+    };
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    // Preview + export via RemoteVolumeReader into TempDir.
+    let tmp = TempDir::new().unwrap();
+    let target_dir = tmp.path().join("ntfs_out");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let plain_entry = session
+        .entries()
+        .iter()
+        .find(|e| e.name == "plain.txt")
+        .unwrap()
+        .clone();
+    let comp_entry = session
+        .entries()
+        .iter()
+        .find(|e| e.name == "comp.txt")
+        .unwrap()
+        .clone();
+
+    let preview = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'E', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        run_preview_with_reader(
+            &session,
+            &mut remote,
+            &plain_entry,
+            PreviewMode::Text,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    match preview.payload {
+        super::export::PreviewPayloadDto::Text { text, .. } => {
+            assert_eq!(text.as_bytes(), plain_data.as_slice());
+        }
+        other => panic!("expected text preview, got {other:?}"),
+    }
+
+    let export_res = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'E', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        run_export_with_reader(
+            &session,
+            &mut remote,
+            &VolumeIdentityInfo {
+                drive_letter: Some("E:".to_string()),
+                ..Default::default()
+            },
+            &VolumeIdentityInfo {
+                drive_letter: Some("Z:".to_string()),
+                filesystem: Some("NTFS".to_string()),
+                free_bytes: Some(1024 * 1024 * 1024),
+                total_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            &ExportFilesRequest {
+                target_dir: target_dir.to_string_lossy().into_owned(),
+                frns: vec![plain_entry.frn, comp_entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        )
+    };
+    assert_eq!(export_res.phase, RecoveryOpPhase::Completed);
+    assert_eq!(export_res.succeeded_count, 2);
+    for rec in &export_res.exported_items {
+        let bytes = std::fs::read(&rec.saved_path).unwrap();
+        let expected = if rec.name == "plain.txt" {
+            plain_data.as_slice()
+        } else {
+            lznt_plain.as_slice()
+        };
+        assert_eq!(Sha256::digest(&bytes), Sha256::digest(expected));
+    }
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    client.shutdown().unwrap();
+    server.join().unwrap().unwrap();
+
+    // 2) exFAT volume end-to-end through the same binary worker protocol.
+    let mut exfat = ExfatImageBuilder::new(9, 3, 24);
+    exfat.write_bitmap_cluster(3, &[2, 3]);
+    let exfat_payload = b"PROXY-EXFAT-END-TO-END-CONTENT";
+    exfat.write_cluster(8, exfat_payload);
+    let mut root_set = vec![ExfatImageBuilder::make_bitmap_entry(3, 3)];
+    root_set.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "notes.txt",
+        0x20,
+        true,
+        8,
+        exfat_payload.len() as u64,
+        exfat_payload.len() as u64,
+        0,
+    ));
+    root_set.extend(ExfatImageBuilder::make_entry_set(
+        false,
+        "KeepDir",
+        EXFAT_ATTR_DIRECTORY,
+        true,
+        10,
+        4096,
+        4096,
+        0,
+    ));
+    exfat.write_dir_entries(2, &root_set);
+
+    let opens2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (cs2, ss2) = memory_duplex_pair();
+    let mut opener2 = ImageMockOpener {
+        data: std::sync::Arc::new(exfat.volume),
+        sector_size: 512,
+        live_bitmap: None,
+        media_faults: Vec::new(),
+        disconnect_at: None,
+        access_denied: false,
+        open_count: std::sync::Arc::clone(&opens2),
+        close_count: std::sync::Arc::clone(&closes2),
+    };
+    let server2 = std::thread::spawn(move || {
+        let mut s = ss2;
+        serve_worker_loop(
+            &mut s,
+            &mut opener2,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )
+    });
+    let mut client2 = RemoteVolumeClient::new(cs2);
+    let ex_session = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client2, 'F', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        RecoveryEngineSession::Exfat(
+            scan_exfat_volume_with_progress(
+                &mut remote,
+                &NtfsScanOptions::default(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap(),
+        )
+    };
+    let note_entry = ex_session
+        .entries()
+        .iter()
+        .find(|e| e.name == "notes.txt")
+        .unwrap()
+        .clone();
+    let ex_dir = tmp.path().join("exfat_out");
+    std::fs::create_dir_all(&ex_dir).unwrap();
+    let ex_export = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client2, 'F', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        run_export_with_reader(
+            &ex_session,
+            &mut remote,
+            &VolumeIdentityInfo {
+                drive_letter: Some("F:".to_string()),
+                ..Default::default()
+            },
+            &VolumeIdentityInfo {
+                drive_letter: Some("Z:".to_string()),
+                filesystem: Some("NTFS".to_string()),
+                free_bytes: Some(1024 * 1024 * 1024),
+                total_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            &ExportFilesRequest {
+                target_dir: ex_dir.to_string_lossy().into_owned(),
+                frns: vec![note_entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            2,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        )
+    };
+    assert_eq!(ex_export.succeeded_count, 1);
+    assert_eq!(
+        std::fs::read(&ex_export.exported_items[0].saved_path).unwrap(),
+        exfat_payload
+    );
+    assert_eq!(
+        opens2.load(std::sync::atomic::Ordering::SeqCst),
+        closes2.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    client2.shutdown().unwrap();
+    server2.join().unwrap().unwrap();
+}
+
+#[test]
+fn remote_worker_proxy_fault_injection_bad_sector_and_disconnect() {
+    use tempfile::TempDir;
+    use super::export::{
+        run_export_with_reader, ExportFilesRequest, ExportPathMode, RecoveryOpPhase,
+        RecoverySessionBackend,
+    };
+    use super::ntfs::scanner::scan_ntfs_volume;
+    use super::win_volume::VolumeIdentityInfo;
+    use super::worker_protocol::{serve_worker_loop, RemoteVolumeClient, RemoteVolumeReader};
+    use super::RecoveryEngineSession;
+
+    // Clusters 1..=8 hold MFT (32 records of 1024 B = 32 KiB = 8 clusters of 4096 B).
+    let mut img = NtfsImageBuilder::new(
+        512,
+        8,
+        32,
+        vec![DataRun {
+            lcn: Some(1),
+            cluster_count: 8,
+        }],
+    );
+    let payload = vec![0x42u8; 4096];
+    img.write_cluster(20, &payload);
+    let rec = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(0, 0, 0x20),
+            build_file_name(5, 5, "faulty.bin", 3, 0, 0, 4096),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                0,
+                0,
+                0,
+                4096,
+                4096,
+                4096,
+                &[DataRun {
+                    lcn: Some(20),
+                    cluster_count: 1,
+                }],
+            ),
+        ],
+        false,
+    );
+    img.write_mft_record(24, &rec);
+
+    // Bad sector at second 512-byte sector of cluster 20.
+    let bad_off = 20u64 * 4096 + 512;
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (cs, ss) = memory_duplex_pair();
+    let mut opener = ImageMockOpener {
+        data: std::sync::Arc::new(img.volume.clone()),
+        sector_size: 512,
+        live_bitmap: None,
+        media_faults: std::iter::once(bad_off..bad_off + 512).collect(),
+        disconnect_at: None,
+        access_denied: false,
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let srv = std::thread::spawn(move || {
+        let mut s = ss;
+        serve_worker_loop(&mut s, &mut opener, std::sync::Arc::new(AtomicBool::new(false)))
+    });
+    let mut client = RemoteVolumeClient::new(cs);
+    let session = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'G', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        RecoveryEngineSession::Ntfs(
+            scan_ntfs_volume(&mut remote, &NtfsScanOptions::default(), &AtomicBool::new(false))
+                .unwrap(),
+        )
+    };
+    let entry = session
+        .entries()
+        .iter()
+        .find(|e| e.name == "faulty.bin")
+        .unwrap()
+        .clone();
+    let tmp = TempDir::new().unwrap();
+    let res = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'G', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        run_export_with_reader(
+            &session,
+            &mut remote,
+            &VolumeIdentityInfo {
+                drive_letter: Some("G:".to_string()),
+                ..Default::default()
+            },
+            &VolumeIdentityInfo {
+                drive_letter: Some("Z:".to_string()),
+                filesystem: Some("NTFS".to_string()),
+                free_bytes: Some(1024 * 1024 * 1024),
+                total_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            &ExportFilesRequest {
+                target_dir: tmp.path().to_string_lossy().into_owned(),
+                frns: vec![entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        )
+    };
+    assert_eq!(res.phase, RecoveryOpPhase::Completed);
+    assert_eq!(res.partial_count, 1);
+    assert_eq!(res.total_bad_bytes, 512);
+    let exported = std::fs::read(&res.exported_items[0].saved_path).unwrap();
+    assert_eq!(exported.len(), 4096);
+    assert!(exported[..512].iter().all(|&b| b == 0x42));
+    assert!(exported[512..1024].iter().all(|&b| b == 0));
+    assert!(exported[1024..].iter().all(|&b| b == 0x42));
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    client.shutdown().unwrap();
+    srv.join().unwrap().unwrap();
+
+    // Disconnect injection propagates cleanly and still closes volume handle.
+    let opens2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (cs2, ss2) = memory_duplex_pair();
+    let mut opener2 = ImageMockOpener {
+        data: std::sync::Arc::new(img.volume),
+        sector_size: 512,
+        live_bitmap: None,
+        media_faults: Vec::new(),
+        disconnect_at: Some(20u64 * 4096),
+        access_denied: false,
+        open_count: std::sync::Arc::clone(&opens2),
+        close_count: std::sync::Arc::clone(&closes2),
+    };
+    let srv2 = std::thread::spawn(move || {
+        let mut s = ss2;
+        serve_worker_loop(&mut s, &mut opener2, std::sync::Arc::new(AtomicBool::new(false)))
+    });
+    let mut client2 = RemoteVolumeClient::new(cs2);
+    let disc_res = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client2, 'G', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        run_export_with_reader(
+            &session,
+            &mut remote,
+            &VolumeIdentityInfo {
+                drive_letter: Some("G:".to_string()),
+                ..Default::default()
+            },
+            &VolumeIdentityInfo {
+                drive_letter: Some("Z:".to_string()),
+                filesystem: Some("NTFS".to_string()),
+                free_bytes: Some(1024 * 1024 * 1024),
+                total_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            &ExportFilesRequest {
+                target_dir: tmp.path().to_string_lossy().into_owned(),
+                frns: vec![entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            2,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        )
+    };
+    assert_eq!(disc_res.phase, RecoveryOpPhase::Disconnected);
+    assert_eq!(
+        opens2.load(std::sync::atomic::Ordering::SeqCst),
+        closes2.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    client2.shutdown().unwrap();
+    srv2.join().unwrap().unwrap();
+}
+
+#[test]
+fn remote_worker_proxy_cancel_interrupts_blocking_read_and_closes_handle() {
+    use super::reader::{ReadFault, VolumeReader};
+    use super::worker_protocol::{
+        serve_worker_loop, RemoteVolumeClient, RemoteVolumeReader, WorkerOpenError,
+        WorkerVolumeHandle, WorkerVolumeOpener,
+    };
+
+    struct BlockingVolume {
+        cancel_flag: std::sync::Arc<AtomicBool>,
+        close_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VolumeReader for BlockingVolume {
+        fn volume_size(&self) -> u64 {
+            4096
+        }
+
+        fn sector_size(&self) -> u32 {
+            512
+        }
+
+        fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> Result<usize, ReadFault> {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(5) {
+                if self.cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ReadFault::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(512)
+        }
+    }
+
+    impl WorkerVolumeHandle for BlockingVolume {}
+
+    impl Drop for BlockingVolume {
+        fn drop(&mut self) {
+            self.close_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct BlockingOpener {
+        open_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        close_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WorkerVolumeOpener for BlockingOpener {
+        type Volume = BlockingVolume;
+
+        fn open_volume(
+            &mut self,
+            _drive_letter: char,
+            cancel_flag: std::sync::Arc<AtomicBool>,
+        ) -> Result<Self::Volume, WorkerOpenError> {
+            self.open_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(BlockingVolume {
+                cancel_flag,
+                close_count: std::sync::Arc::clone(&self.close_count),
+            })
+        }
+    }
+
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (cs, ss) = memory_duplex_pair();
+    let mut opener = BlockingOpener {
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let srv_cancel = std::sync::Arc::clone(&cancel);
+    let srv = std::thread::spawn(move || {
+        let mut s = ss;
+        serve_worker_loop(&mut s, &mut opener, srv_cancel)
+    });
+
+    let cancel_trigger = std::sync::Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        cancel_trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let start = std::time::Instant::now();
+    let mut client = RemoteVolumeClient::new(cs);
+    let err = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'H', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let mut buf = [0u8; 512];
+        remote.read_at(0, &mut buf)
+    };
+    let elapsed = start.elapsed();
+    trigger.join().unwrap();
+
+    assert_eq!(err, Err(ReadFault::Cancelled));
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "expected cancellation < 500ms, took {elapsed:?}"
+    );
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    client.shutdown().unwrap();
+    srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn remote_worker_proxy_access_denied_and_broken_pipe_handling() {
+    use super::reader::{ReadFault, VolumeReader};
+    use super::worker_protocol::{
+        serve_worker_loop, ClientError, RemoteVolumeClient, RemoteVolumeReader,
+    };
+
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (cs, ss) = memory_duplex_pair();
+    let mut opener = ImageMockOpener {
+        data: std::sync::Arc::new(vec![0u8; 4096]),
+        sector_size: 512,
+        live_bitmap: None,
+        media_faults: Vec::new(),
+        disconnect_at: None,
+        access_denied: true,
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let srv = std::thread::spawn(move || {
+        let mut s = ss;
+        serve_worker_loop(&mut s, &mut opener, std::sync::Arc::new(AtomicBool::new(false)))
+    });
+
+    let mut client = RemoteVolumeClient::new(cs);
+    let err = RemoteVolumeReader::open(&mut client, 'K', std::sync::Arc::new(AtomicBool::new(false)))
+        .err()
+        .expect("expected AccessDenied");
+    assert!(matches!(err, ClientError::AccessDenied(msg) if msg.contains("需要管理员权限")));
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    client.shutdown().unwrap();
+    srv.join().unwrap().unwrap();
+
+    // Server disappearing mid-session marks client broken and returns ReadFault::Disconnected.
+    let (cs2, ss2) = memory_duplex_pair();
+    let mut client2 = RemoteVolumeClient::new(cs2);
+    drop(ss2);
+    let mut buf = [0u8; 512];
+    let disc = client2.read_at_chunk(0, &mut buf);
+    assert!(matches!(disc, Err(ReadFault::Disconnected { .. })));
+    assert!(client2.is_broken());
+    let ping_after = client2.ping();
+    assert!(matches!(ping_after, Err(ClientError::Disconnected(_))));
+    // Sanity check VolumeReader trait object compatibility with broken client.
+    let _ = <RemoteVolumeReader<'_, DuplexHalf> as VolumeReader>::sector_size;
 }

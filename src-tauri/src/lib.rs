@@ -62,10 +62,10 @@ pub fn run() {
                     .state::<disk_smart::surface_scan::SurfaceScanState>()
                     .cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                window
-                    .state::<recovery::RecoveryState>()
-                    .cancel_flag
+                let rec = window.state::<recovery::RecoveryState>();
+                rec.cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                rec.shutdown_recovery_worker();
                 window
                     .state::<shredder::ShredderState>()
                     .best_effort_cleanup_active_wipe_dir();
@@ -126,6 +126,7 @@ pub fn run() {
             recovery::start_recovery_scan,
             recovery::cancel_recovery_scan,
             recovery::clear_recovery_session,
+            recovery::release_recovery_worker,
             recovery::query_recovery_entries,
             recovery::preview_recovery_file,
             recovery::preflight_recovery_export,
