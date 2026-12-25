@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,9 +22,20 @@ use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, Vo
 pub const MAX_BITMAP_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_DIR_DEPTH: usize = 256;
 pub const DEFAULT_MAX_CONSECUTIVE_ERRORS: u32 = 16;
+pub const RECOVERY_PROGRESS_THROTTLE_MS: u64 = 180;
 pub const ORPHAN_VIRTUAL_DIR: &str = "<丢失路径的孤立文件>";
 const STREAM_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 const TRIM_SAMPLE_BYTES: usize = 4096;
+
+/// Throttled progress snapshot emitted during NTFS MFT scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NtfsScanProgressUpdate {
+    pub total_records: u64,
+    pub scanned_records: u64,
+    pub deleted_files: usize,
+    pub skipped_bad_chunks: u64,
+}
 
 /// Estimated recoverability classification for a deleted file entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +670,16 @@ pub fn scan_ntfs_volume(
     opts: &NtfsScanOptions,
     cancel_flag: &AtomicBool,
 ) -> Result<NtfsScanSession, ScanError> {
+    scan_ntfs_volume_with_progress(reader, opts, cancel_flag, |_| {})
+}
+
+/// Scans an NTFS volume read-only with cooperative cancellation and ~180ms throttled progress.
+pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
+    reader: &mut dyn VolumeReader,
+    opts: &NtfsScanOptions,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<NtfsScanSession, ScanError> {
     let boot_len = usize::try_from(reader.sector_size().max(512)).unwrap_or(512);
     let mut boot = vec![0u8; boot_len];
     read_exact_unaligned(reader, 0, &mut boot).map_err(|err| match err {
@@ -683,9 +705,11 @@ pub fn scan_ntfs_volume(
     stats.bitmap_skipped_too_large = too_large;
 
     let mut dir_arena = CompactDirArena::default();
-    let mut recycle_index_map: HashMap<(u64, String), RecycleBinMeta> = HashMap::new();
-    let mut recycle_index_entry_map: HashMap<(u64, String), usize> = HashMap::new();
-    let mut recycle_dir_map: HashMap<(u64, String), u64> = HashMap::new();
+    // Strictly scope $I/$R pairing to exact (parent_frn, parent_seq, suffix_key) so multiple
+    // SID folders or reused directory slots can never cross-pair.
+    let mut recycle_index_map: HashMap<(u64, u16, String), RecycleBinMeta> = HashMap::new();
+    let mut recycle_index_entry_map: HashMap<(u64, u16, String), usize> = HashMap::new();
+    let mut recycle_dir_map: HashMap<(u64, u16, String), u64> = HashMap::new();
     let mut pending_meta: Vec<PendingEntryMeta> = Vec::new();
     let mut entries: Vec<DeletedFileEntry> = Vec::new();
 
@@ -695,6 +719,15 @@ pub fn scan_ntfs_volume(
     let mut frn = 0u64;
     let mut consecutive_errors = 0u32;
     let mut trim_probes_remaining = opts.trim_sample_budget;
+    let scan_start = Instant::now();
+    let mut last_emit_ms = 0u64;
+
+    on_progress(NtfsScanProgressUpdate {
+        total_records,
+        scanned_records: 0,
+        deleted_files: 0,
+        skipped_bad_chunks: 0,
+    });
 
     while frn < total_records {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -725,6 +758,10 @@ pub fn scan_ntfs_volume(
         };
 
         for idx in 0..count {
+            if idx != 0 && idx.is_multiple_of(256) && cancel_flag.load(Ordering::SeqCst) {
+                stats.cancelled = true;
+                break;
+            }
             let cur_frn = frn + idx;
             let start = (idx as usize) * rec_sz;
             let end = start + rec_sz;
@@ -752,7 +789,7 @@ pub fn scan_ntfs_volume(
                 if !base.is_in_use() {
                     if let Some((RecycleEntryKind::Payload, key)) = classify_recycle_name(dir_name)
                     {
-                        recycle_dir_map.insert((parent_frn, key), cur_frn);
+                        recycle_dir_map.insert((parent_frn, parent_seq, key), cur_frn);
                     }
                 }
                 continue;
@@ -778,7 +815,7 @@ pub fn scan_ntfs_volume(
 
             let recycle_class = classify_recycle_name(&best_fn.name);
 
-    let mut parsed_valid_dollar_i = false;
+            let mut parsed_valid_dollar_i = false;
             // Capture `$I` metadata (almost always resident, so survives SSD TRIM).
             if let Some((RecycleEntryKind::Index, ref key)) = recycle_class {
                 let i_bytes_opt = match &resolved.data {
@@ -790,7 +827,10 @@ pub fn scan_ntfs_volume(
                 };
                 if let Some(bytes) = i_bytes_opt {
                     if let Some(meta) = parse_dollar_i(&bytes) {
-                        recycle_index_map.insert((best_fn.parent_frn, key.clone()), meta);
+                        recycle_index_map.insert(
+                            (best_fn.parent_frn, best_fn.parent_seq, key.clone()),
+                            meta,
+                        );
                         parsed_valid_dollar_i = true;
                     }
                 }
@@ -837,7 +877,10 @@ pub fn scan_ntfs_volume(
 
             let entry_idx = entries.len();
             if let Some((RecycleEntryKind::Index, ref key)) = recycle_class {
-                recycle_index_entry_map.insert((best_fn.parent_frn, key.clone()), entry_idx);
+                recycle_index_entry_map.insert(
+                    (best_fn.parent_frn, best_fn.parent_seq, key.clone()),
+                    entry_idx,
+                );
             }
 
             entries.push(DeletedFileEntry {
@@ -869,16 +912,29 @@ pub fn scan_ntfs_volume(
             });
         }
 
+        if stats.cancelled {
+            break;
+        }
         frn += count;
+        let elapsed_ms = u64::try_from(scan_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms.saturating_sub(last_emit_ms) >= RECOVERY_PROGRESS_THROTTLE_MS {
+            last_emit_ms = elapsed_ms;
+            on_progress(NtfsScanProgressUpdate {
+                total_records,
+                scanned_records: stats.scanned_records,
+                deleted_files: entries.len(),
+                skipped_bad_chunks: stats.skipped_bad_chunks,
+            });
+        }
     }
 
     // Patch #2: explicitly drop ephemeral $Bitmap BEFORE building/returning NtfsScanSession.
     drop(bitmap);
 
     // Patch #4: pair $I/$R for BOTH deleted directories (override applies to all descendants)
-    // and deleted individual files.
-    for ((parent_frn, key), meta) in &recycle_index_map {
-        let pair_key = (*parent_frn, key.clone());
+    // and deleted individual files, strictly scoped to (parent_frn, parent_seq, key).
+    for ((parent_frn, parent_seq, key), meta) in &recycle_index_map {
+        let pair_key = (*parent_frn, *parent_seq, key.clone());
         let mut paired = false;
         if let Some(&dir_frn) = recycle_dir_map.get(&pair_key) {
             dir_arena.set_recycle_override(dir_frn, meta.original_path.clone());
@@ -895,7 +951,7 @@ pub fn scan_ntfs_volume(
     for meta in pending_meta {
         let mut restored_direct = false;
         if let Some((RecycleEntryKind::Payload, ref key)) = meta.recycle_suffix {
-            let pair_key = (meta.parent_frn, key.clone());
+            let pair_key = (meta.parent_frn, meta.parent_seq, key.clone());
             if let Some(r_meta) = recycle_index_map.get(&pair_key) {
                 let (full_path, orig_name) = split_win_original_path(&r_meta.original_path);
                 let entry = &mut entries[meta.entry_idx];
@@ -928,6 +984,12 @@ pub fn scan_ntfs_volume(
     }
 
     stats.deleted_files = entries.len();
+    on_progress(NtfsScanProgressUpdate {
+        total_records,
+        scanned_records: stats.scanned_records,
+        deleted_files: stats.deleted_files,
+        skipped_bad_chunks: stats.skipped_bad_chunks,
+    });
 
     Ok(NtfsScanSession {
         bpb,
@@ -1160,6 +1222,21 @@ pub fn extract_file_to_writer<W: Write>(
     writer: &mut W,
     cancel_flag: &AtomicBool,
 ) -> Result<ExtractReport, ExtractError> {
+    extract_file_to_writer_with_options(session, reader, entry, writer, cancel_flag, None, |_| {})
+}
+
+/// Streams a deleted file's primary unnamed `$DATA` stream into `writer` with optional
+/// hard byte truncation (`max_bytes`, used by preview so a 64 KiB preview never reads a 4 GiB
+/// file) and streaming progress reporting.
+pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
+    session: &NtfsScanSession,
+    reader: &mut dyn VolumeReader,
+    entry: &DeletedFileEntry,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    max_bytes: Option<u64>,
+    mut on_bytes_written: F,
+) -> Result<ExtractReport, ExtractError> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(ExtractError::Cancelled);
     }
@@ -1200,29 +1277,34 @@ pub fn extract_file_to_writer<W: Write>(
         return Err(ExtractError::UnsupportedEncoding(encoding));
     }
 
-    let real_size = resolved.real_size;
+    let target_size = match max_bytes {
+        Some(cap) => resolved.real_size.min(cap),
+        None => resolved.real_size,
+    };
     let mut bytes_written = 0u64;
     let mut bad_bytes = 0u64;
 
     match resolved.data {
         ResolvedData::Empty => {
-            bytes_written += write_zeros(writer, real_size)?;
+            bytes_written += write_zeros(writer, target_size)?;
+            on_bytes_written(bytes_written);
         }
         ResolvedData::Resident(bytes) => {
-            let take = usize::try_from(real_size).unwrap_or(bytes.len()).min(bytes.len());
+            let take = usize::try_from(target_size).unwrap_or(bytes.len()).min(bytes.len());
             writer
                 .write_all(&bytes[..take])
                 .map_err(|e| ExtractError::Io(e.to_string()))?;
             bytes_written += take as u64;
-            if bytes_written < real_size {
-                bytes_written += write_zeros(writer, real_size - bytes_written)?;
+            if bytes_written < target_size {
+                bytes_written += write_zeros(writer, target_size - bytes_written)?;
             }
+            on_bytes_written(bytes_written);
         }
         ResolvedData::NonResident {
             runs,
             initialized_size,
         } => {
-            let valid_len = initialized_size.min(real_size);
+            let valid_len = initialized_size.min(target_size);
             let sector = reader.sector_size().max(512);
             let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
             let sector_usize = usize::try_from(sector).unwrap_or(512);
@@ -1257,11 +1339,13 @@ pub fn extract_file_to_writer<W: Write>(
                     bytes_written += write_zeros(writer, step)?;
                 }
                 file_pos += step;
+                on_bytes_written(bytes_written);
             }
 
-            // Strictly zero-fill [valid_data_len..real_size] (and any short run tail).
-            if bytes_written < real_size {
-                bytes_written += write_zeros(writer, real_size - bytes_written)?;
+            // Strictly zero-fill [valid_data_len..target_size] (and any short run tail).
+            if bytes_written < target_size {
+                bytes_written += write_zeros(writer, target_size - bytes_written)?;
+                on_bytes_written(bytes_written);
             }
         }
     }
@@ -1271,4 +1355,44 @@ pub fn extract_file_to_writer<W: Write>(
         bad_bytes,
         fixup_degraded: resolved.fixup_degraded,
     })
+}
+
+/// On-demand 3-point SSD TRIM probe for a single entry, enforcing Patch #1 slot-reuse guard.
+/// Returns `Ok(None)` for 0-byte or resident files.
+pub fn probe_entry_trim_on_demand(
+    session: &NtfsScanSession,
+    reader: &mut dyn VolumeReader,
+    entry: &DeletedFileEntry,
+) -> Result<Option<bool>, ExtractError> {
+    let mft = MftTable::from_runs(session.mft_runs.clone(), session.mft_real_size, &session.bpb);
+    let raw = mft.read_record(reader, entry.frn).map_err(|err| match err {
+        ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        other => ExtractError::Io(other.to_string()),
+    })?;
+    let base = parse_mft_record_raw(&raw, entry.frn).map_err(|e| ExtractError::Parse(e.to_string()))?;
+    if base.sequence_number != entry.sequence_number || base.is_in_use() || base.is_directory() {
+        return Err(ExtractError::RecordReused {
+            frn: entry.frn,
+            expected_seq: entry.sequence_number,
+            actual_seq: base.sequence_number,
+            now_in_use: base.is_in_use(),
+        });
+    }
+    let resolved = resolve_complete_record(&mft, reader, &session.bpb, base).map_err(|err| match err {
+        MftParseError::ReadFailed(ReadFault::Disconnected { message }) => {
+            ExtractError::Disconnected(message)
+        }
+        other => ExtractError::Parse(other.to_string()),
+    })?;
+    match resolved.data {
+        ResolvedData::NonResident { ref runs, .. } if resolved.real_size > 0 => {
+            Ok(Some(probe_suspected_trim(
+                reader,
+                &session.bpb,
+                runs,
+                resolved.real_size,
+            )))
+        }
+        _ => Ok(None),
+    }
 }

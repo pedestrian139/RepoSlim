@@ -57,6 +57,7 @@ use reposlim_lib::migrator::{
     run_preflight, MigrationOptions, MigrationRequest, PreflightErrorCode, BACKUP_DIR_SUFFIX,
     RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
+use reposlim_lib::recovery::export::{create_unique_export_file, ExportPathMode};
 use reposlim_lib::recovery::export_policy::{
     build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
     sanitize_relative_export_path, PreviewMode, MAX_EXPORT_SEGMENT_UTF16_UNITS,
@@ -1815,5 +1816,60 @@ proptest! {
             let sparse_end = real_size.min(4096) as usize;
             prop_assert!(out[..sparse_end].iter().all(|&b| b == 0));
         }
+    }
+
+    #[test]
+    fn p28_recovery_export_never_overwrites_or_escapes_target_root(
+        raw_path in prop_oneof![
+            Just(r"\\?\C:\..\..\Windows\CON.txt".to_string()),
+            Just(r"D:\sub\..\a:b\NUL.txt".to_string()),
+            Just(r"folder/sub/report.txt".to_string()),
+            ".{1,120}".prop_map(|s| s),
+        ],
+        flatten in any::<bool>(),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("export_root");
+        fs::create_dir_all(&root).unwrap();
+
+        let entry = DeletedFileEntry {
+            frn: 24,
+            sequence_number: 1,
+            file_size: 4,
+            name: raw_path.rsplit(['\\', '/']).next().unwrap_or("f.bin").to_string(),
+            full_path: raw_path,
+            extension: "bin".to_string(),
+            created_ms: None,
+            modified_ms: None,
+            is_resident: true,
+            is_sparse: false,
+            encoding: DataEncoding::Plain,
+            health: FileHealth::Good,
+            overlap_ratio: None,
+            fixup_degraded: false,
+            orphaned: false,
+            from_recycle_bin: false,
+            is_recycle_metadata: false,
+            is_system_meta: false,
+        };
+        let mode = if flatten {
+            ExportPathMode::Flatten
+        } else {
+            ExportPathMode::PreserveStructure
+        };
+
+        let (p1, mut f1) = create_unique_export_file(&root, &entry, mode).unwrap();
+        std::io::Write::write_all(&mut f1, b"FIRST").unwrap();
+        drop(f1);
+
+        let (p2, mut f2) = create_unique_export_file(&root, &entry, mode).unwrap();
+        std::io::Write::write_all(&mut f2, b"SECOND").unwrap();
+        drop(f2);
+
+        prop_assert!(p1.starts_with(&root));
+        prop_assert!(p2.starts_with(&root));
+        prop_assert_ne!(&p1, &p2);
+        prop_assert_eq!(fs::read(&p1).unwrap(), b"FIRST");
+        prop_assert_eq!(fs::read(&p2).unwrap(), b"SECOND");
     }
 }

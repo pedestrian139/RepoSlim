@@ -931,3 +931,446 @@ fn export_policy_sanitization_and_preview_whitelist() {
     assert!(decode_data_runs(&[0x00], 16).unwrap().is_empty());
     assert!(parse_mft_record_raw(&[0u8; 10], 0).is_err());
 }
+
+struct CountingVolumeReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R: crate::recovery::reader::VolumeReader> CountingVolumeReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: crate::recovery::reader::VolumeReader> crate::recovery::reader::VolumeReader
+    for CountingVolumeReader<R>
+{
+    fn volume_size(&self) -> u64 {
+        self.inner.volume_size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, crate::recovery::reader::ReadFault> {
+        let n = self.inner.read_at(offset, buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+#[test]
+fn recycle_bin_scoping_prevents_cross_sid_pairing() {
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 10 }]);
+    let bin_root = build_mft_record(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(5, 5, "$Recycle.Bin", 3, 0, 0, 0)], false);
+    let sid_a = build_mft_record(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(24, 1, "S-1-5-21-AAA", 3, 0, 0, 0)], false);
+    let sid_b = build_mft_record(1024, 2, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(24, 1, "S-1-5-21-BBB", 3, 0, 0, 0)], false);
+
+    // Same short name $I123.txt / $R123.txt in SID A, and ONLY $R123.txt in SID B (must NOT pair with SID A's $I!).
+    let i_a = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(25, 1, "$I123.txt", 3, 0, 0, 544), build_resident_attr(ATTR_DATA, "", 0, &build_dollar_i_v1(r"C:\UserA\secret.txt", 1, FT_STD_MODIFIED))], false);
+    let r_a = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(25, 1, "$R123.txt", 3, 0, 0, 1), build_resident_attr(ATTR_DATA, "", 0, b"A")], false);
+    let r_b = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(26, 2, "$R123.txt", 3, 0, 0, 1), build_resident_attr(ATTR_DATA, "", 0, b"B")], false);
+
+    // Also test mismatched parent_seq inside same parent_frn (must NOT cross-pair).
+    let r_b_stale_seq = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(25, 9, "$R123.txt", 3, 0, 0, 1), build_resident_attr(ATTR_DATA, "", 0, b"X")], false);
+
+    builder.write_mft_record(24, &bin_root);
+    builder.write_mft_record(25, &sid_a);
+    builder.write_mft_record(26, &sid_b);
+    builder.write_mft_record(27, &i_a);
+    builder.write_mft_record(28, &r_a);
+    builder.write_mft_record(29, &r_b);
+    builder.write_mft_record(30, &r_b_stale_seq);
+
+    let mut reader = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+
+    let e_a = session.entries.iter().find(|e| e.frn == 28).unwrap();
+    assert_eq!(e_a.name, "secret.txt");
+    assert!(e_a.from_recycle_bin);
+
+    let e_b = session.entries.iter().find(|e| e.frn == 29).unwrap();
+    assert_eq!(e_b.name, "$R123.txt");
+    assert!(!e_b.from_recycle_bin);
+
+    let e_stale = session.entries.iter().find(|e| e.frn == 30).unwrap();
+    assert_eq!(e_stale.name, "$R123.txt");
+    assert!(!e_stale.from_recycle_bin);
+}
+
+#[test]
+fn volume_bitmap_buffer_parser_and_identity_precedence() {
+    use super::win_volume::{
+        is_same_volume_identity, normalize_drive_letter_input, parse_volume_bitmap_buffer,
+        VolumeIdentityInfo,
+    };
+
+    assert_eq!(normalize_drive_letter_input("d").unwrap(), 'D');
+    assert_eq!(normalize_drive_letter_input("E:").unwrap(), 'E');
+    assert_eq!(normalize_drive_letter_input(r"f:\").unwrap(), 'F');
+    assert_eq!(normalize_drive_letter_input(r"\\.\g:").unwrap(), 'G');
+    assert!(normalize_drive_letter_input("C:\\foo").is_err());
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&16i64.to_le_bytes()); // StartingLcn
+    raw.extend_from_slice(&128i64.to_le_bytes()); // BitmapSize (bits/clusters)
+    raw.extend_from_slice(&[0b1010_0101, 0xFF]);
+    let (start, bits, data) = parse_volume_bitmap_buffer(&raw).unwrap();
+    assert_eq!(start, 16);
+    assert_eq!(bits, 128);
+    assert_eq!(data, &[0b1010_0101, 0xFF]);
+
+    assert!(parse_volume_bitmap_buffer(&[0u8; 8]).is_none());
+    let mut neg = [0u8; 16];
+    neg[0..8].copy_from_slice(&(-1i64).to_le_bytes());
+    assert!(parse_volume_bitmap_buffer(&neg).is_none());
+
+    // GUID takes precedence over matching serial/drive letter.
+    let v1 = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{1111}\".to_string()),
+        volume_serial: Some(0x1234),
+        drive_letter: Some("C:".to_string()),
+        ..Default::default()
+    };
+    let v2_same_guid_diff_letter = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\volume{1111}\".to_string()),
+        volume_serial: Some(0x9999),
+        drive_letter: Some("D:".to_string()),
+        ..Default::default()
+    };
+    let v3_diff_guid_same_serial = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{2222}\".to_string()),
+        volume_serial: Some(0x1234),
+        drive_letter: Some("C:".to_string()),
+        ..Default::default()
+    };
+    assert!(is_same_volume_identity(&v1, &v2_same_guid_diff_letter));
+    assert!(!is_same_volume_identity(&v1, &v3_diff_guid_same_serial));
+}
+
+#[test]
+fn preview_truncation_reads_bounded_bytes_and_blocks_active_formats() {
+    use super::export::{run_preview_with_reader, PreviewPayloadDto};
+
+    // 320 clusters * 4096 B = 1.25 MiB volume; 1 MiB text file.
+    let mut builder = NtfsImageBuilder::new(512, 8, 320, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+    let big_len = 256 * 4096usize; // 1 MiB
+    let big_data = vec![b'A'; big_len];
+    let data_off = 20 * 4096usize;
+    builder.volume[data_off..data_off + big_len].copy_from_slice(&big_data);
+
+    let rec_big = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "huge.log", 3, 0, 0, big_len as u64),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                0,
+                0,
+                255,
+                big_len as u64,
+                big_len as u64,
+                big_len as u64,
+                &[DataRun { lcn: Some(20), cluster_count: 256 }],
+            ),
+        ],
+        false,
+    );
+    let rec_svg = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "xss.svg", 3, 0, 0, 30),
+            build_resident_attr(ATTR_DATA, "", 0, b"<svg onload=alert(1)></svg>"),
+        ],
+        false,
+    );
+    builder.write_mft_record(24, &rec_big);
+    builder.write_mft_record(25, &rec_svg);
+
+    let mut scan_r = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut scan_r, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let big_e = session.entries.iter().find(|e| e.frn == 24).unwrap();
+    let svg_e = session.entries.iter().find(|e| e.frn == 25).unwrap();
+
+    // Auto/Text preview reads AT MOST 64 KiB payload (plus tiny MFT record header).
+    let mut counting = CountingVolumeReader::new(SliceVolumeReader::new(&builder.volume, 512).unwrap());
+    let resp = run_preview_with_reader(&session, &mut counting, big_e, PreviewMode::Auto, false, &AtomicBool::new(false)).unwrap();
+    assert!(matches!(resp.payload, PreviewPayloadDto::Text { truncated: true, .. }));
+    assert_eq!(resp.bytes_read, 64 * 1024);
+    assert!(counting.bytes_read < 128 * 1024, "preview must never read full 1 MiB file, got {}", counting.bytes_read);
+
+    // Hex preview reads AT MOST 4 KiB payload.
+    let mut counting_hex = CountingVolumeReader::new(SliceVolumeReader::new(&builder.volume, 512).unwrap());
+    let resp_hex = run_preview_with_reader(&session, &mut counting_hex, big_e, PreviewMode::Hex, false, &AtomicBool::new(false)).unwrap();
+    assert!(matches!(resp_hex.payload, PreviewPayloadDto::Hex { truncated: true, .. }));
+    assert_eq!(resp_hex.bytes_read, 4 * 1024);
+    assert!(counting_hex.bytes_read < 32 * 1024);
+
+    // SVG preview performs ZERO disk reads.
+    let mut counting_svg = CountingVolumeReader::new(SliceVolumeReader::new(&builder.volume, 512).unwrap());
+    let resp_svg = run_preview_with_reader(&session, &mut counting_svg, svg_e, PreviewMode::Auto, false, &AtomicBool::new(false)).unwrap();
+    assert!(matches!(resp_svg.payload, PreviewPayloadDto::Blocked { .. }));
+    assert_eq!(counting_svg.bytes_read, 0);
+}
+
+#[test]
+fn export_tempdir_collision_same_volume_fat32_sparse_bad_sector_and_cancel() {
+    use super::export::{
+        preflight_export_with_identities, run_export_with_reader, ExportFilesRequest,
+        ExportPathMode, RecoveryOpPhase, EXPORT_FREE_SPACE_RESERVE_BYTES, FAT32_MAX_FILE_BYTES,
+    };
+    use super::win_volume::VolumeIdentityInfo;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dest_dir = tmp.path().join("recovered");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let existing = dest_dir.join("report.txt");
+    std::fs::write(&existing, b"EXISTING-USER-DATA").unwrap();
+
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+    builder.write_cluster(20, &vec![0x33u8; 4096]);
+    builder.write_cluster(21, &vec![0x77u8; 4096]);
+
+    // FRN 24: normal report.txt (collides with existing file).
+    let rec_txt = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(5, 5, "report.txt", 3, 0, 0, 10), build_resident_attr(ATTR_DATA, "", 0, b"NEW-DATA!!")], false);
+    // FRN 25: sparse 8 KiB file (leading 4 KiB hole + 4 KiB 0x33).
+    let rec_sparse = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "hole.bin", 3, 0, 0, 8192),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                ATTR_FLAG_SPARSE,
+                0,
+                1,
+                8192,
+                8192,
+                8192,
+                &[
+                    DataRun { lcn: None, cluster_count: 1 },
+                    DataRun { lcn: Some(20), cluster_count: 1 },
+                ],
+            ),
+        ],
+        false,
+    );
+    // FRN 26: 4 KiB non-resident file hitting a single bad sector.
+    let rec_bad = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "partial.bin", 3, 0, 0, 4096),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                0,
+                0,
+                0,
+                4096,
+                4096,
+                4096,
+                &[DataRun { lcn: Some(21), cluster_count: 1 }],
+            ),
+        ],
+        false,
+    );
+    builder.write_mft_record(24, &rec_txt);
+    builder.write_mft_record(25, &rec_sparse);
+    builder.write_mft_record(26, &rec_bad);
+
+    let mut scan_r = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut scan_r, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+
+    let src_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{SRC}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        ..Default::default()
+    };
+    let dst_diff_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{DST}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let dest_str = dest_dir.to_string_lossy().into_owned();
+
+    // 1. Same-volume guard blocks unless allow_same_volume = true (distinguishes resident vs non-resident).
+    let pre_same_res = preflight_export_with_identities(&session, &src_vol, &src_vol, &dest_str, &[24], None, None);
+    assert!(pre_same_res.is_same_volume && pre_same_res.all_resident && pre_same_res.requires_same_volume_confirm);
+    let pre_same_nr = preflight_export_with_identities(&session, &src_vol, &src_vol, &dest_str, &[24, 25], None, None);
+    assert!(pre_same_nr.is_same_volume && !pre_same_nr.all_resident);
+
+    let blocked_res = run_export_with_reader(
+        &session,
+        &mut scan_r,
+        &src_vol,
+        &src_vol,
+        &ExportFilesRequest {
+            target_dir: dest_str.clone(),
+            frns: vec![24],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        1,
+        &AtomicBool::new(false),
+        None,
+        None,
+        |_| {},
+    );
+    assert_eq!(blocked_res.phase, RecoveryOpPhase::Failed);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING-USER-DATA");
+
+    // 2. FAT32 >4 GiB preflight block.
+    let mut big_session = session.clone();
+    big_session.entries.push(super::ntfs::scanner::DeletedFileEntry {
+        frn: 99,
+        sequence_number: 1,
+        file_size: FAT32_MAX_FILE_BYTES + 1,
+        name: "iso.img".to_string(),
+        full_path: r"\iso.img".to_string(),
+        extension: "img".to_string(),
+        created_ms: None,
+        modified_ms: None,
+        is_resident: false,
+        is_sparse: false,
+        encoding: DataEncoding::Plain,
+        health: FileHealth::Good,
+        overlap_ratio: None,
+        fixup_degraded: false,
+        orphaned: false,
+        from_recycle_bin: false,
+        is_recycle_metadata: false,
+        is_system_meta: false,
+    });
+    let dst_fat32 = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{FAT}\".to_string()),
+        filesystem: Some("FAT32".to_string()),
+        free_bytes: Some(10 * 1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let pre_fat = preflight_export_with_identities(&big_session, &src_vol, &dst_fat32, &dest_str, &[99], None, None);
+    assert!(!pre_fat.can_proceed);
+    assert_eq!(pre_fat.fat32_oversized_items.len(), 1);
+
+    // 3. Insufficient free-space preflight block (logical sparse size + 64 MiB reserve).
+    let dst_tight = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{LOW}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(EXPORT_FREE_SPACE_RESERVE_BYTES + 4096), // less than 8192 + 64 MiB
+        ..Default::default()
+    };
+    let pre_low = preflight_export_with_identities(&session, &src_vol, &dst_tight, &dest_str, &[25], None, None);
+    assert!(!pre_low.can_proceed);
+
+    // 4. Actual export with bad sector, sparse hole, and duplicate collision rename.
+    let inner = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let mut fault_r = FaultInjectingReader::new(inner);
+    fault_r.inject_media_fault((21 * 4096)..(21 * 4096 + 512));
+
+    let res = run_export_with_reader(
+        &session,
+        &mut fault_r,
+        &src_vol,
+        &dst_diff_vol,
+        &ExportFilesRequest {
+            target_dir: dest_str.clone(),
+            frns: vec![24, 25, 26],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        2,
+        &AtomicBool::new(false),
+        None,
+        None,
+        |_| {},
+    );
+    assert_eq!(res.phase, RecoveryOpPhase::Completed);
+    assert_eq!(res.succeeded_count, 3);
+    assert_eq!(res.partial_count, 1);
+    assert_eq!(res.total_bad_bytes, 512);
+    // Original file untouched; recovered file saved with _1 suffix.
+    assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING-USER-DATA");
+    assert_eq!(std::fs::read(dest_dir.join("report_1.txt")).unwrap(), b"NEW-DATA!!");
+    // Sparse file exported with zero hole + intact data cluster.
+    let sparse_out = std::fs::read(dest_dir.join("hole.bin")).unwrap();
+    assert_eq!(sparse_out.len(), 8192);
+    assert!(sparse_out[..4096].iter().all(|&b| b == 0));
+    assert!(sparse_out[4096..].iter().all(|&b| b == 0x33));
+    // Partial bad-sector file preserved with 512B zeroed and rest intact.
+    let partial_out = std::fs::read(dest_dir.join("partial.bin")).unwrap();
+    assert_eq!(partial_out.len(), 4096);
+    assert!(partial_out[..512].iter().all(|&b| b == 0));
+    assert!(partial_out[512..].iter().all(|&b| b == 0x77));
+
+    // 5. Same-volume export succeeds when allow_same_volume = true (creates report_2.txt).
+    let res_same_ok = run_export_with_reader(
+        &session,
+        &mut scan_r,
+        &src_vol,
+        &src_vol,
+        &ExportFilesRequest {
+            target_dir: dest_str.clone(),
+            frns: vec![24],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: true,
+        },
+        3,
+        &AtomicBool::new(false),
+        None,
+        None,
+        |_| {},
+    );
+    assert_eq!(res_same_ok.phase, RecoveryOpPhase::Completed);
+    assert_eq!(std::fs::read(dest_dir.join("report_2.txt")).unwrap(), b"NEW-DATA!!");
+
+    // 6. Cancelled export stops cleanly and creates zero leftover files.
+    let cancel_dir = tmp.path().join("cancelled");
+    std::fs::create_dir_all(&cancel_dir).unwrap();
+    let cancel_flag = AtomicBool::new(true);
+    let res_cancel = run_export_with_reader(
+        &session,
+        &mut scan_r,
+        &src_vol,
+        &dst_diff_vol,
+        &ExportFilesRequest {
+            target_dir: cancel_dir.to_string_lossy().into_owned(),
+            frns: vec![24, 25],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        4,
+        &cancel_flag,
+        None,
+        None,
+        |_| {},
+    );
+    assert!(res_cancel.cancelled);
+    assert_eq!(res_cancel.succeeded_count, 0);
+    assert_eq!(std::fs::read_dir(&cancel_dir).unwrap().count(), 0);
+}

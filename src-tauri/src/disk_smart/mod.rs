@@ -2,7 +2,7 @@ pub mod parser;
 pub mod partition;
 pub mod surface_scan;
 #[cfg(windows)]
-mod win_ioctl;
+pub(crate) mod win_ioctl;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

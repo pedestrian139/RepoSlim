@@ -54,11 +54,16 @@ pub fn run() {
         .manage(space_analyzer::SpaceAnalyzerState::default())
         .manage(duplicate_finder::DuplicateScanState::default())
         .manage(disk_smart::surface_scan::SurfaceScanState::default())
+        .manage(recovery::RecoveryState::default())
         .manage(shredder::ShredderState::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window
                     .state::<disk_smart::surface_scan::SurfaceScanState>()
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                window
+                    .state::<recovery::RecoveryState>()
                     .cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 window
@@ -117,6 +122,14 @@ pub fn run() {
             disk_smart::scan_disk_smart_health,
             disk_smart::surface_scan::start_disk_surface_scan,
             disk_smart::surface_scan::cancel_disk_surface_scan,
+            recovery::list_recovery_volumes,
+            recovery::start_recovery_scan,
+            recovery::cancel_recovery_scan,
+            recovery::clear_recovery_session,
+            recovery::query_recovery_entries,
+            recovery::preview_recovery_file,
+            recovery::preflight_recovery_export,
+            recovery::export_recovery_files,
             shredder::preflight_shred_files,
             shredder::start_shred_files,
             shredder::preflight_free_space_wipe,

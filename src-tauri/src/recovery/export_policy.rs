@@ -1,5 +1,7 @@
 //! Pure cross-platform export path sanitization and strict preview whitelist decoding.
 
+use serde::{Deserialize, Serialize};
+
 use crate::rules::strip_verbatim_prefix_str;
 
 pub const MAX_EXPORT_SEGMENT_UTF16_UNITS: usize = 200;
@@ -178,7 +180,8 @@ pub fn sanitize_relative_export_path(raw: &str) -> Vec<String> {
 }
 
 /// Requested preview representation mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PreviewMode {
     Auto,
     Text,
@@ -215,13 +218,19 @@ pub fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn has_blocked_extension(file_name: &str) -> Option<&'static str> {
+/// Returns the blocked extension name if `file_name` is an active/scriptable/PDF format
+/// that must never be previewed in WebView2.
+pub fn is_blocked_preview_extension(file_name: &str) -> Option<&'static str> {
     let trimmed = file_name.trim_end_matches(['.', ' ']);
     let (_, ext) = trimmed.rsplit_once('.')?;
     BLOCKED_PREVIEW_EXTENSIONS
         .iter()
         .copied()
         .find(|b| ext.eq_ignore_ascii_case(b))
+}
+
+fn has_blocked_extension(file_name: &str) -> Option<&'static str> {
+    is_blocked_preview_extension(file_name)
 }
 
 fn decode_prefix_for_sniff(data: &[u8]) -> String {
