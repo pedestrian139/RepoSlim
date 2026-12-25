@@ -187,20 +187,24 @@ pub fn now_unix_ms_i64() -> i64 {
 /// whitespace (critical on Windows where `normalize_windows_long_path_str` calls `trim()`
 /// and Win32 APIs silently remap `report.txt ` to `report.txt` unless `\\?\`-prefixed).
 fn to_exact_fs_path(raw: &str) -> PathBuf {
-    let mut fs_path = to_fs_path(Path::new(raw));
+    #[cfg(not(windows))]
+    {
+        to_fs_path(Path::new(raw))
+    }
     #[cfg(windows)]
     {
+        let fs_path = to_fs_path(Path::new(raw));
         let trailing_ws_len = raw.len() - raw.trim_end().len();
         if trailing_ws_len > 0 {
             let suffix = &raw[raw.len() - trailing_ws_len..];
             if let Some(s) = fs_path.to_str() {
                 if !s.ends_with(suffix) {
-                    fs_path = PathBuf::from(format!("{s}{suffix}"));
+                    return PathBuf::from(format!("{s}{suffix}"));
                 }
             }
         }
+        fs_path
     }
-    fs_path
 }
 
 fn dedup_raw_paths(raw_paths: &[String]) -> Vec<&str> {
