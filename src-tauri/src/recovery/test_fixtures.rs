@@ -3223,3 +3223,520 @@ fn remote_worker_proxy_access_denied_and_broken_pipe_handling() {
     // Sanity check VolumeReader trait object compatibility with broken client.
     let _ = <RemoteVolumeReader<'_, DuplexHalf> as VolumeReader>::sector_size;
 }
+
+#[test]
+fn exfat_large_file_exceeding_65536_clusters_streams_intact_tail() {
+    use super::exfat::scanner::{extract_exfat_file_to_writer_with_options, scan_exfat_volume};
+
+    // 512 B/sector, 512 B/cluster, 65_600 clusters (~33.9 MiB).
+    let mut b = ExfatImageBuilder::new(9, 0, 65_600);
+    let tail_sentinel = b"PAST-65536-TAIL!";
+
+    // 1. NoFatChain=1 file: 65_540 clusters (4..=65_543).
+    let nfc_clusters = 65_540u32;
+    let nfc_size = u64::from(nfc_clusters) * 512;
+    b.write_cluster(4 + nfc_clusters - 1, tail_sentinel);
+
+    // 2. NoFatChain=0 FAT-chained file: 65_538 clusters (4..=65_541) reusing the same payload region
+    //    for compact RAM while exercising multi-batch FAT chain walking past 65_536 clusters.
+    let fat_clusters = 65_538u32;
+    let fat_size = u64::from(fat_clusters) * 512;
+    let fat_tail_sentinel = b"FAT-CHAIN-TAIL!!";
+    b.write_cluster(4 + fat_clusters - 1, fat_tail_sentinel);
+    for c in 4..(4 + fat_clusters - 1) {
+        b.set_fat(c, c + 1);
+    }
+    b.set_fat(4 + fat_clusters - 1, 0xFFFF_FFFF);
+
+    let mut root_entries = Vec::new();
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "huge_nfc.bin",
+        0x20,
+        true,
+        4,
+        nfc_size,
+        nfc_size,
+        0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "huge_fat.bin",
+        0x20,
+        false,
+        4,
+        fat_size,
+        fat_size,
+        0,
+    ));
+    b.write_dir_entries(2, &root_entries);
+
+    let mut reader = SliceVolumeReader::new(&b.volume, 512).unwrap();
+    let session =
+        scan_exfat_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    // Streaming sink that retains only the last 512 bytes to keep test memory tiny.
+    struct TailCapture(Vec<u8>);
+    impl std::io::Write for TailCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            if self.0.len() > 512 {
+                let drop_n = self.0.len() - 512;
+                self.0.drain(..drop_n);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let nfc_entry = session.entries.iter().find(|e| e.name == "huge_nfc.bin").unwrap();
+    assert_eq!(nfc_entry.health, FileHealth::Good);
+    let mut nfc_sink = TailCapture(Vec::new());
+    let nfc_rep = extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        nfc_entry,
+        &mut nfc_sink,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(nfc_rep.bytes_written, nfc_size);
+    assert_eq!(nfc_rep.bad_bytes, 0);
+    assert_eq!(&nfc_sink.0[..tail_sentinel.len()], tail_sentinel);
+
+    let fat_entry = session.entries.iter().find(|e| e.name == "huge_fat.bin").unwrap();
+    assert_eq!(fat_entry.health, FileHealth::Good);
+    assert!(!fat_entry.fragmentation_uncertain);
+    let mut fat_sink = TailCapture(Vec::new());
+    let fat_rep = extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        fat_entry,
+        &mut fat_sink,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fat_rep.bytes_written, fat_size);
+    assert_eq!(fat_rep.bad_bytes, 0);
+    assert_eq!(&fat_sink.0[..fat_tail_sentinel.len()], fat_tail_sentinel);
+}
+
+#[test]
+fn exfat_truncated_chain_and_oob_clusters_report_partial_bad_bytes() {
+    use super::exfat::scanner::{extract_exfat_file_to_writer_with_options, scan_exfat_volume};
+    use super::export::{
+        run_export_with_reader, ExportFilesRequest, ExportPathMode, RecoveryOpPhase,
+    };
+    use super::win_volume::VolumeIdentityInfo;
+
+    let mut b = ExfatImageBuilder::new(9, 3, 24); // 4 KiB clusters, max valid cluster = 25
+    b.write_bitmap_cluster(3, &[2, 3]);
+
+    // (a) Premature EOC after 2 clusters (8192 bytes) with valid_len = 16384, data_len = 20480.
+    b.write_cluster(4, &vec![0xAA; 4096]);
+    b.write_cluster(5, &vec![0xBB; 4096]);
+    b.set_fat(4, 5);
+    b.set_fat(5, 0xFFFF_FFFF);
+
+    // (b) Contiguous NoFatChain=1 file starting at cluster 24 (only 2 clusters remain: 24, 25),
+    //     valid_len = 16384 (4 clusters), data_len = 20480 -> missing valid = 8192 bytes.
+    b.write_cluster(24, &vec![0xCC; 4096]);
+    b.write_cluster(25, &vec![0xDD; 4096]);
+
+    // (c) Invalid first_cluster = 0 with valid_len = 4096.
+    let mut root_entries = vec![ExfatImageBuilder::make_bitmap_entry(3, 3)];
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "trunc_chain.bin",
+        0x20,
+        false,
+        4,
+        16_384,
+        20_480,
+        0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "oob_nfc.bin",
+        0x20,
+        true,
+        24,
+        16_384,
+        20_480,
+        0,
+    ));
+    root_entries.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        "bad_first.bin",
+        0x20,
+        true,
+        0,
+        4_096,
+        4_096,
+        0,
+    ));
+    b.write_dir_entries(2, &root_entries);
+
+    let mut reader = SliceVolumeReader::new(&b.volume, 512).unwrap();
+    let session =
+        scan_exfat_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    // (a) premature EOC
+    let trunc_e = session.entries.iter().find(|e| e.name == "trunc_chain.bin").unwrap();
+    assert_ne!(trunc_e.health, FileHealth::Good);
+    let mut trunc_out = Vec::new();
+    let trunc_rep = extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        trunc_e,
+        &mut trunc_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(trunc_rep.bytes_written, 20_480);
+    assert_eq!(trunc_rep.bad_bytes, 8_192);
+    assert!(trunc_out[8_192..].iter().all(|&x| x == 0));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{EXFAT_TRUNC_SRC}\".to_string()),
+        filesystem: Some("exFAT".to_string()),
+        ..Default::default()
+    };
+    let dst_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{EXFAT_TRUNC_DST}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let exp = run_export_with_reader(
+        &session,
+        &mut reader,
+        &src_vol,
+        &dst_vol,
+        &ExportFilesRequest {
+            target_dir: tmp.path().to_string_lossy().into_owned(),
+            frns: vec![trunc_e.frn],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        1,
+        &AtomicBool::new(false),
+        None,
+        None,
+        |_| {},
+    );
+    assert_eq!(exp.phase, RecoveryOpPhase::Completed);
+    assert_eq!(exp.partial_count, 1);
+    assert_eq!(exp.exported_items[0].partial_bad_bytes, 8_192);
+
+    // (b) OOB contiguous
+    let oob_e = session.entries.iter().find(|e| e.name == "oob_nfc.bin").unwrap();
+    assert_ne!(oob_e.health, FileHealth::Good);
+    let mut oob_out = Vec::new();
+    let oob_rep = extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        oob_e,
+        &mut oob_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(oob_rep.bytes_written, 20_480);
+    assert_eq!(oob_rep.bad_bytes, 8_192);
+
+    // (c) invalid first_cluster
+    let bad_e = session.entries.iter().find(|e| e.name == "bad_first.bin").unwrap();
+    assert_eq!(bad_e.health, FileHealth::Overwritten);
+    let mut bad_out = Vec::new();
+    let bad_rep = extract_exfat_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        bad_e,
+        &mut bad_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(bad_rep.bytes_written, 4_096);
+    assert_eq!(bad_rep.bad_bytes, 4_096);
+}
+
+#[test]
+fn ntfs_corrupt_data_runlist_and_missing_data_never_good_or_fake_success() {
+    use super::export::{run_export_with_reader, ExportFilesRequest, ExportPathMode};
+    use super::win_volume::VolumeIdentityInfo;
+
+    let mut b = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 10 }]);
+    b.write_bitmap_record(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    // Build a non-resident $DATA attribute with a truncated/malformed runlist:
+    // header 0x44 expects 4+4=8 bytes, but only 2 bytes remain.
+    let run_off = 64usize;
+    let total_len = 72usize;
+    let mut corrupt_data = vec![0u8; total_len];
+    corrupt_data[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+    corrupt_data[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    corrupt_data[8] = 1; // non-resident
+    corrupt_data[24..32].copy_from_slice(&1u64.to_le_bytes()); // highest_vcn
+    corrupt_data[32..34].copy_from_slice(&(run_off as u16).to_le_bytes());
+    corrupt_data[40..48].copy_from_slice(&8192u64.to_le_bytes());
+    corrupt_data[48..56].copy_from_slice(&8192u64.to_le_bytes());
+    corrupt_data[56..64].copy_from_slice(&8192u64.to_le_bytes());
+    corrupt_data[run_off] = 0x44;
+    corrupt_data[run_off + 1] = 0x01;
+    corrupt_data[run_off + 2] = 0x00;
+
+    // FRN 25: deleted file with non-zero $FILE_NAME + corrupt $DATA runlist.
+    let rec_corrupt = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(FT_STD_CREATED, FT_STD_MODIFIED, 0x20),
+            build_file_name(5, 5, "corrupt_runlist.bin", 3, FT_STD_CREATED, FT_STD_MODIFIED, 8192),
+            corrupt_data,
+        ],
+        false,
+    );
+    b.write_mft_record(25, &rec_corrupt);
+
+    // FRN 26: deleted file with non-zero $FILE_NAME and NO $DATA attribute at all.
+    let rec_missing = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(FT_STD_CREATED, FT_STD_MODIFIED, 0x20),
+            build_file_name(5, 5, "missing_data.bin", 3, FT_STD_CREATED, FT_STD_MODIFIED, 4096),
+        ],
+        false,
+    );
+    b.write_mft_record(26, &rec_missing);
+
+    // FRN 27: genuine 0-byte deleted file (no $DATA, real_size == 0).
+    let rec_empty = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(FT_STD_CREATED, FT_STD_MODIFIED, 0x20),
+            build_file_name(5, 5, "true_empty.txt", 3, FT_STD_CREATED, FT_STD_MODIFIED, 0),
+        ],
+        false,
+    );
+    b.write_mft_record(27, &rec_empty);
+
+    let mut reader = SliceVolumeReader::new(&b.volume, 512).unwrap();
+    let session =
+        scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{NTFS_MISS_SRC}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        ..Default::default()
+    };
+    let dst_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{NTFS_MISS_DST}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+
+    for name in ["corrupt_runlist.bin", "missing_data.bin"] {
+        let entry = session.entries.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(entry.health, FileHealth::Overwritten);
+        assert_ne!(entry.health, FileHealth::Good);
+        let err = extract_file_to_writer(
+            &session,
+            &mut reader,
+            entry,
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err, ExtractError::MissingDataMapping);
+
+        let exp = run_export_with_reader(
+            &session,
+            &mut reader,
+            &src_vol,
+            &dst_vol,
+            &ExportFilesRequest {
+                target_dir: tmp.path().to_string_lossy().into_owned(),
+                frns: vec![entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        );
+        assert_eq!(exp.succeeded_count, 0);
+        assert_eq!(exp.failed_count, 1);
+        assert!(!tmp.path().join(name).exists());
+    }
+
+    let empty_entry = session.entries.iter().find(|e| e.name == "true_empty.txt").unwrap();
+    assert_eq!(empty_entry.health, FileHealth::Good);
+    let mut empty_out = Vec::new();
+    let rep = extract_file_to_writer(
+        &session,
+        &mut reader,
+        empty_entry,
+        &mut empty_out,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(rep.bytes_written, 0);
+    assert!(empty_out.is_empty());
+}
+
+#[test]
+fn data_run_cursor_matches_linear_lookup_across_sparse_and_fragmented_runs() {
+    use super::ntfs::mft::{map_runs_offset, DataRunCursor};
+
+    let runs = vec![
+        DataRun { lcn: Some(10), cluster_count: 3 },
+        DataRun { lcn: None, cluster_count: 2 },
+        DataRun { lcn: Some(40), cluster_count: 5 },
+        DataRun { lcn: None, cluster_count: 1 },
+        DataRun { lcn: Some(100), cluster_count: 4 },
+    ];
+    let bpc = 4096u32;
+    let total_bytes = 15u64 * u64::from(bpc);
+    let mut cursor = DataRunCursor::new(&runs);
+
+    let mut off = 0u64;
+    while off <= total_bytes + 4096 {
+        assert_eq!(
+            cursor.map_offset(bpc, off),
+            map_runs_offset(&runs, bpc, off),
+            "mismatch at offset {off}"
+        );
+        off += 2048;
+    }
+
+    // Slice windows spanning sparse/allocated boundaries.
+    let mut win_cursor = DataRunCursor::new(&runs);
+    let mut out = Vec::new();
+    win_cursor.slice_vcn_window(0, 4, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            DataRun { lcn: Some(10), cluster_count: 3 },
+            DataRun { lcn: None, cluster_count: 1 },
+        ]
+    );
+    win_cursor.slice_vcn_window(4, 4, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            DataRun { lcn: None, cluster_count: 1 },
+            DataRun { lcn: Some(40), cluster_count: 3 },
+        ]
+    );
+    win_cursor.slice_vcn_window(10, 10, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            DataRun { lcn: None, cluster_count: 1 },
+            DataRun { lcn: Some(100), cluster_count: 4 },
+        ]
+    );
+}
+
+#[test]
+fn recovery_query_cache_paginates_consistently_and_invalidates_on_filter_change() {
+    use super::ntfs::scanner::{
+        query_entries_with_cache, DeletedFileEntry, RecoveryQueryCache, RecoverySortField,
+        RecoverySortOrder,
+    };
+
+    let make = |frn: u64, name: &str, ext: &str, size: u64| DeletedFileEntry {
+        frn,
+        sequence_number: 1,
+        file_size: size,
+        name: name.to_string(),
+        full_path: format!(r"\{name}"),
+        extension: ext.to_string(),
+        created_ms: None,
+        modified_ms: Some(frn as i64 * 100),
+        is_resident: false,
+        is_sparse: false,
+        encoding: DataEncoding::Plain,
+        health: FileHealth::Good,
+        overlap_ratio: None,
+        fixup_degraded: false,
+        orphaned: false,
+        from_recycle_bin: false,
+        is_recycle_metadata: false,
+        is_system_meta: false,
+        fragmentation_uncertain: false,
+    };
+
+    let entries = vec![
+        make(30, "beta.txt", "txt", 300),
+        make(10, "Alpha.log", "log", 100),
+        make(20, "alpha.log", "log", 200),
+        make(40, "gamma.txt", "txt", 400),
+    ];
+    let cache = RecoveryQueryCache::default();
+
+    let mut q = RecoveryQuery {
+        sort_by: RecoverySortField::Name,
+        sort_order: RecoverySortOrder::Asc,
+        limit: 2,
+        offset: 0,
+        ..Default::default()
+    };
+    let p0 = query_entries_with_cache(&entries, &cache, &q);
+    assert_eq!(p0.total_matched, 4);
+    assert_eq!(
+        p0.items.iter().map(|e| e.frn).collect::<Vec<_>>(),
+        vec![10, 20]
+    );
+
+    // Offset-only change reuses cache and preserves FRN secondary sort order.
+    q.offset = 2;
+    let p1 = query_entries_with_cache(&entries, &cache, &q);
+    assert_eq!(
+        p1.items.iter().map(|e| e.frn).collect::<Vec<_>>(),
+        vec![30, 40]
+    );
+
+    // Filter change invalidates cache.
+    q.offset = 0;
+    q.extensions = Some(vec!["TXT".to_string()]);
+    q.sort_by = RecoverySortField::Size;
+    q.sort_order = RecoverySortOrder::Desc;
+    let p2 = query_entries_with_cache(&entries, &cache, &q);
+    assert_eq!(p2.total_matched, 2);
+    assert_eq!(
+        p2.items.iter().map(|e| e.frn).collect::<Vec<_>>(),
+        vec![40, 30]
+    );
+}

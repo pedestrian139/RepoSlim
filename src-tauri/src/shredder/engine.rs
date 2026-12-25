@@ -183,14 +183,41 @@ pub fn now_unix_ms_i64() -> i64 {
     i64::try_from(now_unix_ms()).unwrap_or(i64::MAX)
 }
 
+/// Converts a user-selected path into an OS filesystem path WITHOUT stripping trailing
+/// whitespace (critical on Windows where `normalize_windows_long_path_str` calls `trim()`
+/// and Win32 APIs silently remap `report.txt ` to `report.txt` unless `\\?\`-prefixed).
+fn to_exact_fs_path(raw: &str) -> PathBuf {
+    let mut fs_path = to_fs_path(Path::new(raw));
+    #[cfg(windows)]
+    {
+        let trailing_ws_len = raw.len() - raw.trim_end().len();
+        if trailing_ws_len > 0 {
+            let suffix = &raw[raw.len() - trailing_ws_len..];
+            if let Some(s) = fs_path.to_str() {
+                if !s.ends_with(suffix) {
+                    fs_path = PathBuf::from(format!("{s}{suffix}"));
+                }
+            }
+        }
+    }
+    fs_path
+}
+
 fn dedup_raw_paths(raw_paths: &[String]) -> Vec<&str> {
+    dedup_raw_paths_with_mode(raw_paths, cfg!(windows))
+}
+
+fn dedup_raw_paths_with_mode(raw_paths: &[String], windows_semantics: bool) -> Vec<&str> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
-        let trimmed = raw.trim();
-        let key = super::policy::normalize_slashes_for_compare(trimmed);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let key = super::policy::dedup_key_for_path_with_mode(raw, windows_semantics);
         if seen.insert(key) {
-            out.push(trimmed);
+            // Preserve the exact selected path (including trailing spaces); never trim().
+            out.push(raw.as_str());
         }
     }
     out
@@ -252,7 +279,7 @@ pub fn preflight_shred_files_core(
             continue;
         }
 
-        let fs_path = to_fs_path(Path::new(trimmed));
+        let fs_path = to_exact_fs_path(trimmed);
         match has_reparse_ancestor(&fs_path) {
             Ok(true) => {
                 blocked_count += 1;
@@ -423,8 +450,7 @@ fn is_path_on_system_drive(raw: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let trimmed = raw.trim();
-        trimmed.starts_with('/') && !trimmed.starts_with("/Volumes/")
+        raw.starts_with('/') && !raw.starts_with("/Volumes/")
     }
 }
 
@@ -594,7 +620,7 @@ where
     // Rough estimate of total overwrite bytes across requested paths (best-effort, non-fatal).
     let mut estimated_total_bytes = 0u64;
     for trimmed in &deduped {
-        if let Ok(info) = inspect_file_handle_attrs(&to_fs_path(Path::new(trimmed))) {
+        if let Ok(info) = inspect_file_handle_attrs(&to_exact_fs_path(trimmed)) {
             if info.check_blocking_reason().is_none() {
                 estimated_total_bytes = estimated_total_bytes
                     .saturating_add(info.size_bytes.saturating_mul(total_passes as u64));
@@ -650,7 +676,7 @@ where
             continue;
         }
 
-        let fs_path = to_fs_path(Path::new(trimmed));
+        let fs_path = to_exact_fs_path(trimmed);
         match has_reparse_ancestor(&fs_path) {
             Ok(true) => {
                 failed_count += 1;
@@ -1348,4 +1374,55 @@ pub fn collect_all_leftover_parent_dirs(app_data_dir: Option<&Path>) -> Vec<Path
         dirs.push(tmp);
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_preserves_trailing_space_paths_without_mutating() {
+        let input = vec![
+            "/tmp/report.txt ".to_string(),
+            "/tmp/report.txt".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+        ];
+        for win in [false, true] {
+            let out = dedup_raw_paths_with_mode(&input, win);
+            assert_eq!(out, vec!["/tmp/report.txt ", "/tmp/report.txt"]);
+        }
+    }
+
+    #[test]
+    fn dedup_unix_mode_preserves_case_and_backslashes() {
+        let unix_input = vec![
+            "/tmp/Sample.bin".to_string(),
+            "/tmp/sample.bin".to_string(),
+            r"/tmp/a\b.txt".to_string(),
+            "/tmp/a/b.txt".to_string(),
+        ];
+        let unix_out = dedup_raw_paths_with_mode(&unix_input, false);
+        assert_eq!(unix_out.len(), 4);
+
+        let win_input = vec![
+            r"D:\Dir\Sample.bin".to_string(),
+            "d:/dir/sample.bin".to_string(),
+            r"\\?\D:\Dir\Sample.bin".to_string(),
+        ];
+        let win_out = dedup_raw_paths_with_mode(&win_input, true);
+        assert_eq!(win_out, vec![r"D:\Dir\Sample.bin"]);
+    }
+
+    #[test]
+    fn preflight_does_not_rewrite_trailing_space_path_to_sibling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sibling = tmp.path().join("report.txt");
+        fs::write(&sibling, b"do-not-match").unwrap();
+        let trailing = format!("{} ", sibling.to_string_lossy());
+        let res = preflight_shred_files_core(std::slice::from_ref(&trailing), None);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].path, trailing);
+        assert!(!res.items[0].allowed);
+    }
 }

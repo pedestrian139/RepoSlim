@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use super::bpb::{BpbError, NtfsBpb};
 use super::lznt1::{decompress_lznt1_unit, validate_compression_unit, Lznt1Error};
 use super::mft::{
-    parse_mft_record_raw, read_runs_into_vec, resolve_complete_record, DataRun, MftParseError,
-    MftTable, ResolvedData, FIRST_USER_MFT_RECORD, MFT_RECORD_BITMAP, MFT_RECORD_ROOT_DIR,
+    parse_mft_record_raw, read_runs_into_vec, resolve_complete_record, DataRun, DataRunCursor,
+    MftParseError, MftTable, ResolvedData, FIRST_USER_MFT_RECORD, MFT_RECORD_BITMAP,
+    MFT_RECORD_ROOT_DIR,
 };
 use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, VolumeReader};
 use crate::recovery::recycle_bin::{
@@ -192,6 +194,51 @@ pub struct NtfsScanStats {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryCacheKey {
+    entries_len: usize,
+    keyword_lower: Option<String>,
+    extensions: Option<Vec<String>>,
+    health_mask: Option<u8>,
+    hide_system_meta: bool,
+    hide_recycle_metadata: bool,
+    hide_suspected_trimmed: bool,
+    orphaned_only: bool,
+    recycle_bin_only: bool,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    sort_by: RecoverySortField,
+    sort_order: RecoverySortOrder,
+}
+
+#[derive(Debug, Clone)]
+struct CachedQuery {
+    key: QueryCacheKey,
+    sorted_indices: Vec<usize>,
+}
+
+/// Lightweight single-slot query cache + lazily initialized lowercase filename sort keys.
+/// Cloning yields an empty cache so minimal per-FRN sessions stay tiny.
+#[derive(Default)]
+pub struct RecoveryQueryCache {
+    name_lower: OnceLock<Vec<String>>,
+    last_query: Mutex<Option<CachedQuery>>,
+}
+
+impl fmt::Debug for RecoveryQueryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryQueryCache")
+            .field("has_name_keys", &self.name_lower.get().is_some())
+            .finish()
+    }
+}
+
+impl Clone for RecoveryQueryCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Completed NTFS scan session.
 ///
 /// Patch #2 invariant: holds NO `$Bitmap` buffer (ephemeral bitmap is dropped inside
@@ -203,6 +250,7 @@ pub struct NtfsScanSession {
     pub mft_real_size: u64,
     pub entries: Vec<DeletedFileEntry>,
     pub stats: NtfsScanStats,
+    pub query_cache: RecoveryQueryCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +355,7 @@ pub enum ExtractError {
         actual_seq: u16,
         now_in_use: bool,
     },
+    MissingDataMapping,
     UnsupportedEncoding(DataEncoding),
     Cancelled,
     Disconnected(String),
@@ -326,6 +375,9 @@ impl fmt::Display for ExtractError {
                 f,
                 "MFT 记录 {frn} 已被复用（预期序列号 {expected_seq}，实际 {actual_seq}，在用={now_in_use}），已拒绝导出防串台"
             ),
+            Self::MissingDataMapping => {
+                write!(f, "MFT 记录缺少有效的 $DATA 数据映射或 Runlist 已损坏，无法恢复文件内容")
+            }
             Self::UnsupportedEncoding(enc) => write!(f, "暂不支持直接导出该编码格式：{enc:?}"),
             Self::Cancelled => write!(f, "用户已取消导出"),
             Self::Disconnected(msg) => write!(f, "导出期间设备断开：{msg}"),
@@ -611,7 +663,7 @@ fn load_volume_bitmap_from_mft(
                 Err(_) => (None, false),
             }
         }
-        ResolvedData::Empty => (None, false),
+        ResolvedData::Empty | ResolvedData::MissingMapping => (None, false),
     }
 }
 
@@ -711,12 +763,14 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
         ..Default::default()
     };
 
-    // Ephemeral bitmap: dropped explicitly before building NtfsScanSession.
-    let (bitmap, too_large) = if let Some(ref ext_bm) = opts.external_bitmap {
-        (Some(ext_bm.clone()), false)
+    // Ephemeral bitmap: borrow external bitmap directly (avoid cloning up to 128 MiB)
+    // and only own a local bitmap loaded from $MFT when none was provided.
+    let (owned_bitmap, too_large) = if opts.external_bitmap.is_some() {
+        (None, false)
     } else {
         load_volume_bitmap_from_mft(&mft, reader, &bpb)
     };
+    let bitmap: Option<&VolumeBitmapView> = opts.external_bitmap.as_ref().or(owned_bitmap.as_ref());
     stats.bitmap_used = bitmap.is_some();
     stats.bitmap_skipped_too_large = too_large;
 
@@ -758,7 +812,7 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 data
             }
             Err(ReadFault::Disconnected { message }) => {
-                drop(bitmap);
+                drop(owned_bitmap);
                 return Err(ScanError::Disconnected(message));
             }
             Err(ReadFault::Cancelled) => {
@@ -769,7 +823,7 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 stats.skipped_bad_chunks = stats.skipped_bad_chunks.saturating_add(1);
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors >= opts.max_consecutive_errors {
-                    drop(bitmap);
+                    drop(owned_bitmap);
                     return Err(ScanError::AbortedTooManyErrors(consecutive_errors));
                 }
                 frn += count;
@@ -823,7 +877,7 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
             let resolved = match resolve_complete_record(&mft, reader, &bpb, base) {
                 Ok(r) => r,
                 Err(MftParseError::ReadFailed(ReadFault::Disconnected { message })) => {
-                    drop(bitmap);
+                    drop(owned_bitmap);
                     return Err(ScanError::Disconnected(message));
                 }
                 Err(MftParseError::ReadFailed(ReadFault::Cancelled)) => {
@@ -869,8 +923,9 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
 
             let (overlap_ratio, mut health) = match &resolved.data {
                 ResolvedData::Empty | ResolvedData::Resident(_) => (None, FileHealth::Good),
+                ResolvedData::MissingMapping => (None, FileHealth::Overwritten),
                 ResolvedData::NonResident { runs, .. } => {
-                    let ratio = bitmap.as_ref().and_then(|bm| bm.overlap_ratio(runs));
+                    let ratio = bitmap.and_then(|bm| bm.overlap_ratio(runs));
                     let h = match ratio {
                         Some(r) if r <= 0.0 => FileHealth::Good,
                         Some(r) if r < 0.8 => FileHealth::Partial,
@@ -954,7 +1009,7 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
     }
 
     // Patch #2: explicitly drop ephemeral $Bitmap BEFORE building/returning NtfsScanSession.
-    drop(bitmap);
+    drop(owned_bitmap);
 
     // Patch #4: pair $I/$R for BOTH deleted directories (override applies to all descendants)
     // and deleted individual files, strictly scoped to (parent_frn, parent_seq, key).
@@ -1022,98 +1077,174 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
         mft_real_size: mft.real_size(),
         entries,
         stats,
+        query_cache: RecoveryQueryCache::default(),
     })
 }
 
-pub(crate) fn query_entries_slice(
+fn health_bit(h: FileHealth) -> u8 {
+    match h {
+        FileHealth::Good => 1 << 0,
+        FileHealth::Partial => 1 << 1,
+        FileHealth::Overwritten => 1 << 2,
+        FileHealth::SuspectedTrimmed => 1 << 3,
+        FileHealth::Degraded => 1 << 4,
+    }
+}
+
+pub(crate) fn query_entries_with_cache(
     entries: &[DeletedFileEntry],
+    cache: &RecoveryQueryCache,
     query: &RecoveryQuery,
 ) -> RecoveryPage {
-    let keyword = query
+    let keyword_lower = query
         .keyword
         .as_deref()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    let ext_set: Option<HashSet<String>> = query.extensions.as_ref().map(|list| {
-        list.iter()
+    let mut normalized_exts: Option<Vec<String>> = query.extensions.as_ref().map(|list| {
+        let mut exts: Vec<String> = list
+            .iter()
             .map(|s| s.trim().trim_start_matches('.').to_lowercase())
             .filter(|s| !s.is_empty())
-            .collect()
+            .collect();
+        exts.sort_unstable();
+        exts.dedup();
+        exts
+    });
+    if normalized_exts.as_ref().is_some_and(Vec::is_empty) {
+        normalized_exts = None;
+    }
+    let health_mask: Option<u8> = query.health_filter.as_ref().and_then(|list| {
+        if list.is_empty() {
+            None
+        } else {
+            Some(list.iter().fold(0u8, |acc, &h| acc | health_bit(h)))
+        }
     });
 
-    let mut matched: Vec<&DeletedFileEntry> = entries
-        .iter()
-        .filter(|e| {
-            if query.hide_system_meta && e.is_system_meta {
-                return false;
-            }
-            if query.hide_recycle_metadata && e.is_recycle_metadata {
-                return false;
-            }
-            if query.hide_suspected_trimmed && e.health == FileHealth::SuspectedTrimmed {
-                return false;
-            }
-            if query.orphaned_only && !e.orphaned {
-                return false;
-            }
-            if query.recycle_bin_only && !e.from_recycle_bin {
-                return false;
-            }
-            if let Some(min_sz) = query.min_size {
-                if e.file_size < min_sz {
-                    return false;
-                }
-            }
-            if let Some(max_sz) = query.max_size {
-                if e.file_size > max_sz {
-                    return false;
-                }
-            }
-            if let Some(ref exts) = ext_set {
-                if !exts.is_empty() && !exts.contains(&e.extension) {
-                    return false;
-                }
-            }
-            if let Some(ref healths) = query.health_filter {
-                if !healths.is_empty() && !healths.contains(&e.health) {
-                    return false;
-                }
-            }
-            if let Some(ref kw) = keyword {
-                if !e.name.to_lowercase().contains(kw)
-                    && !e.full_path.to_lowercase().contains(kw)
-                {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let key = QueryCacheKey {
+        entries_len: entries.len(),
+        keyword_lower: keyword_lower.clone(),
+        extensions: normalized_exts.clone(),
+        health_mask,
+        hide_system_meta: query.hide_system_meta,
+        hide_recycle_metadata: query.hide_recycle_metadata,
+        hide_suspected_trimmed: query.hide_suspected_trimmed,
+        orphaned_only: query.orphaned_only,
+        recycle_bin_only: query.recycle_bin_only,
+        min_size: query.min_size,
+        max_size: query.max_size,
+        sort_by: query.sort_by,
+        sort_order: query.sort_order,
+    };
 
-    matched.sort_by(|a, b| {
-        let ord = match query.sort_by {
-            RecoverySortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            RecoverySortField::Size => a.file_size.cmp(&b.file_size),
-            RecoverySortField::Modified => {
-                a.modified_ms.unwrap_or(0).cmp(&b.modified_ms.unwrap_or(0))
-            }
-            RecoverySortField::Health => health_rank(a.health).cmp(&health_rank(b.health)),
-        };
-        let directed = match query.sort_order {
-            RecoverySortOrder::Asc => ord,
-            RecoverySortOrder::Desc => ord.reverse(),
-        };
-        directed.then_with(|| a.frn.cmp(&b.frn))
-    });
-
-    let total_matched = matched.len();
     let limit = query.limit.clamp(1, 500);
+    let mut guard = cache.last_query.lock().unwrap_or_else(|e| e.into_inner());
+    let cached_hit = guard.as_ref().is_some_and(|c| c.key == key);
+    if !cached_hit {
+        let ext_set: Option<HashSet<&str>> = normalized_exts
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+        let needs_name_lower =
+            query.sort_by == RecoverySortField::Name || keyword_lower.is_some();
+        let name_lower = if needs_name_lower {
+            let keys = cache
+                .name_lower
+                .get_or_init(|| entries.iter().map(|e| e.name.to_lowercase()).collect());
+            if keys.len() == entries.len() {
+                Some(keys.as_slice())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut matched: Vec<usize> = (0..entries.len())
+            .filter(|&idx| {
+                let e = &entries[idx];
+                if query.hide_system_meta && e.is_system_meta {
+                    return false;
+                }
+                if query.hide_recycle_metadata && e.is_recycle_metadata {
+                    return false;
+                }
+                if query.hide_suspected_trimmed && e.health == FileHealth::SuspectedTrimmed {
+                    return false;
+                }
+                if query.orphaned_only && !e.orphaned {
+                    return false;
+                }
+                if query.recycle_bin_only && !e.from_recycle_bin {
+                    return false;
+                }
+                if let Some(min_sz) = query.min_size {
+                    if e.file_size < min_sz {
+                        return false;
+                    }
+                }
+                if let Some(max_sz) = query.max_size {
+                    if e.file_size > max_sz {
+                        return false;
+                    }
+                }
+                if let Some(ref exts) = ext_set {
+                    if !exts.contains(e.extension.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(mask) = health_mask {
+                    if (mask & health_bit(e.health)) == 0 {
+                        return false;
+                    }
+                }
+                if let Some(ref kw) = keyword_lower {
+                    let name_hit = match name_lower {
+                        Some(keys) => keys[idx].contains(kw.as_str()),
+                        None => e.name.to_lowercase().contains(kw.as_str()),
+                    };
+                    if !name_hit && !e.full_path.to_lowercase().contains(kw.as_str()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        matched.sort_by(|&ia, &ib| {
+            let a = &entries[ia];
+            let b = &entries[ib];
+            let ord = match query.sort_by {
+                RecoverySortField::Name => match name_lower {
+                    Some(keys) => keys[ia].cmp(&keys[ib]),
+                    None => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                },
+                RecoverySortField::Size => a.file_size.cmp(&b.file_size),
+                RecoverySortField::Modified => {
+                    a.modified_ms.unwrap_or(0).cmp(&b.modified_ms.unwrap_or(0))
+                }
+                RecoverySortField::Health => health_rank(a.health).cmp(&health_rank(b.health)),
+            };
+            let directed = match query.sort_order {
+                RecoverySortOrder::Asc => ord,
+                RecoverySortOrder::Desc => ord.reverse(),
+            };
+            directed.then_with(|| a.frn.cmp(&b.frn))
+        });
+
+        *guard = Some(CachedQuery {
+            key,
+            sorted_indices: matched,
+        });
+    }
+
+    let sorted = &guard.as_ref().expect("cache populated").sorted_indices;
+    let total_matched = sorted.len();
     let offset = query.offset.min(total_matched);
-    let items = matched
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .cloned()
+    let end = offset.saturating_add(limit).min(total_matched);
+    let items = sorted[offset..end]
+        .iter()
+        .map(|&idx| entries[idx].clone())
         .collect();
 
     RecoveryPage {
@@ -1128,7 +1259,7 @@ impl NtfsScanSession {
     /// Filters, sorts, and paginates deleted file entries purely on the backend.
     /// Never applies RepoSlim's cleaning blacklist so `.env`, `.git`, and `.ssh` stay recoverable.
     pub fn query_entries(&self, query: &RecoveryQuery) -> RecoveryPage {
-        query_entries_slice(&self.entries, query)
+        query_entries_with_cache(&self.entries, &self.query_cache, query)
     }
 }
 
@@ -1250,34 +1381,6 @@ pub(crate) fn write_phys_chunk_with_fallback<W: Write>(
     Ok((written, bad_bytes))
 }
 
-fn slice_runs_window(runs: &[DataRun], start_vcn: u64, count: u64) -> Vec<DataRun> {
-    let end_vcn = start_vcn.saturating_add(count);
-    let mut out = Vec::new();
-    let mut cursor = 0u64;
-    for run in runs {
-        let run_end = cursor.saturating_add(run.cluster_count);
-        if run_end <= start_vcn {
-            cursor = run_end;
-            continue;
-        }
-        if cursor >= end_vcn {
-            break;
-        }
-        let s = start_vcn.max(cursor);
-        let e = end_vcn.min(run_end);
-        let take = e.saturating_sub(s);
-        if take > 0 {
-            let lcn = run.lcn.and_then(|base| base.checked_add(s - cursor));
-            out.push(DataRun {
-                lcn,
-                cluster_count: take,
-            });
-        }
-        cursor = run_end;
-    }
-    out
-}
-
 fn read_allocated_runs_exact(
     reader: &mut dyn VolumeReader,
     bpb: &NtfsBpb,
@@ -1394,9 +1497,14 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
     let mut bad_bytes = 0u64;
 
     match resolved.data {
+        ResolvedData::MissingMapping => {
+            return Err(ExtractError::MissingDataMapping);
+        }
         ResolvedData::Empty => {
-            bytes_written += write_zeros(writer, target_size)?;
-            on_bytes_written(bytes_written);
+            if target_size > 0 {
+                return Err(ExtractError::MissingDataMapping);
+            }
+            on_bytes_written(0);
         }
         ResolvedData::Resident(bytes) => {
             // NTFS resident attributes are never LZNT1-compressed on disk.
@@ -1435,13 +1543,15 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
                 let mut cu_vcn = 0u64;
                 let mut file_pos = 0u64;
                 let mut raw_cu = Vec::new();
+                let mut run_cursor = DataRunCursor::new(&runs);
+                let mut cu_runs = Vec::new();
 
                 while file_pos < valid_len {
                     if cancel_flag.load(Ordering::SeqCst) {
                         return Err(ExtractError::Cancelled);
                     }
                     let cu_need = (valid_len - file_pos).min(cu_bytes_u64);
-                    let cu_runs = slice_runs_window(&runs, cu_vcn, cu_clusters);
+                    run_cursor.slice_vcn_window(cu_vcn, cu_clusters, &mut cu_runs);
 
                     if cu_runs.is_empty() || cu_runs.iter().all(|r| r.lcn.is_none()) {
                         // All-sparse CU: emit zeros without touching disk.
@@ -1449,15 +1559,14 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
                     } else if cu_runs.iter().all(|r| r.lcn.is_some()) {
                         // Full-allocated CU with no trailing sparse run: stored uncompressed.
                         let mut cu_pos = 0u64;
+                        let mut cu_cursor = DataRunCursor::new(&cu_runs);
                         while cu_pos < cu_need {
                             if cancel_flag.load(Ordering::SeqCst) {
                                 return Err(ExtractError::Cancelled);
                             }
-                            let Some((phys_opt, avail)) = super::mft::map_runs_offset(
-                                &cu_runs,
-                                session.bpb.bytes_per_cluster,
-                                cu_pos,
-                            ) else {
+                            let Some((phys_opt, avail)) =
+                                cu_cursor.map_offset(session.bpb.bytes_per_cluster, cu_pos)
+                            else {
                                 break;
                             };
                             let step = (cu_need - cu_pos).min(avail).min(chunk_cap as u64);
@@ -1551,12 +1660,13 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
                 }
             } else {
                 let mut file_pos = 0u64;
+                let mut run_cursor = DataRunCursor::new(&runs);
                 while file_pos < valid_len {
                     if cancel_flag.load(Ordering::SeqCst) {
                         return Err(ExtractError::Cancelled);
                     }
                     let Some((phys_opt, avail)) =
-                        super::mft::map_runs_offset(&runs, session.bpb.bytes_per_cluster, file_pos)
+                        run_cursor.map_offset(session.bpb.bytes_per_cluster, file_pos)
                     else {
                         break;
                     };

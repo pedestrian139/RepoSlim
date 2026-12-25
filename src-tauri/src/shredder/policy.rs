@@ -48,6 +48,33 @@ pub fn normalize_slashes_for_compare(raw: &str) -> String {
     lowered.trim_end_matches('/').to_string()
 }
 
+/// Computes the operation-list deduplication key for a user-selected file path.
+/// Never trims whitespace (preserves trailing spaces). On Windows, normalizes verbatim
+/// prefix, slash direction, and ASCII case; on Unix/macOS, preserves case and backslashes.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn dedup_key_for_path(raw: &str) -> String {
+    dedup_key_for_path_with_mode(raw, cfg!(windows))
+}
+
+pub(crate) fn dedup_key_for_path_with_mode(raw: &str, windows_semantics: bool) -> String {
+    if windows_semantics {
+        let stripped = strip_verbatim_prefix_str(raw);
+        let unified = stripped.replace('\\', "/");
+        let lowered = unified.to_ascii_lowercase();
+        let bytes = lowered.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let rest = lowered[2..].trim_start_matches('/');
+            if rest.is_empty() {
+                return format!("{}/", &lowered[..2]);
+            }
+            return format!("{}/{rest}", &lowered[..2]);
+        }
+        lowered
+    } else {
+        raw.to_string()
+    }
+}
+
 fn path_is_same_or_descendant_key(cand: &str, anc: &str) -> bool {
     if cand.is_empty() || anc.is_empty() {
         return false;
@@ -173,33 +200,39 @@ impl ShredPolicyContext {
             return Err((ShredFileBlockReason::EmptyPath, "文件路径为空".to_string()));
         }
 
-        if is_blocked_windows_namespace(trimmed) {
+        if is_blocked_windows_namespace(raw_path) || is_blocked_windows_namespace(trimmed) {
             return Err((
                 ShredFileBlockReason::BlacklistedPath,
                 "拒绝访问 Windows 设备或 NT 对象命名空间路径".to_string(),
             ));
         }
 
-        if has_alternate_data_stream(trimmed) {
+        if has_alternate_data_stream(raw_path) || has_alternate_data_stream(trimmed) {
             return Err((
                 ShredFileBlockReason::AlternateDataStream,
                 "拒绝粉碎 NTFS 备用数据流（ADS）路径".to_string(),
             ));
         }
 
-        if is_bare_root_path(trimmed) {
+        if is_bare_root_path(raw_path) || is_bare_root_path(trimmed) {
             return Err((
                 ShredFileBlockReason::BlacklistedPath,
                 "拒绝粉碎盘符根目录或文件系统根目录".to_string(),
             ));
         }
 
-        // Check both raw and verbatim-stripped representations so no prefix trick escapes C1-C7.
+        // Check raw, trimmed, and verbatim-stripped representations so neither prefix tricks
+        // nor surrounding whitespace can escape C1-C7 security boundaries.
+        let raw_stripped_str = strip_verbatim_prefix_str(raw_path);
         let stripped_str = strip_verbatim_prefix_str(trimmed);
+        let raw_orig_p = Path::new(raw_path);
+        let raw_orig_stripped_p = Path::new(&raw_stripped_str);
         let raw_p = Path::new(trimmed);
         let stripped_p = Path::new(&stripped_str);
 
-        if is_blacklisted_with_home(raw_p, self.home_dir.as_deref())
+        if is_blacklisted_with_home(raw_orig_p, self.home_dir.as_deref())
+            || is_blacklisted_with_home(raw_orig_stripped_p, self.home_dir.as_deref())
+            || is_blacklisted_with_home(raw_p, self.home_dir.as_deref())
             || is_blacklisted_with_home(stripped_p, self.home_dir.as_deref())
         {
             return Err((
@@ -209,7 +242,9 @@ impl ShredPolicyContext {
             ));
         }
 
-        if crate::migrator::preflight::is_protected_system_path(raw_p)
+        if crate::migrator::preflight::is_protected_system_path(raw_orig_p)
+            || crate::migrator::preflight::is_protected_system_path(raw_orig_stripped_p)
+            || crate::migrator::preflight::is_protected_system_path(raw_p)
             || crate::migrator::preflight::is_protected_system_path(stripped_p)
         {
             return Err((

@@ -1,7 +1,7 @@
 //! Safe streaming recovery exporter, preflight checks (Volume GUID same-volume detection,
 //! FAT32 4 GiB limit, free-space reserve), and XSS-hardened bounded whitelist previewer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -414,14 +414,19 @@ fn select_entries_by_frn<'a, S: RecoverySessionBackend>(
     session: &'a S,
     frns: &[u64],
 ) -> Vec<&'a DeletedFileEntry> {
+    let entries = session.entries();
+    let mut index_by_frn: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        index_by_frn.entry(entry.frn).or_insert(idx);
+    }
     let mut seen = HashSet::with_capacity(frns.len());
     let mut selected = Vec::new();
     for &frn in frns {
         if !seen.insert(frn) {
             continue;
         }
-        if let Some(entry) = session.entries().iter().find(|e| e.frn == frn) {
-            selected.push(entry);
+        if let Some(&idx) = index_by_frn.get(&frn) {
+            selected.push(&entries[idx]);
         }
     }
     selected
@@ -694,9 +699,31 @@ pub fn create_unique_export_file(
     }
 }
 
+const FLUSH_TRANSIENT_BACKOFF_MS: [u64; 3] = [50, 100, 150];
+
 fn is_transient_av_lock_error(err: &std::io::Error) -> bool {
     err.kind() == ErrorKind::PermissionDenied
         || matches!(err.raw_os_error(), Some(32) | Some(33)) // ERROR_SHARING_VIOLATION / LOCK_VIOLATION
+}
+
+fn flush_with_transient_retry<W: Write>(
+    writer: &mut BufWriter<W>,
+    backoff_ms: &[u64],
+) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_av_lock_error(&err) && attempt < backoff_ms.len() => {
+                let delay = backoff_ms[attempt];
+                attempt += 1;
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Executes a batch streaming export using the supplied `VolumeReader`.
@@ -881,19 +908,21 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
 
         match extract_res {
             Ok(report) => {
-                let flush_res = writer
-                    .flush()
-                    .and_then(|_| writer.into_inner().map(|_| ()).map_err(|e| e.into_error()));
-                if let Err(err) = flush_res {
-                    // Do not misreport recovered data as corrupt on transient Defender scanning lock.
-                    if !is_transient_av_lock_error(&err) {
-                        failed_items.push(ExportItemFailure {
-                            frn: entry.frn,
-                            name: entry.name.clone(),
-                            reason: format!("写入磁盘缓冲刷盘失败：{err}"),
-                        });
-                        continue;
+                let flush_res = match flush_with_transient_retry(&mut writer, &FLUSH_TRANSIENT_BACKOFF_MS) {
+                    Ok(()) => writer.into_inner().map(|_| ()).map_err(|e| e.into_error()),
+                    Err(err) => {
+                        drop(writer);
+                        Err(err)
                     }
+                };
+                if let Err(err) = flush_res {
+                    let _ = fs::remove_file(to_fs_path(&dest_path));
+                    failed_items.push(ExportItemFailure {
+                        frn: entry.frn,
+                        name: entry.name.clone(),
+                        reason: format!("写入磁盘缓冲刷盘失败：{err}"),
+                    });
+                    continue;
                 }
                 if report.bad_bytes > 0 {
                     partial_count = partial_count.saturating_add(1);
@@ -1073,4 +1102,148 @@ pub fn run_preview_with_reader<S: RecoverySessionBackend>(
         fixup_degraded: rep.fixup_degraded,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::ntfs::scanner::{DataEncoding, FileHealth};
+
+    #[derive(Debug)]
+    struct FlakyWriter {
+        remaining_errors: usize,
+        error_kind: ErrorKind,
+        attempts: usize,
+        data: Vec<u8>,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.attempts += 1;
+            if self.remaining_errors > 0 {
+                self.remaining_errors -= 1;
+                return Err(std::io::Error::new(self.error_kind, "simulated lock"));
+            }
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DummyBackend {
+        entries: Vec<DeletedFileEntry>,
+    }
+
+    impl RecoverySessionBackend for DummyBackend {
+        fn entries(&self) -> &[DeletedFileEntry] {
+            &self.entries
+        }
+
+        fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+            &self,
+            _reader: &mut dyn VolumeReader,
+            _entry: &DeletedFileEntry,
+            _writer: &mut W,
+            _cancel_flag: &AtomicBool,
+            _max_bytes: Option<u64>,
+            _on_bytes_written: F,
+        ) -> Result<ExtractReport, ExtractError> {
+            unreachable!()
+        }
+
+        fn probe_entry_trim(
+            &self,
+            _reader: &mut dyn VolumeReader,
+            _entry: &DeletedFileEntry,
+        ) -> Result<Option<bool>, ExtractError> {
+            unreachable!()
+        }
+    }
+
+    fn make_entry(frn: u64, name: &str) -> DeletedFileEntry {
+        DeletedFileEntry {
+            frn,
+            sequence_number: 1,
+            file_size: 16,
+            name: name.to_string(),
+            full_path: format!(r"\{name}"),
+            extension: String::new(),
+            created_ms: None,
+            modified_ms: None,
+            is_resident: true,
+            is_sparse: false,
+            encoding: DataEncoding::Plain,
+            health: FileHealth::Good,
+            overlap_ratio: None,
+            fixup_degraded: false,
+            orphaned: false,
+            from_recycle_bin: false,
+            is_recycle_metadata: false,
+            is_system_meta: false,
+            fragmentation_uncertain: false,
+        }
+    }
+
+    #[test]
+    fn flush_transient_retry_succeeds_after_temporary_lock() {
+        let writer = FlakyWriter {
+            remaining_errors: 2,
+            error_kind: ErrorKind::PermissionDenied,
+            attempts: 0,
+            data: Vec::new(),
+        };
+        let mut bw = BufWriter::with_capacity(64, writer);
+        bw.write_all(b"recovered-bytes").unwrap();
+        flush_with_transient_retry(&mut bw, &[0, 0, 0]).unwrap();
+        let inner = bw.into_inner().unwrap();
+        assert_eq!(inner.attempts, 3);
+        assert_eq!(inner.data, b"recovered-bytes");
+    }
+
+    #[test]
+    fn flush_transient_retry_fails_when_permission_denied_persists() {
+        let writer = FlakyWriter {
+            remaining_errors: 10,
+            error_kind: ErrorKind::PermissionDenied,
+            attempts: 0,
+            data: Vec::new(),
+        };
+        let mut bw = BufWriter::with_capacity(64, writer);
+        bw.write_all(b"must-not-succeed").unwrap();
+        let err = flush_with_transient_retry(&mut bw, &[0, 0, 0]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(bw.get_ref().attempts, 4);
+    }
+
+    #[test]
+    fn flush_non_transient_error_does_not_retry() {
+        let writer = FlakyWriter {
+            remaining_errors: 10,
+            error_kind: ErrorKind::BrokenPipe,
+            attempts: 0,
+            data: Vec::new(),
+        };
+        let mut bw = BufWriter::with_capacity(64, writer);
+        bw.write_all(b"broken").unwrap();
+        let err = flush_with_transient_retry(&mut bw, &[0, 0, 0]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(bw.get_ref().attempts, 1);
+    }
+
+    #[test]
+    fn select_entries_by_frn_preserves_order_and_deduplicates() {
+        let backend = DummyBackend {
+            entries: vec![
+                make_entry(10, "a.txt"),
+                make_entry(20, "b.txt"),
+                make_entry(30, "c.txt"),
+            ],
+        };
+        let selected = select_entries_by_frn(&backend, &[30, 10, 30, 999, 20]);
+        let frns: Vec<u64> = selected.into_iter().map(|e| e.frn).collect();
+        assert_eq!(frns, vec![30, 10, 20]);
+    }
 }

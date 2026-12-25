@@ -541,6 +541,8 @@ fn has_project_anchor_file(dir: &Path) -> bool {
     false
 }
 
+// Consistent with cleaner/v05.rs: on macOS APFS, cleaner matches target/release by (dev, ino)
+// so case-insensitive `target/Release` is protected without misclassifying distinct case-sensitive dirs.
 fn has_non_symlink_release_dir(target_dir: &Path) -> bool {
     let release_fs = to_fs_path(&target_dir.join("release"));
     match std::fs::symlink_metadata(&release_fs) {

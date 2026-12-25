@@ -1799,6 +1799,7 @@ proptest! {
             mft_real_size: 4096,
             entries: Vec::new(),
             stats: NtfsScanStats::default(),
+            query_cache: reposlim_lib::recovery::ntfs::scanner::RecoveryQueryCache::default(),
         };
         let entry = DeletedFileEntry {
             frn: 0,

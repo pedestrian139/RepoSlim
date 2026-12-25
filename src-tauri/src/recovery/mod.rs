@@ -90,6 +90,7 @@ impl RecoveryEngineSession {
                     mft_real_size: s.mft_real_size,
                     entries,
                     stats: NtfsScanStats::default(),
+                    query_cache: ntfs::scanner::RecoveryQueryCache::default(),
                 })
             }
             Self::Exfat(s) => Self::Exfat(s.clone_minimal_for_frns(frns)),
@@ -390,6 +391,7 @@ pub async fn start_recovery_scan(
                                 cancelled: true,
                                 ..Default::default()
                             },
+                            query_cache: ntfs::scanner::RecoveryQueryCache::default(),
                         }));
                     }
                     Err(other) => return Err(other.to_string()),

@@ -10,10 +10,11 @@ use std::time::Instant;
 use super::bitmap::{load_exfat_bitmap, ExfatBitmapView};
 use super::bpb::ExfatBpb;
 use crate::recovery::ntfs::scanner::{
-    extract_extension, query_entries_slice, split_win_original_path, write_phys_chunk_with_fallback,
-    write_zeros, DataEncoding, DeletedFileEntry, ExtractError, ExtractReport, FileHealth,
-    NtfsScanOptions, NtfsScanProgressUpdate, NtfsScanStats, RecoveryPage, RecoveryQuery,
-    ScanError, MAX_DIR_DEPTH, RECOVERY_PROGRESS_THROTTLE_MS,
+    extract_extension, query_entries_with_cache, split_win_original_path,
+    write_phys_chunk_with_fallback, write_zeros, DataEncoding, DeletedFileEntry, ExtractError,
+    ExtractReport, FileHealth, NtfsScanOptions, NtfsScanProgressUpdate, NtfsScanStats,
+    RecoveryPage, RecoveryQuery, RecoveryQueryCache, ScanError, MAX_DIR_DEPTH,
+    RECOVERY_PROGRESS_THROTTLE_MS,
 };
 use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, VolumeReader};
 use crate::recovery::recycle_bin::{
@@ -37,6 +38,7 @@ pub const EXFAT_FAT_BAD: u32 = 0xFFFF_FFF7;
 pub const EXFAT_FAT_EOC_MIN: u32 = 0xFFFF_FFF8;
 
 pub const MAX_DIR_CLUSTERS_BUDGET: usize = 65_536;
+const FILE_FAT_CHAIN_BATCH_CLUSTERS: usize = 4_096;
 const MAX_DELETED_DIR_CONTIGUOUS_FALLBACK: usize = 256;
 const MAX_RECYCLE_DOLLAR_I_BYTES: u64 = 4096;
 const FAT_CACHE_WINDOW_BYTES: usize = 64 * 1024;
@@ -505,12 +507,13 @@ pub struct ExfatScanSession {
     pub locators: HashMap<u64, ExfatEntryLocator>,
     pub entries: Vec<DeletedFileEntry>,
     pub stats: NtfsScanStats,
+    pub query_cache: RecoveryQueryCache,
 }
 
 impl ExfatScanSession {
-    /// Filters, sorts, and paginates deleted file entries using shared query logic.
+    /// Filters, sorts, and paginates deleted file entries using shared cached query logic.
     pub fn query_entries(&self, query: &RecoveryQuery) -> RecoveryPage {
-        query_entries_slice(&self.entries, query)
+        query_entries_with_cache(&self.entries, &self.query_cache, query)
     }
 
     /// Clones only the BPB and locator map entries for the requested FRNs.
@@ -531,6 +534,7 @@ impl ExfatScanSession {
             locators,
             entries,
             stats: NtfsScanStats::default(),
+            query_cache: RecoveryQueryCache::default(),
         }
     }
 }
@@ -552,52 +556,274 @@ fn is_under_recycle_bin(path_prefix: &str) -> bool {
         .is_some_and(|first| first.eq_ignore_ascii_case("$RECYCLE.BIN"))
 }
 
-fn resolve_data_clusters(
+/// Streaming, O(1)-RAM exFAT file cluster walker decoupled from directory traversal budgets.
+/// Uses Brent's cycle detection for FAT chains and falls back to contiguous stepping only when
+/// Windows zeroed a multi-cluster FAT chain on delete (`EXFAT_FAT_FREE`).
+struct ExfatFileClusterWalker {
+    total_clusters_needed: u64,
+    yielded: u64,
+    next_cluster: Option<u32>,
+    contiguous_mode: bool,
+    fragmentation_uncertain: bool,
+    truncated: bool,
+    tortoise: u32,
+    power: u64,
+    lam: u64,
+}
+
+impl ExfatFileClusterWalker {
+    fn new(
+        bpb: &ExfatBpb,
+        first_cluster: u32,
+        total_clusters_needed: u64,
+        no_fat_chain: bool,
+    ) -> Self {
+        if total_clusters_needed == 0 {
+            return Self {
+                total_clusters_needed: 0,
+                yielded: 0,
+                next_cluster: None,
+                contiguous_mode: true,
+                fragmentation_uncertain: false,
+                truncated: false,
+                tortoise: 0,
+                power: 1,
+                lam: 0,
+            };
+        }
+        if !bpb.is_valid_cluster(first_cluster) {
+            return Self {
+                total_clusters_needed,
+                yielded: 0,
+                next_cluster: None,
+                contiguous_mode: no_fat_chain,
+                fragmentation_uncertain: false,
+                truncated: true,
+                tortoise: 0,
+                power: 1,
+                lam: 0,
+            };
+        }
+        Self {
+            total_clusters_needed,
+            yielded: 0,
+            next_cluster: Some(first_cluster),
+            contiguous_mode: no_fat_chain || total_clusters_needed == 1,
+            fragmentation_uncertain: false,
+            truncated: false,
+            tortoise: first_cluster,
+            power: 1,
+            lam: 0,
+        }
+    }
+
+    fn next_batch(
+        &mut self,
+        fat: &mut ExfatFatCache,
+        reader: &mut dyn VolumeReader,
+        bpb: &ExfatBpb,
+        max_batch: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), ReadFault> {
+        out.clear();
+        while out.len() < max_batch && self.yielded < self.total_clusters_needed {
+            let Some(cur) = self.next_cluster else {
+                break;
+            };
+            if !bpb.is_valid_cluster(cur) {
+                self.truncated = true;
+                self.next_cluster = None;
+                break;
+            }
+            out.push(cur);
+            self.yielded = self.yielded.saturating_add(1);
+            if self.yielded >= self.total_clusters_needed {
+                self.next_cluster = None;
+                break;
+            }
+
+            if self.contiguous_mode {
+                let next = cur.checked_add(1).filter(|&c| bpb.is_valid_cluster(c));
+                if next.is_none() {
+                    self.truncated = true;
+                }
+                self.next_cluster = next;
+                continue;
+            }
+
+            let next_val = match fat.read_entry(reader, bpb, cur) {
+                Ok(v) => v,
+                Err(ReadFault::Disconnected { message }) => {
+                    return Err(ReadFault::Disconnected { message });
+                }
+                Err(ReadFault::Cancelled) => {
+                    return Err(ReadFault::Cancelled);
+                }
+                Err(_) => {
+                    self.truncated = true;
+                    self.next_cluster = None;
+                    break;
+                }
+            };
+
+            if next_val == EXFAT_FAT_FREE {
+                // Multi-cluster FAT chain was wiped on delete: honestly estimate contiguous tail.
+                self.fragmentation_uncertain = true;
+                self.contiguous_mode = true;
+                let next = cur.checked_add(1).filter(|&c| bpb.is_valid_cluster(c));
+                if next.is_none() {
+                    self.truncated = true;
+                }
+                self.next_cluster = next;
+            } else if next_val >= EXFAT_FAT_EOC_MIN
+                || next_val == EXFAT_FAT_BAD
+                || !bpb.is_valid_cluster(next_val)
+            {
+                self.truncated = true;
+                self.next_cluster = None;
+                break;
+            } else {
+                // Standard Brent cycle detection in O(1) RAM.
+                if next_val == cur || next_val == self.tortoise {
+                    self.truncated = true;
+                    self.next_cluster = None;
+                    break;
+                }
+                if self.power == self.lam {
+                    self.tortoise = next_val;
+                    self.power = self.power.saturating_mul(2);
+                    self.lam = 0;
+                }
+                self.lam = self.lam.saturating_add(1);
+                self.next_cluster = Some(next_val);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ExfatClusterInspection {
+    overlap_ratio: Option<f32>,
+    fragmentation_uncertain: bool,
+    truncated_valid_data: bool,
+    mapped_clusters: u64,
+    sample_clusters: [Option<u32>; 3],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_exfat_file_clusters(
     fat: &mut ExfatFatCache,
     reader: &mut dyn VolumeReader,
     bpb: &ExfatBpb,
+    bitmap: Option<&ExfatBitmapView>,
     first_cluster: u32,
     data_length: u64,
+    valid_data_length: u64,
     no_fat_chain: bool,
-    max_clusters: usize,
-) -> Result<(Vec<u32>, bool), ReadFault> {
-    if data_length == 0 || !bpb.is_valid_cluster(first_cluster) {
-        return Ok((Vec::new(), false));
+) -> Result<ExfatClusterInspection, ReadFault> {
+    if data_length == 0 {
+        return Ok(ExfatClusterInspection {
+            overlap_ratio: None,
+            fragmentation_uncertain: false,
+            truncated_valid_data: false,
+            mapped_clusters: 0,
+            sample_clusters: [None; 3],
+        });
     }
+
     let bpc_u64 = u64::from(bpb.bytes_per_cluster);
-    let needed_u64 = data_length.div_ceil(bpc_u64);
-    let needed = usize::try_from(needed_u64).unwrap_or(max_clusters).min(max_clusters);
-    if needed == 0 {
-        return Ok((Vec::new(), false));
+    let needed_total = data_length.div_ceil(bpc_u64);
+    let valid_clamped = valid_data_length.min(data_length);
+    let needed_valid = if valid_clamped == 0 {
+        0
+    } else {
+        valid_clamped.div_ceil(bpc_u64)
+    };
+
+    if !bpb.is_valid_cluster(first_cluster) {
+        return Ok(ExfatClusterInspection {
+            overlap_ratio: None,
+            fragmentation_uncertain: false,
+            truncated_valid_data: needed_valid > 0,
+            mapped_clusters: 0,
+            sample_clusters: [None; 3],
+        });
     }
 
-    if no_fat_chain || needed == 1 {
-        let mut out = Vec::with_capacity(needed);
-        for i in 0..needed {
-            let c = match u32::try_from(i).ok().and_then(|d| first_cluster.checked_add(d)) {
-                Some(v) if bpb.is_valid_cluster(v) => v,
-                _ => break,
-            };
-            out.push(c);
-        }
-        return Ok((out, false));
-    }
-
-    let (chain, status) = fat.follow_chain(reader, bpb, first_cluster, needed)?;
-    if status == FatChainStatus::Complete && chain.len() == needed {
-        return Ok((chain, false));
-    }
-
-    // FAT chain was wiped/truncated or looped: honestly estimate contiguous clusters.
-    let mut approx = Vec::with_capacity(needed);
-    for i in 0..needed {
-        let c = match u32::try_from(i).ok().and_then(|d| first_cluster.checked_add(d)) {
-            Some(v) if bpb.is_valid_cluster(v) => v,
-            _ => break,
+    // O(1) RAM fast path for contiguous / single-cluster files.
+    if no_fat_chain || needed_total <= 1 {
+        let max_valid_cluster = bpb.cluster_count.saturating_add(1);
+        let avail_u64 = u64::from(max_valid_cluster.saturating_sub(first_cluster)).saturating_add(1);
+        let mapped = needed_total.min(avail_u64);
+        let overlap_ratio = bitmap.and_then(|bm| bm.overlap_ratio_contiguous(first_cluster, mapped));
+        let sample_clusters = if mapped > 0 {
+            let first = first_cluster;
+            let mid = first_cluster.saturating_add((mapped / 2) as u32);
+            let last = first_cluster.saturating_add((mapped - 1) as u32);
+            [Some(first), Some(mid), Some(last)]
+        } else {
+            [None; 3]
         };
-        approx.push(c);
+        return Ok(ExfatClusterInspection {
+            overlap_ratio,
+            fragmentation_uncertain: false,
+            truncated_valid_data: mapped < needed_valid,
+            mapped_clusters: mapped,
+            sample_clusters,
+        });
     }
-    Ok((approx, true))
+
+    // Streaming batched path for multi-cluster FAT chains.
+    let mut walker = ExfatFileClusterWalker::new(bpb, first_cluster, needed_total, false);
+    let mut batch = Vec::with_capacity(FILE_FAT_CHAIN_BATCH_CLUSTERS);
+    let mut bm_total = 0u64;
+    let mut bm_occupied = 0u64;
+    let mut seen = 0u64;
+    let mid_target = needed_total / 2;
+    let mut first_sample = None;
+    let mut mid_sample = None;
+    let mut last_sample = None;
+
+    loop {
+        walker.next_batch(fat, reader, bpb, FILE_FAT_CHAIN_BATCH_CLUSTERS, &mut batch)?;
+        if batch.is_empty() {
+            break;
+        }
+        for &c in &batch {
+            if seen == 0 {
+                first_sample = Some(c);
+            }
+            if seen == mid_target {
+                mid_sample = Some(c);
+            }
+            last_sample = Some(c);
+            if let Some(bm) = bitmap {
+                if c >= super::bpb::EXFAT_MIN_CLUSTER
+                    && c - super::bpb::EXFAT_MIN_CLUSTER < bpb.cluster_count
+                {
+                    bm_total = bm_total.saturating_add(1);
+                    if bm.is_cluster_allocated(c) {
+                        bm_occupied = bm_occupied.saturating_add(1);
+                    }
+                }
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+
+    let overlap_ratio = if bm_total > 0 {
+        Some((bm_occupied as f64 / bm_total as f64) as f32)
+    } else {
+        None
+    };
+
+    Ok(ExfatClusterInspection {
+        overlap_ratio,
+        fragmentation_uncertain: walker.fragmentation_uncertain,
+        truncated_valid_data: walker.truncated && seen < needed_valid,
+        mapped_clusters: seen,
+        sample_clusters: [first_sample, mid_sample.or(last_sample), last_sample],
+    })
 }
 
 fn read_small_file_bytes(
@@ -612,23 +838,18 @@ fn read_small_file_bytes(
         return None;
     }
     let bpc_u64 = u64::from(bpb.bytes_per_cluster);
-    let max_clusters = usize::try_from(set.data_length.div_ceil(bpc_u64)).ok()?;
-    let (clusters, _) = resolve_data_clusters(
-        fat,
-        reader,
-        bpb,
-        set.first_cluster,
-        set.data_length,
-        set.no_fat_chain,
-        max_clusters,
-    )
-    .ok()?;
+    let max_clusters = set.data_length.div_ceil(bpc_u64);
+    let mut walker = ExfatFileClusterWalker::new(bpb, set.first_cluster, max_clusters, set.no_fat_chain);
+    let mut batch = Vec::new();
+    walker
+        .next_batch(fat, reader, bpb, max_clusters.min(256) as usize, &mut batch)
+        .ok()?;
     let valid_len = usize::try_from(set.valid_data_length.min(set.data_length)).ok()?;
     let total_len = usize::try_from(set.data_length).ok()?;
     let mut out = vec![0u8; total_len];
     let mut written = 0usize;
     let bpc = bpb.bytes_per_cluster as usize;
-    for c in clusters {
+    for c in batch {
         if written >= valid_len {
             break;
         }
@@ -640,25 +861,25 @@ fn read_small_file_bytes(
     Some(out)
 }
 
-fn probe_exfat_clusters_trim(
+fn probe_exfat_sample_clusters_trim(
     reader: &mut dyn VolumeReader,
     bpb: &ExfatBpb,
-    clusters: &[u32],
+    sample_clusters: [Option<u32>; 3],
     file_size: u64,
 ) -> bool {
-    if file_size == 0 || clusters.is_empty() {
+    if file_size == 0 {
         return false;
     }
-    let len = clusters.len();
-    let sample_indices = [0usize, len / 2, len - 1];
     let sample_len = usize::try_from(bpb.bytes_per_cluster.min(TRIM_SAMPLE_BYTES as u32))
         .unwrap_or(TRIM_SAMPLE_BYTES);
     let mut buf = vec![0u8; sample_len];
     let mut prev_cluster = None;
     let mut checked_any = false;
 
-    for idx in sample_indices {
-        let c = clusters[idx];
+    for opt_c in sample_clusters {
+        let Some(c) = opt_c else {
+            continue;
+        };
         if prev_cluster == Some(c) {
             continue;
         }
@@ -1033,41 +1254,46 @@ pub fn scan_exfat_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 }
 
                 let mut fragmentation_uncertain = false;
-                let mut sampled_clusters: Vec<u32> = Vec::new();
+                let mut sample_clusters = [None; 3];
+                let mut has_mapped_clusters = false;
                 let (overlap_ratio, mut health) = if set.data_length == 0 {
                     (None, FileHealth::Good)
                 } else {
-                    match resolve_data_clusters(
+                    match inspect_exfat_file_clusters(
                         &mut fat,
                         reader,
                         &bpb,
+                        bitmap.as_ref(),
                         set.first_cluster,
                         set.data_length,
+                        set.valid_data_length,
                         set.no_fat_chain,
-                        MAX_DIR_CLUSTERS_BUDGET,
                     ) {
-                        Ok((clusters, uncertain)) => {
-                            fragmentation_uncertain = uncertain;
-                            let ratio = bitmap.as_ref().and_then(|bm: &ExfatBitmapView| {
-                                if set.no_fat_chain || uncertain {
-                                    let count = set.data_length.div_ceil(bpc_u64);
-                                    bm.overlap_ratio_contiguous(set.first_cluster, count)
-                                } else {
-                                    bm.overlap_ratio_clusters(&clusters)
+                        Ok(insp) => {
+                            fragmentation_uncertain = insp.fragmentation_uncertain;
+                            sample_clusters = insp.sample_clusters;
+                            has_mapped_clusters = insp.mapped_clusters > 0;
+                            let h = if set.valid_data_length.min(set.data_length) > 0
+                                && insp.mapped_clusters == 0
+                            {
+                                FileHealth::Overwritten
+                            } else {
+                                let mut grade = match insp.overlap_ratio {
+                                    Some(r) if r <= 0.0 => FileHealth::Good,
+                                    Some(r) if r < 0.8 => FileHealth::Partial,
+                                    Some(_) => FileHealth::Overwritten,
+                                    None => FileHealth::Good,
+                                };
+                                // Honest cap: never report Good when multi-cluster FAT chain was
+                                // wiped or valid data clusters are truncated/missing.
+                                if (fragmentation_uncertain || insp.truncated_valid_data)
+                                    && grade == FileHealth::Good
+                                {
+                                    grade = FileHealth::Partial;
                                 }
-                            });
-                            sampled_clusters = clusters;
-                            let mut h = match ratio {
-                                Some(r) if r <= 0.0 => FileHealth::Good,
-                                Some(r) if r < 0.8 => FileHealth::Partial,
-                                Some(_) => FileHealth::Overwritten,
-                                None => FileHealth::Good,
+                                grade
                             };
-                            // Honest cap: never report Good when multi-cluster FAT chain was wiped.
-                            if fragmentation_uncertain && h == FileHealth::Good {
-                                h = FileHealth::Partial;
-                            }
-                            (ratio, h)
+                            (insp.overlap_ratio, h)
                         }
                         Err(ReadFault::Disconnected { message }) => {
                             drop(bitmap);
@@ -1087,10 +1313,11 @@ pub fn scan_exfat_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 if opts.probe_ssd_trim
                     && trim_probes_remaining > 0
                     && set.data_length > 0
-                    && !sampled_clusters.is_empty()
+                    && has_mapped_clusters
                 {
                     trim_probes_remaining -= 1;
-                    if probe_exfat_clusters_trim(reader, &bpb, &sampled_clusters, set.data_length) {
+                    if probe_exfat_sample_clusters_trim(reader, &bpb, sample_clusters, set.data_length)
+                    {
                         health = FileHealth::SuspectedTrimmed;
                     }
                 }
@@ -1163,6 +1390,7 @@ pub fn scan_exfat_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
         locators,
         entries,
         stats,
+        query_cache: RecoveryQueryCache::default(),
     })
 }
 
@@ -1250,20 +1478,15 @@ pub fn extract_exfat_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
 
     if valid_len > 0 && session.bpb.is_valid_cluster(loc.first_cluster) {
         let mut fat = ExfatFatCache::new();
-        let (clusters, _) = resolve_data_clusters(
-            &mut fat,
-            reader,
+        let bpc_u64 = u64::from(session.bpb.bytes_per_cluster);
+        let needed_valid_clusters = valid_len.div_ceil(bpc_u64);
+        let mut walker = ExfatFileClusterWalker::new(
             &session.bpb,
             loc.first_cluster,
-            valid_len,
+            needed_valid_clusters,
             loc.no_fat_chain,
-            MAX_DIR_CLUSTERS_BUDGET,
-        )
-        .map_err(|err| match err {
-            ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
-            ReadFault::Cancelled => ExtractError::Cancelled,
-            other => ExtractError::Io(other.to_string()),
-        })?;
+        );
+        let mut batch = Vec::with_capacity(FILE_FAT_CHAIN_BATCH_CLUSTERS);
 
         let sector = reader.sector_size().max(512);
         let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
@@ -1271,42 +1494,80 @@ pub fn extract_exfat_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
         let chunk_cap = STREAM_CHUNK_MAX_BYTES - (STREAM_CHUNK_MAX_BYTES % sector_usize);
         let mut staging = AlignedBuffer::new(chunk_cap.max(sector_usize), align)
             .map_err(ExtractError::Io)?;
-        let bpc_u64 = u64::from(session.bpb.bytes_per_cluster);
 
-        for cluster in clusters {
-            if bytes_written >= valid_len {
-                break;
-            }
+        'stream: while bytes_written < valid_len {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err(ExtractError::Cancelled);
             }
-            let Some(cluster_off) = session.bpb.cluster_to_byte_offset(cluster) else {
+            walker
+                .next_batch(
+                    &mut fat,
+                    reader,
+                    &session.bpb,
+                    FILE_FAT_CHAIN_BATCH_CLUSTERS,
+                    &mut batch,
+                )
+                .map_err(|err| match err {
+                    ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+                    ReadFault::Cancelled => ExtractError::Cancelled,
+                    other => ExtractError::Io(other.to_string()),
+                })?;
+            if batch.is_empty() {
                 break;
-            };
-            let mut in_cluster = 0u64;
-            let cluster_take = (valid_len - bytes_written).min(bpc_u64);
-            while in_cluster < cluster_take {
+            }
+
+            let mut idx = 0usize;
+            while idx < batch.len() && bytes_written < valid_len {
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Err(ExtractError::Cancelled);
                 }
-                let step = (cluster_take - in_cluster).min(chunk_cap as u64);
-                let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
-                let (w, bad) = write_phys_chunk_with_fallback(
-                    reader,
-                    cluster_off.saturating_add(in_cluster),
-                    step_usize,
-                    &mut staging,
-                    writer,
-                )?;
-                bytes_written += w;
-                bad_bytes += bad;
-                in_cluster += step;
-                on_bytes_written(bytes_written);
+                let start_cluster = batch[idx];
+                let Some(start_off) = session.bpb.cluster_to_byte_offset(start_cluster) else {
+                    break 'stream;
+                };
+                // Coalesce adjacent contiguous clusters inside the batch up to chunk_cap.
+                let mut run_clusters = 1u64;
+                while idx + (run_clusters as usize) < batch.len()
+                    && batch[idx + (run_clusters as usize)] == start_cluster.saturating_add(run_clusters as u32)
+                    && (run_clusters.saturating_add(1)).saturating_mul(bpc_u64) <= chunk_cap as u64
+                {
+                    run_clusters += 1;
+                }
+                let run_take = (valid_len - bytes_written).min(run_clusters.saturating_mul(bpc_u64));
+                let mut in_run = 0u64;
+                while in_run < run_take {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    let step = (run_take - in_run).min(chunk_cap as u64);
+                    let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                    let (w, bad) = write_phys_chunk_with_fallback(
+                        reader,
+                        start_off.saturating_add(in_run),
+                        step_usize,
+                        &mut staging,
+                        writer,
+                    )?;
+                    bytes_written += w;
+                    bad_bytes += bad;
+                    in_run += step;
+                    on_bytes_written(bytes_written);
+                }
+                idx += run_clusters as usize;
             }
         }
     }
 
-    // Strictly zero-fill [valid_data_length..target_size] (and any short cluster tail).
+    // Any shortfall inside [0..valid_data_length] is real missing data (broken FAT chain,
+    // invalid first_cluster, loop, or OOB cluster) and MUST be counted in bad_bytes.
+    if bytes_written < valid_len {
+        let missing_valid = valid_len - bytes_written;
+        bytes_written += write_zeros(writer, missing_valid)?;
+        bad_bytes = bad_bytes.saturating_add(missing_valid);
+        on_bytes_written(bytes_written);
+    }
+
+    // Strictly zero-fill [valid_data_length..target_size] per exFAT spec (not bad data).
     if bytes_written < target_size {
         bytes_written += write_zeros(writer, target_size - bytes_written)?;
         on_bytes_written(bytes_written);
@@ -1333,24 +1594,25 @@ pub fn probe_exfat_entry_trim_on_demand(
         return Ok(None);
     }
     let mut fat = ExfatFatCache::new();
-    let (clusters, _) = resolve_data_clusters(
+    let insp = inspect_exfat_file_clusters(
         &mut fat,
         reader,
         &session.bpb,
+        None,
         loc.first_cluster,
         loc.data_length,
+        loc.valid_data_length,
         loc.no_fat_chain,
-        MAX_DIR_CLUSTERS_BUDGET,
     )
     .map_err(|err| match err {
         ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
         ReadFault::Cancelled => ExtractError::Cancelled,
         other => ExtractError::Io(other.to_string()),
     })?;
-    Ok(Some(probe_exfat_clusters_trim(
+    Ok(Some(probe_exfat_sample_clusters_trim(
         reader,
         &session.bpb,
-        &clusters,
+        insp.sample_clusters,
         loc.data_length,
     )))
 }

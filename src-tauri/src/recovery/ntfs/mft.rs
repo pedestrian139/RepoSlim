@@ -362,6 +362,8 @@ pub struct ParsedMftRecord {
     pub std_info: Option<StandardInfo>,
     pub file_names: Vec<FileNameAttr>,
     pub primary_data: Vec<PrimaryDataAttr>,
+    pub data_mapping_corrupt: bool,
+    pub corrupt_data_real_size: Option<u64>,
     pub attr_list: Option<AttributeListSource>,
     pub has_wof_stream: bool,
     pub has_wof_reparse: bool,
@@ -405,6 +407,8 @@ pub fn parse_mft_record_raw(raw: &[u8], frn: u64) -> Result<ParsedMftRecord, Mft
     let mut std_info = None;
     let mut file_names = Vec::new();
     let mut primary_data = Vec::new();
+    let mut data_mapping_corrupt = false;
+    let mut corrupt_data_real_size: Option<u64> = None;
     let mut attr_list = None;
     let mut has_wof_stream = false;
     let mut has_wof_reparse = false;
@@ -494,41 +498,62 @@ pub fn parse_mft_record_raw(raw: &[u8], frn: u64) -> Result<ParsedMftRecord, Mft
                     {
                         has_wof_stream = true;
                     }
-                } else if non_resident == 0 && attr.len() >= 24 {
-                    let val_len = usize::try_from(read_u32_le(attr, 16)).unwrap_or(0);
-                    let val_off = usize::from(read_u16_le(attr, 20));
-                    if let Some(vend) = val_off.checked_add(val_len) {
-                        if vend <= attr.len() {
-                            primary_data.push(PrimaryDataAttr::Resident {
-                                flags: attr_flags,
-                                data: attr[val_off..vend].to_vec(),
-                            });
-                        }
-                    }
-                } else if non_resident != 0 && attr.len() >= 64 {
-                    let lowest_vcn = read_u64_le(attr, 16);
-                    let highest_vcn = read_u64_le(attr, 24);
-                    let run_off = usize::from(read_u16_le(attr, 32));
-                    let compression_unit = read_u16_le(attr, 34);
-                    let allocated_size = read_u64_le(attr, 40);
-                    let real_size = read_u64_le(attr, 48);
-                    let initialized_size = read_u64_le(attr, 56);
-                    if run_off < attr.len() {
-                        if let Ok(runs) = decode_data_runs(&attr[run_off..], MAX_DATA_RUNS_PER_FILE)
-                        {
-                            primary_data.push(PrimaryDataAttr::NonResident(
-                                NonResidentDataExtent {
-                                    lowest_vcn,
-                                    highest_vcn,
-                                    allocated_size,
-                                    real_size,
-                                    initialized_size,
-                                    compression_unit,
+                } else if non_resident == 0 {
+                    if attr.len() >= 24 {
+                        let val_len = usize::try_from(read_u32_le(attr, 16)).unwrap_or(0);
+                        let val_off = usize::from(read_u16_le(attr, 20));
+                        match val_off.checked_add(val_len) {
+                            Some(vend) if vend <= attr.len() => {
+                                primary_data.push(PrimaryDataAttr::Resident {
                                     flags: attr_flags,
-                                    runs,
-                                },
-                            ));
+                                    data: attr[val_off..vend].to_vec(),
+                                });
+                            }
+                            _ => {
+                                data_mapping_corrupt = true;
+                            }
                         }
+                    } else {
+                        data_mapping_corrupt = true;
+                    }
+                } else if non_resident != 0 {
+                    if attr.len() >= 64 {
+                        let lowest_vcn = read_u64_le(attr, 16);
+                        let highest_vcn = read_u64_le(attr, 24);
+                        let run_off = usize::from(read_u16_le(attr, 32));
+                        let compression_unit = read_u16_le(attr, 34);
+                        let allocated_size = read_u64_le(attr, 40);
+                        let real_size = read_u64_le(attr, 48);
+                        let initialized_size = read_u64_le(attr, 56);
+                        if run_off < attr.len() {
+                            match decode_data_runs(&attr[run_off..], MAX_DATA_RUNS_PER_FILE) {
+                                Ok(runs) => {
+                                    primary_data.push(PrimaryDataAttr::NonResident(
+                                        NonResidentDataExtent {
+                                            lowest_vcn,
+                                            highest_vcn,
+                                            allocated_size,
+                                            real_size,
+                                            initialized_size,
+                                            compression_unit,
+                                            flags: attr_flags,
+                                            runs,
+                                        },
+                                    ));
+                                }
+                                Err(_) => {
+                                    data_mapping_corrupt = true;
+                                    corrupt_data_real_size =
+                                        Some(corrupt_data_real_size.unwrap_or(0).max(real_size));
+                                }
+                            }
+                        } else {
+                            data_mapping_corrupt = true;
+                            corrupt_data_real_size =
+                                Some(corrupt_data_real_size.unwrap_or(0).max(real_size));
+                        }
+                    } else {
+                        data_mapping_corrupt = true;
                     }
                 }
             }
@@ -582,6 +607,8 @@ pub fn parse_mft_record_raw(raw: &[u8], frn: u64) -> Result<ParsedMftRecord, Mft
         std_info,
         file_names,
         primary_data,
+        data_mapping_corrupt,
+        corrupt_data_real_size,
         attr_list,
         has_wof_stream,
         has_wof_reparse,
@@ -617,6 +644,105 @@ pub fn map_runs_offset(
     None
 }
 
+/// Monotonic cursor over a `DataRun` slice for O(N + M) sequential extraction and CU slicing.
+pub struct DataRunCursor<'a> {
+    runs: &'a [DataRun],
+    run_idx: usize,
+    run_start_vcn: u64,
+}
+
+impl<'a> DataRunCursor<'a> {
+    pub fn new(runs: &'a [DataRun]) -> Self {
+        Self {
+            runs,
+            run_idx: 0,
+            run_start_vcn: 0,
+        }
+    }
+
+    /// Maps `logical_offset` to `(phys_offset_or_sparse, available_len)` advancing monotonically.
+    pub fn map_offset(
+        &mut self,
+        bytes_per_cluster: u32,
+        logical_offset: u64,
+    ) -> Option<(Option<u64>, u64)> {
+        let bpc = u64::from(bytes_per_cluster);
+        if bpc == 0 {
+            return None;
+        }
+        if self
+            .run_start_vcn
+            .checked_mul(bpc)
+            .is_none_or(|start_bytes| logical_offset < start_bytes)
+        {
+            self.run_idx = 0;
+            self.run_start_vcn = 0;
+        }
+
+        while let Some(run) = self.runs.get(self.run_idx) {
+            let run_start_bytes = self.run_start_vcn.checked_mul(bpc)?;
+            let run_bytes = run.cluster_count.checked_mul(bpc)?;
+            let run_end_bytes = run_start_bytes.checked_add(run_bytes)?;
+            if logical_offset < run_end_bytes {
+                let within = logical_offset - run_start_bytes;
+                let avail = run_end_bytes - logical_offset;
+                let phys = match run.lcn {
+                    Some(lcn) => Some(lcn.checked_mul(bpc)?.checked_add(within)?),
+                    None => None,
+                };
+                return Some((phys, avail));
+            }
+            self.run_start_vcn = self.run_start_vcn.checked_add(run.cluster_count)?;
+            self.run_idx += 1;
+        }
+        None
+    }
+
+    /// Slices `[start_vcn, start_vcn + count)` into `out`, advancing the internal cursor.
+    pub fn slice_vcn_window(&mut self, start_vcn: u64, count: u64, out: &mut Vec<DataRun>) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        if start_vcn < self.run_start_vcn {
+            self.run_idx = 0;
+            self.run_start_vcn = 0;
+        }
+        let end_vcn = start_vcn.saturating_add(count);
+
+        while let Some(run) = self.runs.get(self.run_idx) {
+            let run_end = self.run_start_vcn.saturating_add(run.cluster_count);
+            if run_end <= start_vcn {
+                self.run_start_vcn = run_end;
+                self.run_idx += 1;
+                continue;
+            }
+            break;
+        }
+
+        let mut idx = self.run_idx;
+        let mut cursor = self.run_start_vcn;
+        while let Some(run) = self.runs.get(idx) {
+            if cursor >= end_vcn {
+                break;
+            }
+            let run_end = cursor.saturating_add(run.cluster_count);
+            let s = start_vcn.max(cursor);
+            let e = end_vcn.min(run_end);
+            let take = e.saturating_sub(s);
+            if take > 0 {
+                let lcn = run.lcn.and_then(|base| base.checked_add(s - cursor));
+                out.push(DataRun {
+                    lcn,
+                    cluster_count: take,
+                });
+            }
+            cursor = run_end;
+            idx += 1;
+        }
+    }
+}
+
 /// Reads a bounded non-resident attribute payload (such as `$ATTRIBUTE_LIST` or `$Bitmap`)
 /// strictly rejecting sparse/overflowing runs or payloads exceeding `max_bytes`.
 pub fn read_runs_into_vec(
@@ -632,9 +758,10 @@ pub fn read_runs_into_vec(
         return Err(MftParseError::AttrListTooLarge(real_size));
     }
     let mut out = vec![0u8; size_usize];
+    let mut cursor = DataRunCursor::new(runs);
     let mut pos = 0u64;
     while pos < real_size {
-        let Some((phys_opt, avail)) = map_runs_offset(runs, bpb.bytes_per_cluster, pos) else {
+        let Some((phys_opt, avail)) = cursor.map_offset(bpb.bytes_per_cluster, pos) else {
             break;
         };
         let to_read = (real_size - pos).min(avail);
@@ -856,6 +983,8 @@ pub fn stitch_non_resident_extents(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedData {
     Empty,
+    /// Non-zero file whose unnamed `$DATA` attribute is missing or has a corrupt Runlist.
+    MissingMapping,
     Resident(Vec<u8>),
     NonResident {
         runs: Vec<DataRun>,
@@ -898,6 +1027,8 @@ pub fn resolve_complete_record(
     let mut std_info = base.std_info;
     let mut file_names = base.file_names;
     let mut primary_data = base.primary_data;
+    let mut data_mapping_corrupt = base.data_mapping_corrupt;
+    let mut corrupt_data_real_size = base.corrupt_data_real_size;
     let mut has_wof_stream = base.has_wof_stream;
     let mut has_wof_reparse = base.has_wof_reparse;
 
@@ -962,6 +1093,10 @@ pub fn resolve_complete_record(
             }
             file_names.extend(ext_rec.file_names);
             primary_data.extend(ext_rec.primary_data);
+            data_mapping_corrupt |= ext_rec.data_mapping_corrupt;
+            if let Some(sz) = ext_rec.corrupt_data_real_size {
+                corrupt_data_real_size = Some(corrupt_data_real_size.unwrap_or(0).max(sz));
+            }
             has_wof_stream |= ext_rec.has_wof_stream;
             has_wof_reparse |= ext_rec.has_wof_reparse;
         }
@@ -1013,20 +1148,32 @@ pub fn resolve_complete_record(
         let (runs, stitched_real_size) = stitch_non_resident_extents(&non_res_extents)?;
         let capped_real = stitched_real_size.min(bpb.volume_size_bytes);
         let init_size = head.initialized_size.min(capped_real);
-        (
-            capped_real,
-            ResolvedData::NonResident {
-                runs,
-                initialized_size: init_size,
-                compression_unit: head.compression_unit,
-            },
-        )
+        if data_mapping_corrupt || (init_size > 0 && runs.is_empty()) {
+            (capped_real, ResolvedData::MissingMapping)
+        } else {
+            (
+                capped_real,
+                ResolvedData::NonResident {
+                    runs,
+                    initialized_size: init_size,
+                    compression_unit: head.compression_unit,
+                },
+            )
+        }
     } else if let Some((_, bytes)) = resident_opt {
         let sz = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         (sz, ResolvedData::Resident(bytes))
     } else {
-        let fallback_sz = best_file_name.as_ref().map(|f| f.real_size).unwrap_or(0);
-        (fallback_sz.min(bpb.volume_size_bytes), ResolvedData::Empty)
+        let fallback_sz = corrupt_data_real_size
+            .filter(|&sz| sz > 0)
+            .or_else(|| best_file_name.as_ref().map(|f| f.real_size))
+            .unwrap_or(0)
+            .min(bpb.volume_size_bytes);
+        if fallback_sz == 0 && !data_mapping_corrupt {
+            (0, ResolvedData::Empty)
+        } else {
+            (fallback_sz, ResolvedData::MissingMapping)
+        }
     };
 
     let is_encrypted = std_encrypted || (data_flags & ATTR_FLAG_ENCRYPTED) != 0;

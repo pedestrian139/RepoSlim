@@ -155,9 +155,15 @@ fn execute_cached_target(
     if cached.category == "rust-target"
         && verified.rule_id == "rust-target"
         && keep_rust_release
-        && has_non_symlink_release_dir(&verified.fs_path)
     {
-        return clean_rust_target_preserving_release(&verified, mode);
+        #[cfg(unix)]
+        if let Some(release_id) = probe_non_symlink_release_identity(&verified.fs_path) {
+            return clean_rust_target_preserving_release(&verified, mode, Some(release_id));
+        }
+        #[cfg(not(unix))]
+        if has_non_symlink_release_dir(&verified.fs_path) {
+            return clean_rust_target_preserving_release(&verified, mode, None);
+        }
     }
 
     clean_whole_target(&verified, mode)
@@ -237,6 +243,7 @@ fn clean_whole_target(target: &VerifiedTarget, mode: CleanMode) -> TargetCleanOu
 fn clean_rust_target_preserving_release(
     target: &VerifiedTarget,
     mode: CleanMode,
+    release_identity: Option<(u64, u64)>,
 ) -> TargetCleanOutcome {
     let entries = match std::fs::read_dir(&target.fs_path) {
         Ok(rd) => rd,
@@ -292,6 +299,20 @@ fn clean_rust_target_preserving_release(
                 continue;
             }
         };
+
+        #[cfg(unix)]
+        if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+            use std::os::unix::fs::MetadataExt;
+            if should_skip_release_entry(
+                &entry.file_name(),
+                Some((meta.dev(), meta.ino())),
+                release_identity,
+            ) {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = release_identity;
 
         if is_symlink_or_reparse(&meta) {
             // Unlink only the link/junction itself; never touch or traverse its target.
@@ -407,12 +428,37 @@ fn clean_rust_target_preserving_release(
     }
 }
 
+#[cfg(not(unix))]
 fn has_non_symlink_release_dir(target_fs: &Path) -> bool {
     let release_fs = target_fs.join("release");
     match std::fs::symlink_metadata(&release_fs) {
         Ok(meta) => !is_symlink_or_reparse(&meta) && meta.is_dir(),
         Err(_) => false,
     }
+}
+
+#[cfg(unix)]
+fn probe_non_symlink_release_identity(target_fs: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let release_fs = target_fs.join("release");
+    let meta = std::fs::symlink_metadata(&release_fs).ok()?;
+    if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn should_skip_release_entry(
+    name: &OsStr,
+    entry_identity: Option<(u64, u64)>,
+    release_identity: Option<(u64, u64)>,
+) -> bool {
+    if is_release_dir_name(name) {
+        return true;
+    }
+    matches!((entry_identity, release_identity), (Some(a), Some(b)) if a == b)
 }
 
 fn is_release_dir_name(name: &OsStr) -> bool {
@@ -829,5 +875,31 @@ mod tests {
 
         assert_eq!(fs::read(&other_nm_file).unwrap(), vec![b'P'; 1024]);
         let _ = fs::remove_dir(&project);
+    }
+
+    #[test]
+    fn should_skip_release_entry_matches_unix_identity_for_capitalized_release() {
+        assert!(should_skip_release_entry(
+            OsStr::new("Release"),
+            Some((1, 42)),
+            Some((1, 42)),
+        ));
+        #[cfg(not(windows))]
+        assert!(!should_skip_release_entry(
+            OsStr::new("Release"),
+            Some((1, 99)),
+            Some((1, 42)),
+        ));
+        #[cfg(windows)]
+        assert!(should_skip_release_entry(
+            OsStr::new("Release"),
+            Some((1, 99)),
+            Some((1, 42)),
+        ));
+        assert!(should_skip_release_entry(
+            OsStr::new("release"),
+            None,
+            None,
+        ));
     }
 }

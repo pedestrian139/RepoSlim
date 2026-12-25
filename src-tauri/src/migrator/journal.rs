@@ -674,6 +674,14 @@ where
                     pending_source_path: None,
                 }
             } else if is_existing_real_dir(&restore) {
+                // Guard against data divergence if `<target>` was modified before reboot.
+                if path_exists_no_follow(&target) && !trees_content_equal(&restore, &target)? {
+                    return Err(MigratorError::JournalError(format!(
+                        "检测到回迁暂存目录 {} 与目标目录 {} 内容不一致（重启前目标目录可能已被新增或修改）；为防止丢失新数据，已中止自动删除并完整保留两份目录与 WAL 日志，请手动核对后处理",
+                        clean_display_path(&restore),
+                        clean_display_path(&target)
+                    )));
+                }
                 // Crashed after removing junction (or with partial reparse point) before rename completed.
                 if source_is_reparse {
                     remove_junction_only(&source)?;
@@ -1464,6 +1472,52 @@ mod tests {
             fs::read(dst.join("keep.dat")).unwrap(),
             b"do-not-delete-before-cleaning"
         );
+        assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
+        assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_swapping_recovery_aborts_when_restore_and_target_diverge() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+        let lock = MigrationLock::new();
+
+        let src = tmp.path().join("DivergedRestoreApp");
+        let dst = tmp.path().join("Migrated/DivergedRestoreApp");
+        let rst = append_path_suffix(&src, RESTORE_DIR_SUFFIX);
+
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("data.bin"), b"old-snapshot").unwrap();
+        fs::write(dst.join("new_user_work.db"), b"written-before-reboot").unwrap();
+        fs::create_dir_all(&rst).unwrap();
+        fs::write(rst.join("data.bin"), b"old-snapshot").unwrap();
+
+        let rec = MigrationRecord {
+            id: "tx-restore-diverged".to_string(),
+            app_name: "DivergedRestoreApp".to_string(),
+            source_path: clean_display_path(&src),
+            target_path: clean_display_path(&dst),
+            total_bytes: 12,
+            total_files: 1,
+            migrated_at: 1_700_000_000_000,
+            requires_admin: false,
+        };
+        upsert_migration_record(&app_data, rec).unwrap();
+
+        let mut j = make_journal(&src, &dst, JournalStage::RestoringSwapping);
+        j.tx_id = "tx-restore-diverged".to_string();
+        j.restore_path = Some(clean_display_path(&rst));
+        write_journal_atomic(&app_data, &j).unwrap();
+
+        let err = recover_incomplete_journal_with_lock(&app_data, &lock)
+            .expect_err("diverged restore staging and target must abort automatic deletion");
+        assert!(matches!(err, MigratorError::JournalError(_)));
+        assert!(!src.exists());
+        assert_eq!(
+            fs::read(dst.join("new_user_work.db")).unwrap(),
+            b"written-before-reboot"
+        );
+        assert_eq!(fs::read(rst.join("data.bin")).unwrap(), b"old-snapshot");
         assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
         assert!(read_journal(&app_data).unwrap().is_some());
     }
