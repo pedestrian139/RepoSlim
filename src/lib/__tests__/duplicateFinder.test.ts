@@ -12,6 +12,7 @@ import {
   pruneTrashedFromGroups,
   summarizeDuplicates,
   summarizeSelectionRisk,
+  summarizeTrashFailures,
   toggleFileSelection,
   type DuplicateFileEntry,
   type DuplicateGroup,
@@ -295,5 +296,34 @@ describe('duplicateFinder pure helpers', () => {
     expect(pruned[0].id).toBe('g-video');
     expect(pruned[0].files).toHaveLength(2);
     expect(pruned[0].reclaimableBytes).toBe(100 * MB);
+  });
+
+  it('summarizes batch trash failures concisely without leaking raw paths', () => {
+    const accessDenied =
+      '权限不足或文件受系统/管理员权限保护，请检查文件权限或以管理员身份运行（错误码 0x80270021）';
+    const inUse = '文件正被其他程序占用，请关闭相关程序后重试（错误码 0x80270027）';
+
+    expect(
+      summarizeTrashFailures([{ groupId: 'g1', path: 'D:\\a.pdf', reason: accessDenied }]),
+    ).toBe(`有 1 项未能移入回收站：${accessDenied}`);
+
+    const sixSame = Array.from({ length: 6 }, (_, i) => ({
+      groupId: 'g1',
+      path: `D:\\texlive\\2026\\file-${i}.pdf`,
+      reason: accessDenied,
+    }));
+    const sixMsg = summarizeTrashFailures(sixSame);
+    expect(sixMsg).toBe(`有 6 项未能移入回收站，主要原因：${accessDenied}`);
+    expect(sixMsg).not.toContain('texlive');
+    expect(sixMsg).not.toContain('\\\\');
+
+    const mixed = [
+      ...sixSame.slice(0, 4),
+      { groupId: 'g2', path: 'D:\\b.pdf', reason: inUse },
+      { groupId: 'g3', path: 'D:\\c.pdf', reason: '文件为只读属性或受写保护，无法移入回收站（错误码 0x8027003F）' },
+    ];
+    expect(summarizeTrashFailures(mixed)).toBe(
+      `有 6 项未能移入回收站，主要原因：${accessDenied}（另有 2 项因其他原因失败）`,
+    );
   });
 });

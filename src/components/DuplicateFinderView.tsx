@@ -38,6 +38,7 @@ import {
   scanDuplicateFiles,
   summarizeDuplicates,
   summarizeSelectionRisk,
+  summarizeTrashFailures,
   toggleFileSelection,
   trashDuplicateFiles,
   type DuplicateCategory,
@@ -307,11 +308,14 @@ export function DuplicateFinderView({ active, os, onCleaned, onNotify }: Props) 
           message: `已将 ${result.succeededCount} 个重复文件移入回收站，释放 ${formatBytes(result.freedBytes)}`,
         });
       } else {
-        const firstReason = result.failedItems[0]?.reason ?? '部分文件清理失败';
-        setError(`有 ${result.failedItems.length} 项未能移入回收站：${firstReason}`);
+        const failureSummary = summarizeTrashFailures(result.failedItems);
+        setError(failureSummary);
         onNotify({
           type: 'warning',
-          message: `已移入回收站 ${result.succeededCount} 项，${result.failedItems.length} 项被安全护栏拦截或失败`,
+          message:
+            result.succeededCount > 0
+              ? `已移入回收站 ${result.succeededCount} 项；${failureSummary}`
+              : failureSummary,
         });
       }
     } catch (e) {

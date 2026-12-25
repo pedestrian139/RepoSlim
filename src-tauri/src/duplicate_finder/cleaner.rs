@@ -18,7 +18,7 @@ use super::{
     TrashDuplicateGroupPayload, TrashDuplicateResult,
 };
 use crate::audit;
-use crate::cleaner::prepare_trash_path;
+use crate::cleaner::{format_trash_error, prepare_trash_path};
 use crate::models::{AuditLogEntry, AuditStatus, CleanMode};
 use crate::rules::path_norm::has_reparse_ancestor;
 use crate::rules::{is_symlink_or_reparse, strip_verbatim_prefix, to_fs_path};
@@ -425,8 +425,7 @@ pub fn trash_duplicate_groups(
     audit_log_path: Option<&Path>,
 ) -> TrashDuplicateResult {
     trash_duplicate_groups_with_trasher(groups, app_data_dir, audit_log_path, |path| {
-        trash::delete(path)
-            .map_err(|err| format!("移入回收站失败（文件可能正被占用或权限不足）：{err}"))
+        trash::delete(path).map_err(|err| format_trash_error(&err))
     })
 }
 

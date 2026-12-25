@@ -1435,3 +1435,147 @@ fn p_shred_6_audit_log_never_leaks_shredded_filename_or_path() {
     assert!(!raw_json.contains("executive_vault_private"));
     assert!(!raw_json.contains(&target.to_string_lossy().into_owned()));
 }
+
+#[test]
+fn p25_duplicate_safety_appdata_cache_texlive_mingw_and_anti_over_defense() {
+    let tmp = TempDir::new().unwrap();
+    let write = |rel: &str, data: &[u8]| {
+        let p = tmp.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+        p
+    };
+
+    // 1. Chromium/Electron cache chunks inside AppData/Roaming
+    let cache_bytes = vec![0xA1u8; 4000];
+    write(
+        "Users/Administrator/AppData/Roaming/Tencent/START/Cache/Cache_Data/f_000024",
+        &cache_bytes,
+    );
+    write(
+        "Users/Administrator/AppData/Roaming/Tencent/START/Cache/Cache_Data/f_000097",
+        &cache_bytes,
+    );
+
+    // 2. TeX Live sibling bin + texmf-dist PDFs
+    let tex_bytes = vec![0xA2u8; 4100];
+    write("texlive/2026/bin/windows/pdflatex.exe", b"mz");
+    write(
+        "texlive/2026/texmf-dist/doc/latex/latex-brochure/brochure-letter.pdf",
+        &tex_bytes,
+    );
+    write(
+        "texlive/2026/texmf-dist/doc/latex/latex-brochure/brochure.pdf",
+        &tex_bytes,
+    );
+
+    // 3. MinGW pure-.exe bin dir (no .dll inside x86_64-w64-mingw32/bin)
+    let mingw_bytes = vec![0xA3u8; 4200];
+    write("mingw64/bin/libgcc_s_seh-1.dll", b"dll");
+    write("mingw64/bin/objcopy.exe", &mingw_bytes);
+    write("mingw64/x86_64-w64-mingw32/bin/ar.exe", b"mz");
+    write("mingw64/x86_64-w64-mingw32/bin/as.exe", b"mz");
+    write("mingw64/x86_64-w64-mingw32/bin/ld.exe", b"mz");
+    write("mingw64/x86_64-w64-mingw32/bin/objcopy.exe", &mingw_bytes);
+
+    // 4. Unnamed custom toolchain with sibling `bin/windows` (3 exes) + `share/doc` PDFs
+    let custom_bytes = vec![0xA4u8; 4300];
+    write("CustomSuite/2026/bin/windows/a.exe", b"mz");
+    write("CustomSuite/2026/bin/windows/b.exe", b"mz");
+    write("CustomSuite/2026/bin/windows/c.exe", b"mz");
+    write("CustomSuite/2026/share/doc/manual_a.pdf", &custom_bytes);
+    write("CustomSuite/2026/share/doc/manual_b.pdf", &custom_bytes);
+
+    // 5. Anti-over-defense personal duplicates (must stay visible & Safe)
+    write("Downloads/ChromeSetup.exe", b"inst");
+    let jpg_bytes = vec![0xB1u8; 5000];
+    write("Downloads/photo.jpg", &jpg_bytes);
+    write("Desktop/photo_copy.jpg", &jpg_bytes);
+    let pdf_bytes = vec![0xB2u8; 5100];
+    write("Downloads/paper.pdf", &pdf_bytes);
+    write("Documents/paper_backup.pdf", &pdf_bytes);
+    let mp4_bytes = vec![0xB3u8; 5200];
+    write("Downloads/clip.mp4", &mp4_bytes);
+    write("Videos/clip_copy.mp4", &mp4_bytes);
+    let cache_doc_bytes = vec![0xB4u8; 5300];
+    write("Docs/Cache/report.pdf", &cache_doc_bytes);
+    write("Docs/Cache/report_copy.pdf", &cache_doc_bytes);
+    let work_bin_bytes = vec![0xB5u8; 5400];
+    write("Work/bin/notes.pdf", &work_bin_bytes);
+    write("Work/bin/notes_copy.pdf", &work_bin_bytes);
+
+    // Default protection mode (`skip_software_dirs = true`): all 4 traps hidden; all 5 personal groups Safe.
+    let req_default = DuplicateScanRequest {
+        roots: vec![tmp.path().to_string_lossy().into_owned()],
+        min_size_bytes: Some(1024),
+        skip_dev_dirs: Some(true),
+        skip_software_dirs: Some(true),
+        ignore_extensions: None,
+        ignore_dirs: None,
+    };
+    let res_default = scan_duplicate_files_with_progress(
+        &req_default,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(res_default.total_groups, 5);
+    assert!(res_default.hidden_protected_groups >= 1);
+    for trap_size in [4000u64, 4100, 4200, 4300] {
+        assert!(
+            res_default.groups.iter().all(|g| g.size_bytes != trap_size),
+            "trap group size={trap_size} must be hidden under default protection mode"
+        );
+    }
+    for ok_size in [5000u64, 5100, 5200, 5300, 5400] {
+        let g = res_default
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == ok_size)
+            .unwrap();
+        assert_eq!(
+            g.safety_tier,
+            DuplicateSafetyTier::Safe,
+            "personal group size={ok_size} must remain Safe"
+        );
+    }
+
+    // Defense Line 2 (`skip_software_dirs = false`): all 4 traps still classified Protected.
+    let req_all = DuplicateScanRequest {
+        roots: vec![tmp.path().to_string_lossy().into_owned()],
+        min_size_bytes: Some(1024),
+        skip_dev_dirs: Some(true),
+        skip_software_dirs: Some(false),
+        ignore_extensions: None,
+        ignore_dirs: None,
+    };
+    let res_all =
+        scan_duplicate_files_with_progress(&req_all, &AtomicBool::new(false), None, |_| {}).unwrap();
+    assert_eq!(res_all.hidden_protected_groups, 0);
+    assert_eq!(res_all.total_groups, 9);
+    for trap_size in [4000u64, 4100, 4200, 4300] {
+        let g = res_all
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == trap_size)
+            .unwrap();
+        assert_eq!(
+            g.safety_tier,
+            DuplicateSafetyTier::Protected,
+            "trap group size={trap_size} must be Protected"
+        );
+        assert!(g
+            .files
+            .iter()
+            .all(|f| f.safety_tier == DuplicateSafetyTier::Protected));
+    }
+    for ok_size in [5000u64, 5100, 5200, 5300, 5400] {
+        let g = res_all
+            .groups
+            .iter()
+            .find(|g| g.size_bytes == ok_size)
+            .unwrap();
+        assert_eq!(g.safety_tier, DuplicateSafetyTier::Safe);
+    }
+}

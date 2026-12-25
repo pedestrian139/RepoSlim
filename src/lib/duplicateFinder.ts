@@ -491,6 +491,32 @@ export function pruneTrashedFromGroups(
   return updated;
 }
 
+export function summarizeTrashFailures(
+  failedItems: readonly TrashDuplicateFailure[],
+): string {
+  const counts = new Map<string, number>();
+  for (const item of failedItems) {
+    const reason = item.reason.trim() || '部分文件未能移入回收站';
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  let topReason = '部分文件未能移入回收站';
+  let topCount = 0;
+  for (const [reason, count] of counts) {
+    if (count > topCount) {
+      topReason = reason;
+      topCount = count;
+    }
+  }
+  if (failedItems.length <= 1) {
+    return `有 1 项未能移入回收站：${topReason}`;
+  }
+  if (counts.size === 1) {
+    return `有 ${failedItems.length} 项未能移入回收站，主要原因：${topReason}`;
+  }
+  const others = failedItems.length - topCount;
+  return `有 ${failedItems.length} 项未能移入回收站，主要原因：${topReason}（另有 ${others} 项因其他原因失败）`;
+}
+
 export function formatPhaseLabel(phase: DuplicateScanPhase): string {
   switch (phase) {
     case 'traversing':

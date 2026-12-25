@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audit;
 use crate::cleaner::{
-    clear_readonly, prepare_trash_path, remove_dir_recursive, remove_symlink_or_reparse,
-    verify_target_before_delete, CleanRequestItem, VerifiedTarget,
+    clear_readonly, format_trash_error, prepare_trash_path, remove_dir_recursive,
+    remove_symlink_or_reparse, verify_target_before_delete, CleanRequestItem, VerifiedTarget,
 };
 use crate::models::{
     AuditLogEntry, AuditStatus, CleanFailure, CleanMode, CleanReport, CleanRequest,
@@ -224,10 +224,7 @@ fn clean_whole_target(target: &VerifiedTarget, mode: CleanMode) -> TargetCleanOu
                     freed_bytes: 0,
                     failures: vec![CleanFailure {
                         path: target.display_path.display().to_string(),
-                        reason: format!(
-                            "failed to move {} to recycle bin: {err}",
-                            target.display_path.display()
-                        ),
+                        reason: format_trash_error(&err),
                     }],
                 },
             }
@@ -356,9 +353,7 @@ fn clean_rust_target_preserving_release(
                         Err(err) => {
                             failures.push(CleanFailure {
                                 path: child_display,
-                                reason: format!(
-                                    "failed to move child directory to recycle bin: {err}"
-                                ),
+                                reason: format_trash_error(&err),
                             });
                         }
                     }
@@ -397,7 +392,7 @@ fn clean_rust_target_preserving_release(
                         Err(err) => {
                             failures.push(CleanFailure {
                                 path: child_display,
-                                reason: format!("failed to move file to recycle bin: {err}"),
+                                reason: format_trash_error(&err),
                             });
                         }
                     }

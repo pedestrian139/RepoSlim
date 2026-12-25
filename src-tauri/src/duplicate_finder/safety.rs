@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{comparable_path_key, key_is_same_or_descendant, DuplicateFileEntry, DuplicateGroup};
-use crate::rules::{to_fs_path, user_home_dir};
+use crate::rules::{is_symlink_or_reparse, to_fs_path, user_home_dir};
 
 /// Maximum upward directory levels inspected when detecting portable/green software roots
 /// (deep enough to reach Electron `Resources/` or Flutter `data/flutter_assets/...` roots).
@@ -304,7 +304,30 @@ fn normalized_path_segments(path: &Path) -> (bool, Vec<String>) {
     (is_posix_root, segments)
 }
 
-/// Pure path-segment matcher for known installed software, game library, and macOS bundle paths.
+/// Returns the index immediately after `appdata/{local,locallow,roaming}` when `segments`
+/// lies inside a Windows AppData container, excluding `AppData/Local/{Temp,Tmp}` so temporary
+/// files and test sandboxes are never misclassified as installed software.
+fn is_in_appdata_container(segments: &[String]) -> Option<usize> {
+    for idx in 0..segments.len().saturating_sub(1) {
+        if segments[idx] == "appdata" {
+            let next = segments[idx + 1].as_str();
+            if matches!(next, "local" | "locallow" | "roaming") {
+                if next == "local"
+                    && segments
+                        .get(idx + 2)
+                        .is_some_and(|s| matches!(s.as_str(), "temp" | "tmp"))
+                {
+                    return None;
+                }
+                return Some(idx + 2);
+            }
+        }
+    }
+    None
+}
+
+/// Pure path-segment matcher for known installed software, game library, toolchain, internal
+/// cache, and macOS bundle paths.
 pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
     let (is_posix_root, segments) = normalized_path_segments(path);
     if segments.is_empty() {
@@ -332,6 +355,53 @@ pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
             return Some("位于系统或已安装软件目录");
         }
 
+        // Known standalone toolchains, SDKs, and TeX distributions
+        if matches!(
+            seg.as_str(),
+            "texlive"
+                | "texmf-dist"
+                | "texmf-var"
+                | "texmf-config"
+                | "miktex"
+                | "mingw64"
+                | "mingw32"
+                | "msys64"
+                | "msys32"
+                | "cygwin64"
+                | "cygwin"
+                | "llvm"
+                | "android-sdk"
+                | "x86_64-w64-mingw32"
+                | "i686-w64-mingw32"
+                | "aarch64-w64-mingw32"
+        ) {
+            return Some("位于开发工具链或排版发行版目录");
+        }
+
+        // Unmistakable browser/Electron/GPU internal cache directories
+        if matches!(
+            seg.as_str(),
+            "code cache"
+                | "gpucache"
+                | "dawncache"
+                | "dawnwebgpucache"
+                | "dawngraphitecache"
+                | "grshadercache"
+                | "shadercache"
+                | "d3dscache"
+                | "glcache"
+                | "blob_storage"
+                | "indexeddb"
+                | "local storage"
+                | "session storage"
+                | "ebwebview"
+                | "crashpad"
+                | "cacheddata"
+                | "cachedextensions"
+        ) {
+            return Some("位于应用或浏览器内部缓存目录");
+        }
+
         // macOS application bundles (`*.app`) and `/Applications`
         if seg.ends_with(".app") || (is_posix_root && idx == 0 && seg == "applications") {
             return Some("位于应用程序包目录");
@@ -339,6 +409,15 @@ pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
 
         // Two-segment pairs
         if let Some(next) = segments.get(idx + 1) {
+            if (seg == "cache" && next == "cache_data")
+                || (seg == "service worker"
+                    && matches!(next.as_str(), "cachestorage" | "scriptcache"))
+            {
+                return Some("位于应用或浏览器内部缓存目录");
+            }
+            if seg == "android" && next == "sdk" {
+                return Some("位于开发工具链或排版发行版目录");
+            }
             if (seg == "steam" && next == "steamapps")
                 || (seg == "gog galaxy" && next == "games")
                 || (seg == "ubisoft game launcher" && next == "games")
@@ -346,7 +425,11 @@ pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
                 || (seg == "library"
                     && matches!(
                         next.as_str(),
-                        "application support" | "containers" | "group containers" | "frameworks"
+                        "application support"
+                            | "caches"
+                            | "containers"
+                            | "group containers"
+                            | "frameworks"
                     ))
             {
                 return Some("位于已安装软件或游戏库目录");
@@ -354,16 +437,113 @@ pub fn known_software_path_pattern(path: &Path) -> Option<&'static str> {
         }
     }
 
+    // Scoped AppData internal data/cache subtrees (never triggers on `D:\Docs\Cache` or `%TEMP%`).
+    if let Some(sub_start) = is_in_appdata_container(&segments) {
+        if segments[sub_start..].iter().any(|seg| {
+            matches!(
+                seg.as_str(),
+                "cache"
+                    | "caches"
+                    | "cache2"
+                    | "cache_data"
+                    | "user data"
+                    | "profiles"
+                    | "webview"
+                    | "webview2"
+                    | "crashdumps"
+                    | "logs"
+                    | "tdata"
+                    | "leveldb"
+                    | "databases"
+                    | "extensions"
+                    | "plugins"
+                    | "resources"
+                    | "assets"
+                    | "locales"
+                    | "dictionaries"
+                    | "updates"
+                    | "squirrel"
+                    | "cef"
+                    | "webcache"
+                    | "thumbnails"
+            )
+        }) {
+            return Some("位于 AppData 应用缓存或内部数据目录");
+        }
+    }
+
     None
 }
 
-/// Inspects a single directory (reading at most [`MAX_PROBE_ENTRIES_PER_DIR`] entries) for strong
-/// software-runtime signatures without flagging ordinary personal folders that merely hold `.exe`
-/// installers.
-fn inspect_single_dir_runtime(dir: &Path) -> Option<&'static str> {
+fn is_bin_dir_name(lower: &str) -> bool {
+    matches!(lower, "bin" | "bin64" | "bin32")
+}
+
+fn is_arch_subdir_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "windows"
+            | "win64"
+            | "win32"
+            | "x64"
+            | "x86_64"
+            | "x86"
+            | "arm64"
+            | "mingw64"
+            | "mingw32"
+            | "ucrt64"
+            | "clang64"
+    )
+}
+
+fn is_toolchain_companion_dir_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "lib"
+            | "lib64"
+            | "lib32"
+            | "libexec"
+            | "include"
+            | "share"
+            | "texmf-dist"
+            | "tlpkg"
+            | "jre"
+            | "jmods"
+    )
+}
+
+fn has_non_symlink_companion_dir(root: &Path) -> bool {
+    const COMPANIONS: &[&str] = &[
+        "lib",
+        "lib64",
+        "lib32",
+        "libexec",
+        "include",
+        "share",
+        "texmf-dist",
+        "tlpkg",
+    ];
+    COMPANIONS.iter().any(|name| {
+        fs::symlink_metadata(to_fs_path(&root.join(name)))
+            .ok()
+            .is_some_and(|meta| !is_symlink_or_reparse(&meta) && meta.is_dir())
+    })
+}
+
+#[derive(Default)]
+struct DirProbeStats {
+    strong_hit: Option<&'static str>,
+    exe_count: usize,
+    safe_personal_count: usize,
+    bin_subdirs: Vec<PathBuf>,
+    arch_subdirs: Vec<PathBuf>,
+    has_toolchain_companion: bool,
+}
+
+fn inspect_dir_entries(dir: &Path) -> Option<DirProbeStats> {
     let entries = fs::read_dir(to_fs_path(dir)).ok()?;
+    let mut stats = DirProbeStats::default();
     let mut native_lib_count = 0usize;
-    let mut exe_count = 0usize;
 
     for entry in entries.take(MAX_PROBE_ENTRIES_PER_DIR).flatten() {
         let name_os = entry.file_name();
@@ -372,24 +552,110 @@ fn inspect_single_dir_runtime(dir: &Path) -> Option<&'static str> {
         };
         let lower = name_str.to_ascii_lowercase();
 
+        // Do not follow symlinks or junctions when inspecting child directory structure.
+        if let Ok(ft) = entry.file_type() {
+            if !ft.is_symlink() && ft.is_dir() {
+                if is_bin_dir_name(&lower) && stats.bin_subdirs.len() < 2 {
+                    stats.bin_subdirs.push(entry.path());
+                } else if is_arch_subdir_name(&lower) && stats.arch_subdirs.len() < 2 {
+                    stats.arch_subdirs.push(entry.path());
+                }
+                if is_toolchain_companion_dir_name(&lower) {
+                    stats.has_toolchain_companion = true;
+                }
+                continue;
+            }
+        }
+
         if STRONG_RUNTIME_FILENAMES.contains(&lower.as_str())
             || lower.ends_with(".asar")
             || lower.ends_with(".runtimeconfig.json")
             || lower.ends_with(".deps.json")
         {
-            return Some("所在目录含软件运行包/卸载程序特征");
+            stats.strong_hit = Some("所在目录含软件运行包/卸载程序特征");
+            return Some(stats);
         }
 
         if let Some((_, ext)) = lower.rsplit_once('.') {
             if NATIVE_LIB_EXTS.contains(&ext) {
                 native_lib_count += 1;
             } else if ext == "exe" {
-                exe_count += 1;
+                stats.exe_count += 1;
+            } else if is_safe_personal_ext(ext) {
+                stats.safe_personal_count += 1;
             }
         }
 
-        if native_lib_count >= 2 || (native_lib_count >= 1 && exe_count >= 1) {
-            return Some("所在目录含运行库与可执行组件簇");
+        if native_lib_count >= 2 || (native_lib_count >= 1 && stats.exe_count >= 1) {
+            stats.strong_hit = Some("所在目录含运行库与可执行组件簇");
+            return Some(stats);
+        }
+    }
+
+    Some(stats)
+}
+
+/// Inspects a single directory (reading at most [`MAX_PROBE_ENTRIES_PER_DIR`] entries) for strong
+/// software-runtime signatures, pure-`.exe` toolchain `bin/` directories, and sibling `bin/`
+/// toolchain roots without flagging ordinary personal folders.
+fn inspect_single_dir_runtime(dir: &Path) -> Option<&'static str> {
+    let stats = inspect_dir_entries(dir)?;
+    if stats.strong_hit.is_some() {
+        return stats.strong_hit;
+    }
+
+    let dir_lower = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let parent_lower = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // Pure-`.exe` toolchain `bin/` or `bin/<arch>/` (skipped if personal files sit alongside).
+    if stats.safe_personal_count == 0 {
+        let is_bin = dir_lower.as_deref().is_some_and(is_bin_dir_name);
+        let is_bin_arch = dir_lower.as_deref().is_some_and(is_arch_subdir_name)
+            && parent_lower.as_deref().is_some_and(is_bin_dir_name);
+        if is_bin || is_bin_arch {
+            if stats.exe_count >= 8 {
+                return Some("所在目录含多可执行工具链组件");
+            }
+            if stats.exe_count >= 3 {
+                let toolchain_root = if is_bin {
+                    dir.parent()
+                } else {
+                    dir.parent().and_then(|p| p.parent())
+                };
+                if toolchain_root.is_some_and(has_non_symlink_companion_dir) {
+                    return Some("所在目录为工具链可执行文件目录");
+                }
+            }
+        }
+    }
+
+    // Sibling `bin/` check when probing a toolchain root that also holds `lib/`/`share/`/`texmf-dist/`.
+    if stats.has_toolchain_companion && !stats.bin_subdirs.is_empty() {
+        for bin_dir in &stats.bin_subdirs {
+            if let Some(bin_stats) = inspect_dir_entries(bin_dir) {
+                if bin_stats.strong_hit.is_some() {
+                    return Some("同级 bin 目录含软件运行库与可执行组件");
+                }
+                if bin_stats.exe_count >= 3 && bin_stats.safe_personal_count == 0 {
+                    return Some("同级 bin 目录含工具链可执行组件");
+                }
+                for arch_dir in &bin_stats.arch_subdirs {
+                    if let Some(arch_stats) = inspect_dir_entries(arch_dir) {
+                        if arch_stats.strong_hit.is_some()
+                            || (arch_stats.exe_count >= 3 && arch_stats.safe_personal_count == 0)
+                        {
+                            return Some("同级 bin 目录含工具链可执行组件");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -504,6 +770,15 @@ fn classify_file_entry(
     if !parent_path.as_os_str().is_empty() {
         if let Some(dir_reason) = probe_software_dir_cached(parent_path, ctx, dir_cache) {
             return (DuplicateSafetyTier::Protected, Some(dir_reason.to_string()));
+        }
+        // Non-personal files inside AppData (excluding Local/Temp) are internal app data/cache blobs.
+        if !is_safe_personal_ext(ext)
+            && is_in_appdata_container(&normalized_path_segments(parent_path).1).is_some()
+        {
+            return (
+                DuplicateSafetyTier::Protected,
+                Some("位于 AppData 应用数据目录的内部程序或缓存文件".to_string()),
+            );
         }
     }
 
@@ -854,5 +1129,144 @@ mod tests {
         // Non-software paths with mixed slashes must remain None in pattern matcher.
         assert!(known_software_path_pattern(Path::new(r"D:\Downloads\Holiday")).is_none());
         assert!(known_software_path_pattern(Path::new("/Users/dev/Downloads")).is_none());
+    }
+
+    #[test]
+    fn protects_real_world_appdata_cache_texlive_mingw_and_sibling_bin_toolchains() {
+        let tmp = tempdir().unwrap();
+        let ctx = SoftwareDirContext::new(None);
+
+        // 1. Real-world path-level regressions (all 3 reported samples).
+        let path_traps = [
+            (
+                r"C:\Users\Administrator\AppData\Roaming\Tencent\START\Cache\Cache_Data",
+                "f_000024",
+                "",
+            ),
+            (
+                r"C:\Users\Administrator\AppData\Roaming\Tencent\START\Cache\Cache_Data",
+                "f_000097",
+                "",
+            ),
+            (
+                r"D:\texlive\2026\texmf-dist\doc\latex\latex-brochure",
+                "brochure-letter.pdf",
+                "pdf",
+            ),
+            (
+                r"D:\texlive\2026\texmf-dist\doc\latex\latex-brochure",
+                "brochure.pdf",
+                "pdf",
+            ),
+            (
+                r"D:\mingw64\x86_64-w64-mingw32\bin",
+                "objcopy.exe",
+                "exe",
+            ),
+        ];
+        for (parent, name, ext) in path_traps {
+            assert!(
+                known_software_path_pattern(Path::new(parent)).is_some(),
+                "expected software pattern match for {parent}"
+            );
+            let entry = DuplicateFileEntry {
+                path: format!(r"{parent}\{name}"),
+                name: name.to_string(),
+                parent_dir: parent.to_string(),
+                extension: ext.to_string(),
+                size_bytes: 4096,
+                modified_ms: 1_700_000_000_000,
+                safety_tier: DuplicateSafetyTier::Safe,
+                safety_reason: None,
+            };
+            let mut groups = vec![make_group(vec![entry.clone(), entry])];
+            classify_duplicate_groups(&mut groups, &ctx);
+            assert_eq!(groups[0].safety_tier, DuplicateSafetyTier::Protected);
+        }
+
+        // 2. Unnamed toolchain with sibling `bin/<arch>/` pure-`.exe` + `share/doc/` PDFs.
+        let suite_root = tmp.path().join("CustomSuite").join("2026");
+        for exe in ["tool_a.exe", "tool_b.exe", "tool_c.exe"] {
+            touch(&suite_root.join("bin").join("windows").join(exe), b"mz");
+        }
+        let doc1 = suite_root.join("share").join("doc").join("guide_a.pdf");
+        let doc2 = suite_root.join("share").join("doc").join("guide_b.pdf");
+        touch(&doc1, b"pdf");
+        touch(&doc2, b"pdf");
+
+        // 3. Unnamed cross-compiler pure-`.exe` `bin/` with sibling `lib/`.
+        let gcc_root = tmp.path().join("CustomGcc").join("target-triplet");
+        let objcopy1 = gcc_root.join("bin").join("objcopy.exe");
+        let objcopy2 = tmp.path().join("CustomGcc").join("bin").join("objcopy.exe");
+        for exe in ["ar.exe", "as.exe", "ld.exe"] {
+            touch(&gcc_root.join("bin").join(exe), b"mz");
+        }
+        touch(&objcopy1, b"mz");
+        touch(&objcopy2, b"mz");
+        fs::create_dir_all(gcc_root.join("lib")).unwrap();
+
+        let mut struct_groups = vec![
+            make_group(vec![make_entry(&doc1), make_entry(&doc2)]),
+            make_group(vec![make_entry(&objcopy1), make_entry(&objcopy2)]),
+        ];
+        classify_duplicate_groups(&mut struct_groups, &ctx);
+        assert_eq!(struct_groups[0].safety_tier, DuplicateSafetyTier::Protected);
+        assert_eq!(struct_groups[1].safety_tier, DuplicateSafetyTier::Protected);
+
+        // 4. AppData non-cache personal PDF stays Safe; extensionless AppData blob is Protected.
+        let appdata_pdf = DuplicateFileEntry {
+            path: r"C:\Users\Administrator\AppData\Roaming\MyExports\report.pdf".to_string(),
+            name: "report.pdf".to_string(),
+            parent_dir: r"C:\Users\Administrator\AppData\Roaming\MyExports".to_string(),
+            extension: "pdf".to_string(),
+            size_bytes: 2048,
+            modified_ms: 1_700_000_000_000,
+            safety_tier: DuplicateSafetyTier::Safe,
+            safety_reason: None,
+        };
+        let appdata_blob = DuplicateFileEntry {
+            path: r"C:\Users\Administrator\AppData\Roaming\SomeApp\state_blob".to_string(),
+            name: "state_blob".to_string(),
+            parent_dir: r"C:\Users\Administrator\AppData\Roaming\SomeApp".to_string(),
+            extension: String::new(),
+            size_bytes: 2048,
+            modified_ms: 1_700_000_000_000,
+            safety_tier: DuplicateSafetyTier::Safe,
+            safety_reason: None,
+        };
+        let mut appdata_groups = vec![
+            make_group(vec![appdata_pdf.clone(), appdata_pdf]),
+            make_group(vec![appdata_blob.clone(), appdata_blob]),
+        ];
+        classify_duplicate_groups(&mut appdata_groups, &ctx);
+        assert_eq!(appdata_groups[0].safety_tier, DuplicateSafetyTier::Safe);
+        assert_eq!(appdata_groups[1].safety_tier, DuplicateSafetyTier::Protected);
+
+        // 5. Anti-over-defense: user-owned `Docs\Cache` and `Work\bin` remain Safe / Caution.
+        let docs_cache_a = tmp.path().join("Docs").join("Cache").join("report.pdf");
+        let docs_cache_b = tmp.path().join("Docs").join("Cache").join("report_copy.pdf");
+        touch(&docs_cache_a, b"pdf");
+        touch(&docs_cache_b, b"pdf");
+
+        let work_bin = tmp.path().join("Work").join("bin");
+        touch(&work_bin.join("AppSetup.exe"), b"inst");
+        touch(&work_bin.join("AppSetup (1).exe"), b"inst");
+        let work_note_a = work_bin.join("notes.pdf");
+        let work_note_b = tmp.path().join("Work").join("notes_backup.pdf");
+        touch(&work_note_a, b"pdf");
+        touch(&work_note_b, b"pdf");
+
+        let mut personal_groups = vec![
+            make_group(vec![make_entry(&docs_cache_a), make_entry(&docs_cache_b)]),
+            make_group(vec![make_entry(&work_note_a), make_entry(&work_note_b)]),
+            make_group(vec![
+                make_entry(&work_bin.join("AppSetup.exe")),
+                make_entry(&work_bin.join("AppSetup (1).exe")),
+            ]),
+        ];
+        classify_duplicate_groups(&mut personal_groups, &ctx);
+        assert_eq!(personal_groups[0].safety_tier, DuplicateSafetyTier::Safe);
+        assert_eq!(personal_groups[1].safety_tier, DuplicateSafetyTier::Safe);
+        assert_eq!(personal_groups[2].safety_tier, DuplicateSafetyTier::Caution);
     }
 }

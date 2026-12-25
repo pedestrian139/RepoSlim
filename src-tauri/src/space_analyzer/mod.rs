@@ -1165,7 +1165,7 @@ pub fn trash_item(
     }
 
     trash::delete(&target_disk_path)
-        .map_err(|err| format!("移入回收站失败（文件可能正在被占用或权限不足）：{err}"))?;
+        .map_err(|err| crate::cleaner::format_trash_error(&err))?;
 
     // Phase 3: Update arena tree, ancestor aggregates, and top_files in-place.
     let mut lock = state
