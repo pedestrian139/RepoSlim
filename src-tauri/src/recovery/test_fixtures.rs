@@ -1382,3 +1382,58 @@ fn export_tempdir_collision_same_volume_fat32_sparse_bad_sector_and_cancel() {
     assert_eq!(res_cancel.succeeded_count, 0);
     assert_eq!(std::fs::read_dir(&cancel_dir).unwrap().count(), 0);
 }
+
+#[test]
+fn multibyte_unicode_segment_caps_utf8_and_collision_suffix() {
+    use super::export::{create_unique_export_file, ExportPathMode};
+    use super::export_policy::{MAX_EXPORT_SEGMENT_UTF16_UNITS, MAX_EXPORT_SEGMENT_UTF8_BYTES};
+    use super::ntfs::scanner::DeletedFileEntry;
+
+    for raw in [
+        "汉".repeat(120),
+        "🚀".repeat(120),
+        format!("{}.txt", "汉".repeat(100)),
+        format!("{}.{}", "🚀".repeat(60), "中".repeat(20)),
+    ] {
+        let sanitized = sanitize_filename_segment(&raw);
+        assert!(sanitized.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+        assert!(sanitized.len() <= MAX_EXPORT_SEGMENT_UTF8_BYTES);
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("export_root");
+    std::fs::create_dir_all(&root).unwrap();
+    let long_cjk = "汉".repeat(120);
+    let entry = DeletedFileEntry {
+        frn: 24,
+        sequence_number: 1,
+        file_size: 5,
+        name: long_cjk.clone(),
+        full_path: format!(r"\{long_cjk}"),
+        extension: String::new(),
+        created_ms: None,
+        modified_ms: None,
+        is_resident: true,
+        is_sparse: false,
+        encoding: DataEncoding::Plain,
+        health: FileHealth::Good,
+        overlap_ratio: None,
+        fixup_degraded: false,
+        orphaned: false,
+        from_recycle_bin: false,
+        is_recycle_metadata: false,
+        is_system_meta: false,
+    };
+    let (p1, mut f1) = create_unique_export_file(&root, &entry, ExportPathMode::Flatten).unwrap();
+    std::io::Write::write_all(&mut f1, b"FIRST").unwrap();
+    drop(f1);
+    let (p2, mut f2) = create_unique_export_file(&root, &entry, ExportPathMode::Flatten).unwrap();
+    std::io::Write::write_all(&mut f2, b"SECND").unwrap();
+    drop(f2);
+
+    assert_ne!(p1, p2);
+    assert!(p1.file_name().unwrap().to_string_lossy().len() <= 250);
+    assert!(p2.file_name().unwrap().to_string_lossy().len() <= 250);
+    assert_eq!(std::fs::read(&p1).unwrap(), b"FIRST");
+    assert_eq!(std::fs::read(&p2).unwrap(), b"SECND");
+}

@@ -61,6 +61,7 @@ use reposlim_lib::recovery::export::{create_unique_export_file, ExportPathMode};
 use reposlim_lib::recovery::export_policy::{
     build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
     sanitize_relative_export_path, PreviewMode, MAX_EXPORT_SEGMENT_UTF16_UNITS,
+    MAX_EXPORT_SEGMENT_UTF8_BYTES,
 };
 use reposlim_lib::recovery::ntfs::bpb::NtfsBpb;
 use reposlim_lib::recovery::ntfs::mft::{
@@ -1717,6 +1718,7 @@ proptest! {
         prop_assert!(!seg.contains('/') && !seg.contains('\\'));
         prop_assert!(!seg.ends_with('.') && !seg.ends_with(' '));
         prop_assert!(seg.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+        prop_assert!(seg.len() <= MAX_EXPORT_SEGMENT_UTF8_BYTES);
         prop_assert!(seg.chars().all(|c| (c as u32) >= 0x20 && (c as u32) != 0x7F));
 
         let parts = sanitize_relative_export_path(&raw_path);
@@ -1727,6 +1729,7 @@ proptest! {
             prop_assert!(!p.contains(':'));
             prop_assert!(!p.ends_with('.') && !p.ends_with(' '));
             prop_assert!(p.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+            prop_assert!(p.len() <= MAX_EXPORT_SEGMENT_UTF8_BYTES);
         }
     }
 
@@ -1824,6 +1827,8 @@ proptest! {
             Just(r"\\?\C:\..\..\Windows\CON.txt".to_string()),
             Just(r"D:\sub\..\a:b\NUL.txt".to_string()),
             Just(r"folder/sub/report.txt".to_string()),
+            Just("汉".repeat(120)),
+            Just("🚀".repeat(120)),
             ".{1,120}".prop_map(|s| s),
         ],
         flatten in any::<bool>(),
@@ -1868,6 +1873,15 @@ proptest! {
 
         prop_assert!(p1.starts_with(&root));
         prop_assert!(p2.starts_with(&root));
+        let canon_root = fs::canonicalize(&root).unwrap();
+        prop_assert!(fs::canonicalize(&p1).unwrap().starts_with(&canon_root));
+        prop_assert!(fs::canonicalize(&p2).unwrap().starts_with(&canon_root));
+        for comp in p1.strip_prefix(&root).unwrap().components() {
+            prop_assert!(comp.as_os_str().to_string_lossy().len() <= 255);
+        }
+        for comp in p2.strip_prefix(&root).unwrap().components() {
+            prop_assert!(comp.as_os_str().to_string_lossy().len() <= 255);
+        }
         prop_assert_ne!(&p1, &p2);
         prop_assert_eq!(fs::read(&p1).unwrap(), b"FIRST");
         prop_assert_eq!(fs::read(&p2).unwrap(), b"SECOND");

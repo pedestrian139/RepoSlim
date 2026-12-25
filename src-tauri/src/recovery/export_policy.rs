@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::rules::strip_verbatim_prefix_str;
 
 pub const MAX_EXPORT_SEGMENT_UTF16_UNITS: usize = 200;
+/// Leaves headroom for collision suffixes (`_9999`) under macOS APFS / Linux `NAME_MAX = 255`.
+pub const MAX_EXPORT_SEGMENT_UTF8_BYTES: usize = 240;
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 pub const MAX_HEX_PREVIEW_BYTES: usize = 4 * 1024;
 pub const MAX_IMAGE_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -41,28 +43,39 @@ fn is_illegal_win_char(ch: char) -> bool {
         || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-fn truncate_utf16_preserve_ext(s: &str, max_units: usize) -> String {
-    let current_units: usize = s.encode_utf16().count();
-    if current_units <= max_units {
+fn truncate_segment_preserve_ext(s: &str, max_utf16: usize, max_utf8: usize) -> String {
+    let current_utf16: usize = s.encode_utf16().count();
+    if current_utf16 <= max_utf16 && s.len() <= max_utf8 {
         return s.to_string();
     }
 
-    // Attempt to preserve a reasonably short extension (<= 16 UTF-16 units).
+    // Attempt to preserve a reasonably short extension (<= 16 UTF-16 units and <= 32 UTF-8 bytes).
     if let Some(dot_idx) = s.rfind('.') {
         if dot_idx > 0 {
             let ext = &s[dot_idx..];
             let ext_units = ext.encode_utf16().count();
-            if (2..=16).contains(&ext_units) && ext_units < max_units {
-                let stem_budget = max_units - ext_units;
+            let ext_bytes = ext.len();
+            if (2..=16).contains(&ext_units)
+                && ext_bytes <= 32
+                && ext_units < max_utf16
+                && ext_bytes < max_utf8
+            {
+                let stem_utf16_budget = max_utf16 - ext_units;
+                let stem_utf8_budget = max_utf8 - ext_bytes;
                 let mut stem = String::new();
-                let mut used = 0usize;
+                let mut used_utf16 = 0usize;
+                let mut used_utf8 = 0usize;
                 for ch in s[..dot_idx].chars() {
-                    let u = ch.len_utf16();
-                    if used + u > stem_budget {
+                    let u16_len = ch.len_utf16();
+                    let u8_len = ch.len_utf8();
+                    if used_utf16 + u16_len > stem_utf16_budget
+                        || used_utf8 + u8_len > stem_utf8_budget
+                    {
                         break;
                     }
                     stem.push(ch);
-                    used += u;
+                    used_utf16 += u16_len;
+                    used_utf8 += u8_len;
                 }
                 if !stem.is_empty() {
                     return format!("{stem}{ext}");
@@ -72,14 +85,17 @@ fn truncate_utf16_preserve_ext(s: &str, max_units: usize) -> String {
     }
 
     let mut out = String::new();
-    let mut used = 0usize;
+    let mut used_utf16 = 0usize;
+    let mut used_utf8 = 0usize;
     for ch in s.chars() {
-        let u = ch.len_utf16();
-        if used + u > max_units {
+        let u16_len = ch.len_utf16();
+        let u8_len = ch.len_utf8();
+        if used_utf16 + u16_len > max_utf16 || used_utf8 + u8_len > max_utf8 {
             break;
         }
         out.push(ch);
-        used += u;
+        used_utf16 += u16_len;
+        used_utf8 += u8_len;
     }
     out
 }
@@ -91,7 +107,8 @@ fn truncate_utf16_preserve_ext(s: &str, max_units: usize) -> String {
 /// - Never `.` or `..` or empty.
 /// - No trailing `.` or ASCII space.
 /// - Never a Windows reserved device name (`CON`, `NUL.txt`, `COM1`..`COM9`, `LPT1`..`LPT9`).
-/// - Length capped at [`MAX_EXPORT_SEGMENT_UTF16_UNITS`] UTF-16 code units.
+/// - Length capped at [`MAX_EXPORT_SEGMENT_UTF16_UNITS`] UTF-16 code units AND
+///   [`MAX_EXPORT_SEGMENT_UTF8_BYTES`] UTF-8 bytes.
 pub fn sanitize_filename_segment(raw: &str) -> String {
     let replaced: String = raw
         .chars()
@@ -107,15 +124,25 @@ pub fn sanitize_filename_segment(raw: &str) -> String {
         cleaned.insert(0, '_');
     }
 
-    let truncated = truncate_utf16_preserve_ext(&cleaned, MAX_EXPORT_SEGMENT_UTF16_UNITS);
+    let truncated = truncate_segment_preserve_ext(
+        &cleaned,
+        MAX_EXPORT_SEGMENT_UTF16_UNITS,
+        MAX_EXPORT_SEGMENT_UTF8_BYTES,
+    );
     let mut final_name = truncated.trim_end_matches(['.', ' ']).to_string();
     if final_name.is_empty() || final_name == "." || final_name == ".." {
         return FALLBACK_NAME.to_string();
     }
     if is_windows_reserved_device_name(&final_name) {
         final_name.insert(0, '_');
-        if final_name.encode_utf16().count() > MAX_EXPORT_SEGMENT_UTF16_UNITS {
-            final_name = truncate_utf16_preserve_ext(&final_name, MAX_EXPORT_SEGMENT_UTF16_UNITS);
+        if final_name.encode_utf16().count() > MAX_EXPORT_SEGMENT_UTF16_UNITS
+            || final_name.len() > MAX_EXPORT_SEGMENT_UTF8_BYTES
+        {
+            final_name = truncate_segment_preserve_ext(
+                &final_name,
+                MAX_EXPORT_SEGMENT_UTF16_UNITS,
+                MAX_EXPORT_SEGMENT_UTF8_BYTES,
+            );
             final_name = final_name.trim_end_matches(['.', ' ']).to_string();
             if final_name.is_empty() || final_name == "." || final_name == ".." {
                 return FALLBACK_NAME.to_string();

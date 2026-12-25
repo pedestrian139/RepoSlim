@@ -31,6 +31,8 @@ pub const FAT32_MAX_FILE_BYTES: u64 = 4_294_967_295; // 4 GiB - 1
 pub const EXPORT_FREE_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const EXPORT_PROGRESS_THROTTLE_MS: u64 = 180;
 const MAX_COLLISION_ATTEMPTS: usize = 9_999;
+/// Strictly below macOS APFS / Linux ext4 `NAME_MAX = 255` UTF-8 bytes after `_9999` suffixing.
+const MAX_COLLISION_SEGMENT_UTF8_BYTES: usize = 250;
 
 /// Determines whether exported files preserve recovered folder hierarchy or land flat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +224,28 @@ fn key_is_same_or_descendant(cand: &str, anc: &str) -> bool {
     }
 }
 
+fn path_keys_with_canonical(path: &Path) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    let lex = normalize_slashes_for_compare(&to_fs_path(path).to_string_lossy());
+    if !lex.is_empty() {
+        keys.push(lex);
+    }
+    // Resolve macOS `/var` -> `/private/var` (and similar OS aliases) when the path exists.
+    if let Ok(canon) = fs::canonicalize(path) {
+        let canon_key = normalize_slashes_for_compare(&to_fs_path(&canon).to_string_lossy());
+        if !canon_key.is_empty() && !keys.contains(&canon_key) {
+            keys.push(canon_key);
+        }
+    }
+    keys
+}
+
+fn any_key_is_same_or_descendant(cand_keys: &[String], anc_keys: &[String]) -> bool {
+    cand_keys
+        .iter()
+        .any(|c| anc_keys.iter().any(|a| key_is_same_or_descendant(c, a)))
+}
+
 /// Validates the export destination directory against system blacklists, device namespaces,
 /// reparse ancestors, bare roots, and RepoSlim self directories.
 pub fn validate_export_target_dir(
@@ -256,16 +280,16 @@ pub fn validate_export_target_dir(
         return Err("导出目录位于系统受保护目录内，请改选其他目录".to_string());
     }
 
-    let cand_key = normalize_slashes_for_compare(trimmed);
+    let cand_keys = path_keys_with_canonical(Path::new(&stripped));
     if let Some(ad) = app_data_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let ad_key = normalize_slashes_for_compare(&to_fs_path(ad).to_string_lossy());
-        if key_is_same_or_descendant(&cand_key, &ad_key) {
+        let ad_keys = path_keys_with_canonical(ad);
+        if any_key_is_same_or_descendant(&cand_keys, &ad_keys) {
             return Err("禁止导出到 RepoSlim 应用数据目录内".to_string());
         }
     }
     if let Some(ed) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let ed_key = normalize_slashes_for_compare(&to_fs_path(ed).to_string_lossy());
-        if key_is_same_or_descendant(&cand_key, &ed_key) {
+        let ed_keys = path_keys_with_canonical(ed);
+        if any_key_is_same_or_descendant(&cand_keys, &ed_keys) {
             return Err("禁止导出到 RepoSlim 程序安装目录内".to_string());
         }
     }
@@ -426,23 +450,39 @@ pub fn preflight_export_with_identities(
 fn append_collision_suffix(file_name: &str, idx: usize) -> String {
     let suffix = format!("_{idx}");
     let suffix_units = suffix.encode_utf16().count();
+    let suffix_bytes = suffix.len();
     let (stem, ext) = match file_name.rfind('.') {
-        Some(dot) if dot > 0 && dot + 1 < file_name.len() => (&file_name[..dot], &file_name[dot..]),
+        Some(dot) if dot > 0 && dot + 1 < file_name.len() => {
+            let candidate_ext = &file_name[dot..];
+            let ext_units = candidate_ext.encode_utf16().count();
+            if (2..=16).contains(&ext_units) && candidate_ext.len() <= 32 {
+                (&file_name[..dot], candidate_ext)
+            } else {
+                (file_name, "")
+            }
+        }
         _ => (file_name, ""),
     };
     let ext_units = ext.encode_utf16().count();
-    let stem_budget = MAX_EXPORT_SEGMENT_UTF16_UNITS
+    let ext_bytes = ext.len();
+    let stem_utf16_budget = MAX_EXPORT_SEGMENT_UTF16_UNITS
         .saturating_sub(suffix_units)
         .saturating_sub(ext_units);
+    let stem_utf8_budget = MAX_COLLISION_SEGMENT_UTF8_BYTES
+        .saturating_sub(suffix_bytes)
+        .saturating_sub(ext_bytes);
     let mut trimmed_stem = String::new();
-    let mut used = 0usize;
+    let mut used_utf16 = 0usize;
+    let mut used_utf8 = 0usize;
     for ch in stem.chars() {
-        let u = ch.len_utf16();
-        if used + u > stem_budget {
+        let u16_len = ch.len_utf16();
+        let u8_len = ch.len_utf8();
+        if used_utf16 + u16_len > stem_utf16_budget || used_utf8 + u8_len > stem_utf8_budget {
             break;
         }
         trimmed_stem.push(ch);
-        used += u;
+        used_utf16 += u16_len;
+        used_utf8 += u8_len;
     }
     if trimmed_stem.is_empty() {
         trimmed_stem.push_str("_f");
