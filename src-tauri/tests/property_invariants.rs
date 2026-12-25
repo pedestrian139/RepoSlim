@@ -57,6 +57,20 @@ use reposlim_lib::migrator::{
     run_preflight, MigrationOptions, MigrationRequest, PreflightErrorCode, BACKUP_DIR_SUFFIX,
     RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
+use reposlim_lib::recovery::export_policy::{
+    build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
+    sanitize_relative_export_path, PreviewMode, MAX_EXPORT_SEGMENT_UTF16_UNITS,
+};
+use reposlim_lib::recovery::ntfs::bpb::NtfsBpb;
+use reposlim_lib::recovery::ntfs::mft::{
+    decode_data_runs, parse_attribute_list_entries, parse_mft_record_raw, DataRun,
+};
+use reposlim_lib::recovery::ntfs::recycle_bin::parse_dollar_i;
+use reposlim_lib::recovery::ntfs::scanner::{
+    extract_file_to_writer, DeletedFileEntry, NtfsScanSession, NtfsScanStats, DataEncoding,
+    FileHealth,
+};
+use reposlim_lib::recovery::reader::{FaultInjectingReader, SliceVolumeReader};
 use reposlim_lib::rules::path_norm::has_reparse_ancestor;
 use reposlim_lib::rules::{
     default_rules, is_blacklisted_with_home, match_directory, normalize_windows_long_path_str,
@@ -1577,5 +1591,229 @@ fn p25_duplicate_safety_appdata_cache_texlive_mingw_and_anti_over_defense() {
             .find(|g| g.size_bytes == ok_size)
             .unwrap();
         assert_eq!(g.safety_tier, DuplicateSafetyTier::Safe);
+    }
+}
+
+fn build_min_non_res_mft_rec(
+    real_size: u64,
+    valid_data_len: u64,
+    runs: &[DataRun],
+) -> Vec<u8> {
+    let mut rec = vec![0u8; 1024];
+    rec[0..4].copy_from_slice(b"FILE");
+    rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // usa_off
+    rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // usa_count (1024/512 + 1)
+    rec[16..18].copy_from_slice(&3u16.to_le_bytes()); // seq = 3
+    rec[20..22].copy_from_slice(&56u16.to_le_bytes()); // first_attr
+    rec[22..24].copy_from_slice(&0u16.to_le_bytes()); // deleted file
+    rec[28..32].copy_from_slice(&1024u32.to_le_bytes());
+
+    let mut run_bytes = Vec::new();
+    let mut prev_lcn: i64 = 0;
+    for r in runs {
+        let len_b = r.cluster_count.to_le_bytes();
+        let mut len_n = 8usize;
+        while len_n > 1 && len_b[len_n - 1] == 0 {
+            len_n -= 1;
+        }
+        match r.lcn {
+            None => {
+                run_bytes.push(len_n as u8);
+                run_bytes.extend_from_slice(&len_b[..len_n]);
+            }
+            Some(lcn) => {
+                let delta = (lcn as i64) - prev_lcn;
+                let off_b = delta.to_le_bytes();
+                let mut off_n = 8usize;
+                while off_n > 1 {
+                    let top = off_b[off_n - 1];
+                    let sign = (off_b[off_n - 2] & 0x80) != 0;
+                    if (top == 0x00 && !sign) || (top == 0xFF && sign) {
+                        off_n -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                run_bytes.push(((off_n as u8) << 4) | (len_n as u8));
+                run_bytes.extend_from_slice(&len_b[..len_n]);
+                run_bytes.extend_from_slice(&off_b[..off_n]);
+                prev_lcn = lcn as i64;
+            }
+        }
+    }
+    run_bytes.push(0);
+
+    let alloc_clusters: u64 = runs.iter().map(|r| r.cluster_count).sum();
+    let alloc_bytes = alloc_clusters * 4096;
+    let total_len = (64 + run_bytes.len() + 7) & !7;
+    let pos = 56usize;
+    rec[pos..pos + 4].copy_from_slice(&0x80u32.to_le_bytes()); // $DATA
+    rec[pos + 4..pos + 8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    rec[pos + 8] = 1; // non-resident
+    rec[pos + 24..pos + 32].copy_from_slice(&(alloc_clusters.saturating_sub(1)).to_le_bytes());
+    rec[pos + 32..pos + 34].copy_from_slice(&64u16.to_le_bytes());
+    rec[pos + 40..pos + 48].copy_from_slice(&alloc_bytes.to_le_bytes());
+    rec[pos + 48..pos + 56].copy_from_slice(&real_size.to_le_bytes());
+    rec[pos + 56..pos + 64].copy_from_slice(&valid_data_len.to_le_bytes());
+    rec[pos + 64..pos + 64 + run_bytes.len()].copy_from_slice(&run_bytes);
+    let end = pos + total_len;
+    rec[end..end + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    rec[24..28].copy_from_slice(&((end + 4) as u32).to_le_bytes());
+
+    let usn = [0xAAu8, 0x55];
+    rec[48..50].copy_from_slice(&usn);
+    let mut s1 = [0u8; 2];
+    s1.copy_from_slice(&rec[510..512]);
+    let mut s2 = [0u8; 2];
+    s2.copy_from_slice(&rec[1022..1024]);
+    rec[50..52].copy_from_slice(&s1);
+    rec[52..54].copy_from_slice(&s2);
+    rec[510..512].copy_from_slice(&usn);
+    rec[1022..1024].copy_from_slice(&usn);
+    rec
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn p25_recovery_parsers_zero_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=1200),
+        fname in ".{0,32}",
+    ) {
+        let _ = NtfsBpb::parse(&bytes);
+        let _ = parse_mft_record_raw(&bytes, 24);
+        let _ = decode_data_runs(&bytes, 128);
+        let _ = parse_attribute_list_entries(&bytes);
+        let _ = parse_dollar_i(&bytes);
+        let _ = build_safe_preview(&fname, &bytes, bytes.len() as u64, PreviewMode::Auto);
+    }
+
+    #[test]
+    fn p26_recovery_path_sanitizer_invariants(
+        raw_seg in prop_oneof![
+            Just("CON".to_string()),
+            Just("nul.txt".to_string()),
+            Just("COM1.a.b".to_string()),
+            Just("LPT9  .".to_string()),
+            Just("..".to_string()),
+            Just(".".to_string()),
+            Just("a:ads".to_string()),
+            Just("foo/bar\\baz".to_string()),
+            ".{0,260}".prop_map(|s| s),
+        ],
+        raw_path in prop_oneof![
+            Just(r"\\?\C:\..\..\Windows\CON.txt".to_string()),
+            Just(r"D:\a:b\..\NUL\...\file. . ".to_string()),
+            ".{0,260}".prop_map(|s| s),
+        ],
+    ) {
+        let seg = sanitize_filename_segment(&raw_seg);
+        prop_assert!(!seg.is_empty());
+        prop_assert!(seg != "." && seg != "..");
+        prop_assert!(!is_windows_reserved_device_name(&seg));
+        prop_assert!(!seg.contains(':'));
+        prop_assert!(!seg.contains('/') && !seg.contains('\\'));
+        prop_assert!(!seg.ends_with('.') && !seg.ends_with(' '));
+        prop_assert!(seg.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+        prop_assert!(seg.chars().all(|c| (c as u32) >= 0x20 && (c as u32) != 0x7F));
+
+        let parts = sanitize_relative_export_path(&raw_path);
+        prop_assert!(!parts.is_empty());
+        for p in parts {
+            prop_assert!(p != "." && p != "..");
+            prop_assert!(!is_windows_reserved_device_name(&p));
+            prop_assert!(!p.contains(':'));
+            prop_assert!(!p.ends_with('.') && !p.ends_with(' '));
+            prop_assert!(p.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+        }
+    }
+
+    #[test]
+    fn p27_recovery_extraction_length_and_zeroing_invariants(
+        real_size in 0u64..=12_288u64,
+        valid_ratio in 0u64..=100u64,
+        lead_sparse in any::<bool>(),
+        bad_sector_idx in 0u64..=7u64,
+    ) {
+        let bpc = 4096u32;
+        let total_clusters = 16u64;
+        let mut vol = vec![0x99u8; (total_clusters as usize) * (bpc as usize)];
+        let valid_data_len = (real_size * valid_ratio) / 100;
+        let runs = if lead_sparse {
+            vec![
+                DataRun { lcn: None, cluster_count: 1 },
+                DataRun { lcn: Some(4), cluster_count: 2 },
+            ]
+        } else {
+            vec![DataRun { lcn: Some(4), cluster_count: 3 }]
+        };
+        let rec = build_min_non_res_mft_rec(real_size, valid_data_len, &runs);
+        // Place MFT at cluster 1 (offset 4096).
+        vol[4096..5120].copy_from_slice(&rec);
+
+        let bpb = NtfsBpb {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            bytes_per_cluster: bpc,
+            total_sectors: total_clusters * 8,
+            volume_size_bytes: vol.len() as u64,
+            total_clusters,
+            mft_start_lcn: 1,
+            mft_mirror_start_lcn: 1,
+            mft_record_size: 1024,
+            index_record_size: 4096,
+            volume_serial: 1,
+        };
+        let session = NtfsScanSession {
+            bpb,
+            mft_runs: vec![DataRun { lcn: Some(1), cluster_count: 1 }],
+            mft_real_size: 4096,
+            entries: Vec::new(),
+            stats: NtfsScanStats::default(),
+        };
+        let entry = DeletedFileEntry {
+            frn: 0,
+            sequence_number: 3,
+            file_size: real_size,
+            name: "fuzz.bin".to_string(),
+            full_path: r"\fuzz.bin".to_string(),
+            extension: "bin".to_string(),
+            created_ms: None,
+            modified_ms: None,
+            is_resident: false,
+            is_sparse: lead_sparse,
+            encoding: DataEncoding::Plain,
+            health: FileHealth::Good,
+            overlap_ratio: None,
+            fixup_degraded: false,
+            orphaned: false,
+            from_recycle_bin: false,
+            is_recycle_metadata: false,
+            is_system_meta: false,
+        };
+
+        let inner = SliceVolumeReader::new(&vol, 512).unwrap();
+        let mut reader = FaultInjectingReader::new(inner);
+        let bad_off = 4 * 4096 + bad_sector_idx * 512;
+        reader.inject_media_fault(bad_off..bad_off + 512);
+
+        let mut out = Vec::new();
+        let rep = extract_file_to_writer(
+            &session,
+            &mut reader,
+            &entry,
+            &mut out,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        prop_assert_eq!(rep.bytes_written, real_size);
+        prop_assert_eq!(out.len() as u64, real_size);
+        prop_assert!(out[valid_data_len as usize..].iter().all(|&b| b == 0));
+        if lead_sparse {
+            let sparse_end = real_size.min(4096) as usize;
+            prop_assert!(out[..sparse_end].iter().all(|&b| b == 0));
+        }
     }
 }

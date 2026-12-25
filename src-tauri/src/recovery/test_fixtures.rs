@@ -1,0 +1,933 @@
+//! Programmatic synthetic NTFS image builder & unit tests (zero real file deletion).
+
+use std::sync::atomic::AtomicBool;
+
+use super::export_policy::{
+    build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
+    sanitize_relative_export_path, PreviewMode, PreviewPayload,
+};
+use super::ntfs::bpb::NtfsBpb;
+use super::ntfs::mft::{
+    decode_data_runs, parse_mft_record_raw, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_END_MARKER,
+    ATTR_FILE_NAME, ATTR_FLAG_COMPRESSED, ATTR_FLAG_ENCRYPTED, ATTR_FLAG_SPARSE,
+    ATTR_REPARSE_POINT, ATTR_STANDARD_INFORMATION, DataRun, FILE_ATTR_ENCRYPTED,
+    IO_REPARSE_TAG_WOF, MFT_FLAG_DIRECTORY, MFT_FLAG_IN_USE, USA_STRIDE_BYTES,
+};
+use super::ntfs::recycle_bin::{classify_recycle_name, parse_dollar_i, RecycleEntryKind};
+use super::ntfs::scanner::{
+    extract_file_to_writer, probe_suspected_trim, scan_ntfs_volume, DataEncoding, ExtractError,
+    FileHealth, NtfsScanOptions, RecoveryQuery, VolumeBitmapView, ORPHAN_VIRTUAL_DIR,
+};
+use crate::recovery::reader::{FaultInjectingReader, SliceVolumeReader};
+
+fn encode_utf16le(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+fn pack_file_ref(frn: u64, seq: u16) -> u64 {
+    (frn & 0x0000_FFFF_FFFF_FFFF) | (u64::from(seq) << 48)
+}
+
+fn encode_signed_le(val: i64) -> Vec<u8> {
+    let bytes = val.to_le_bytes();
+    let mut len = 8usize;
+    while len > 1 {
+        let top = bytes[len - 1];
+        let sign_bit = (bytes[len - 2] & 0x80) != 0;
+        if (top == 0x00 && !sign_bit) || (top == 0xFF && sign_bit) {
+            len -= 1;
+        } else {
+            break;
+        }
+    }
+    bytes[..len].to_vec()
+}
+
+fn encode_unsigned_le(val: u64) -> Vec<u8> {
+    let bytes = val.to_le_bytes();
+    let mut len = 8usize;
+    while len > 1 && bytes[len - 1] == 0 {
+        len -= 1;
+    }
+    bytes[..len].to_vec()
+}
+
+pub(crate) fn encode_data_runs(runs: &[DataRun]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev_lcn: i64 = 0;
+    for run in runs {
+        let len_bytes = encode_unsigned_le(run.cluster_count);
+        match run.lcn {
+            None => {
+                out.push(len_bytes.len() as u8);
+                out.extend_from_slice(&len_bytes);
+            }
+            Some(lcn) => {
+                let delta = (lcn as i64) - prev_lcn;
+                let off_bytes = encode_signed_le(delta);
+                out.push(((off_bytes.len() as u8) << 4) | (len_bytes.len() as u8));
+                out.extend_from_slice(&len_bytes);
+                out.extend_from_slice(&off_bytes);
+                prev_lcn = lcn as i64;
+            }
+        }
+    }
+    out.push(0);
+    out
+}
+
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn build_resident_attr(attr_type: u32, name: &str, flags: u16, value: &[u8]) -> Vec<u8> {
+    let name_bytes = encode_utf16le(name);
+    let name_units = name_bytes.len() / 2;
+    let name_off = 24usize;
+    let val_off = align8(name_off + name_bytes.len());
+    let total_len = align8(val_off + value.len());
+    let mut attr = vec![0u8; total_len];
+    attr[0..4].copy_from_slice(&attr_type.to_le_bytes());
+    attr[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    attr[8] = 0; // resident
+    attr[9] = name_units as u8;
+    attr[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+    attr[12..14].copy_from_slice(&flags.to_le_bytes());
+    attr[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    attr[20..22].copy_from_slice(&(val_off as u16).to_le_bytes());
+    if !name_bytes.is_empty() {
+        attr[name_off..name_off + name_bytes.len()].copy_from_slice(&name_bytes);
+    }
+    attr[val_off..val_off + value.len()].copy_from_slice(value);
+    attr
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_non_resident_attr(
+    attr_type: u32,
+    name: &str,
+    flags: u16,
+    lowest_vcn: u64,
+    highest_vcn: u64,
+    allocated_size: u64,
+    real_size: u64,
+    initialized_size: u64,
+    runs: &[DataRun],
+) -> Vec<u8> {
+    let name_bytes = encode_utf16le(name);
+    let name_units = name_bytes.len() / 2;
+    let name_off = 64usize;
+    let run_off = align8(name_off + name_bytes.len());
+    let run_bytes = encode_data_runs(runs);
+    let total_len = align8(run_off + run_bytes.len());
+    let mut attr = vec![0u8; total_len];
+    attr[0..4].copy_from_slice(&attr_type.to_le_bytes());
+    attr[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+    attr[8] = 1; // non-resident
+    attr[9] = name_units as u8;
+    attr[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+    attr[12..14].copy_from_slice(&flags.to_le_bytes());
+    attr[16..24].copy_from_slice(&lowest_vcn.to_le_bytes());
+    attr[24..32].copy_from_slice(&highest_vcn.to_le_bytes());
+    attr[32..34].copy_from_slice(&(run_off as u16).to_le_bytes());
+    attr[40..48].copy_from_slice(&allocated_size.to_le_bytes());
+    attr[48..56].copy_from_slice(&real_size.to_le_bytes());
+    attr[56..64].copy_from_slice(&initialized_size.to_le_bytes());
+    if !name_bytes.is_empty() {
+        attr[name_off..name_off + name_bytes.len()].copy_from_slice(&name_bytes);
+    }
+    attr[run_off..run_off + run_bytes.len()].copy_from_slice(&run_bytes);
+    attr
+}
+
+fn build_std_info(created_ft: u64, modified_ft: u64, file_attrs: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 48];
+    v[0..8].copy_from_slice(&created_ft.to_le_bytes());
+    v[8..16].copy_from_slice(&modified_ft.to_le_bytes());
+    v[32..36].copy_from_slice(&file_attrs.to_le_bytes());
+    build_resident_attr(ATTR_STANDARD_INFORMATION, "", 0, &v)
+}
+
+fn build_file_name(
+    parent_frn: u64,
+    parent_seq: u16,
+    name: &str,
+    namespace: u8,
+    created_ft: u64,
+    modified_ft: u64,
+    real_size: u64,
+) -> Vec<u8> {
+    let name_bytes = encode_utf16le(name);
+    let mut v = vec![0u8; 66 + name_bytes.len()];
+    v[0..8].copy_from_slice(&pack_file_ref(parent_frn, parent_seq).to_le_bytes());
+    v[8..16].copy_from_slice(&created_ft.to_le_bytes());
+    v[16..24].copy_from_slice(&modified_ft.to_le_bytes());
+    v[48..56].copy_from_slice(&real_size.to_le_bytes());
+    v[64] = (name_bytes.len() / 2) as u8;
+    v[65] = namespace;
+    v[66..].copy_from_slice(&name_bytes);
+    build_resident_attr(ATTR_FILE_NAME, "", 0, &v)
+}
+
+fn build_attr_list_entry(
+    attr_type: u32,
+    start_vcn: u64,
+    record_frn: u64,
+    record_seq: u16,
+) -> Vec<u8> {
+    let entry_len = 32usize;
+    let mut e = vec![0u8; entry_len];
+    e[0..4].copy_from_slice(&attr_type.to_le_bytes());
+    e[4..6].copy_from_slice(&(entry_len as u16).to_le_bytes());
+    e[6] = 0; // name_len
+    e[7] = 26; // name_off
+    e[8..16].copy_from_slice(&start_vcn.to_le_bytes());
+    e[16..24].copy_from_slice(&pack_file_ref(record_frn, record_seq).to_le_bytes());
+    e
+}
+
+pub(crate) fn build_mft_record(
+    record_size: usize,
+    seq: u16,
+    flags: u16,
+    base_frn: u64,
+    base_seq: u16,
+    attrs: &[Vec<u8>],
+    corrupt_usa: bool,
+) -> Vec<u8> {
+    let mut rec = vec![0u8; record_size];
+    rec[0..4].copy_from_slice(b"FILE");
+    let usa_off = 48usize;
+    let sectors = record_size / USA_STRIDE_BYTES;
+    let usa_count = 1 + sectors;
+    rec[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
+    rec[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    rec[16..18].copy_from_slice(&seq.to_le_bytes());
+    let first_attr = align8(usa_off + usa_count * 2);
+    rec[20..22].copy_from_slice(&(first_attr as u16).to_le_bytes());
+    rec[22..24].copy_from_slice(&flags.to_le_bytes());
+    rec[28..32].copy_from_slice(&(record_size as u32).to_le_bytes());
+    rec[32..40].copy_from_slice(&pack_file_ref(base_frn, base_seq).to_le_bytes());
+
+    let mut pos = first_attr;
+    for a in attrs {
+        assert!(pos + a.len() + 4 <= record_size, "MFT record overflow in fixture");
+        rec[pos..pos + a.len()].copy_from_slice(a);
+        pos += a.len();
+    }
+    rec[pos..pos + 4].copy_from_slice(&ATTR_END_MARKER.to_le_bytes());
+    pos += 4;
+    rec[24..28].copy_from_slice(&(pos as u32).to_le_bytes());
+
+    // Apply proper fixed-512B USA fixup encoding (identical to real NTFS on both 512B and 4Kn).
+    let usn: [u8; 2] = [0x37, 0x13];
+    rec[usa_off..usa_off + 2].copy_from_slice(&usn);
+    for i in 0..sectors {
+        let end = (i + 1) * USA_STRIDE_BYTES;
+        let orig = [rec[end - 2], rec[end - 1]];
+        rec[usa_off + 2 + i * 2..usa_off + 4 + i * 2].copy_from_slice(&orig);
+        if corrupt_usa && i == sectors - 1 {
+            rec[end - 2] = 0xBA;
+            rec[end - 1] = 0xAD;
+        } else {
+            rec[end - 2..end].copy_from_slice(&usn);
+        }
+    }
+    rec
+}
+
+fn build_dollar_i_v1(orig_path: &str, orig_size: u64, deleted_ft: u64) -> Vec<u8> {
+    let mut out = vec![0u8; 24 + 520];
+    out[0..8].copy_from_slice(&1u64.to_le_bytes());
+    out[8..16].copy_from_slice(&orig_size.to_le_bytes());
+    out[16..24].copy_from_slice(&deleted_ft.to_le_bytes());
+    let encoded = encode_utf16le(orig_path);
+    let copy_len = encoded.len().min(518);
+    out[24..24 + copy_len].copy_from_slice(&encoded[..copy_len]);
+    out
+}
+
+fn build_dollar_i_v2(orig_path: &str, orig_size: u64, deleted_ft: u64) -> Vec<u8> {
+    let encoded = encode_utf16le(orig_path);
+    let char_count = (encoded.len() / 2) + 1;
+    let mut out = vec![0u8; 28 + char_count * 2];
+    out[0..8].copy_from_slice(&2u64.to_le_bytes());
+    out[8..16].copy_from_slice(&orig_size.to_le_bytes());
+    out[16..24].copy_from_slice(&deleted_ft.to_le_bytes());
+    out[24..28].copy_from_slice(&(char_count as u32).to_le_bytes());
+    out[28..28 + encoded.len()].copy_from_slice(&encoded);
+    out
+}
+
+struct NtfsImageBuilder {
+    bytes_per_cluster: u32,
+    total_clusters: u64,
+    mft_record_size: usize,
+    mft_runs: Vec<DataRun>,
+    volume: Vec<u8>,
+}
+
+impl NtfsImageBuilder {
+    fn new(sector_size: u32, sectors_per_cluster: u32, total_clusters: u64, mft_runs: Vec<DataRun>) -> Self {
+        let bytes_per_cluster = sector_size * sectors_per_cluster;
+        let vol_bytes = (total_clusters * u64::from(bytes_per_cluster)) as usize;
+        let mft_record_size = 1024usize;
+        let mut volume = vec![0u8; vol_bytes];
+
+        // Build NTFS BPB boot sector with negative clusters_per_mft_record = -10 (1024 bytes).
+        volume[3..11].copy_from_slice(b"NTFS    ");
+        volume[11..13].copy_from_slice(&(sector_size as u16).to_le_bytes());
+        volume[13] = sectors_per_cluster as u8;
+        let total_sectors = total_clusters * u64::from(sectors_per_cluster);
+        volume[40..48].copy_from_slice(&total_sectors.to_le_bytes());
+        let mft_start = mft_runs[0].lcn.expect("MFT start LCN must be allocated");
+        volume[48..56].copy_from_slice(&mft_start.to_le_bytes());
+        volume[56..64].copy_from_slice(&mft_start.to_le_bytes());
+        volume[64] = (-10i8) as u8; // 2^10 = 1024
+        volume[68] = (-12i8) as u8; // 2^12 = 4096 index record
+        volume[72..80].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+
+        let mut b = Self {
+            bytes_per_cluster,
+            total_clusters,
+            mft_record_size,
+            mft_runs,
+            volume,
+        };
+
+        let mft_clusters: u64 = b.mft_runs.iter().map(|r| r.cluster_count).sum();
+        let mft_bytes = mft_clusters * u64::from(bytes_per_cluster);
+        let mft_data = build_non_resident_attr(
+            ATTR_DATA,
+            "",
+            0,
+            0,
+            mft_clusters - 1,
+            mft_bytes,
+            mft_bytes,
+            mft_bytes,
+            &b.mft_runs.clone(),
+        );
+        let rec0 = build_mft_record(mft_record_size, 1, MFT_FLAG_IN_USE, 0, 0, &[mft_data], false);
+        b.write_mft_record(0, &rec0);
+
+        // Root dir record #5.
+        let root_rec = build_mft_record(
+            mft_record_size,
+            5,
+            MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY,
+            0,
+            0,
+            &[build_file_name(5, 5, ".", 3, 0, 0, 0)],
+            false,
+        );
+        b.write_mft_record(5, &root_rec);
+        b
+    }
+
+    fn mft_logical_to_phys(&self, logical: u64) -> usize {
+        let bpc = u64::from(self.bytes_per_cluster);
+        let mut cursor = 0u64;
+        for run in &self.mft_runs {
+            let run_bytes = run.cluster_count * bpc;
+            if logical < cursor + run_bytes {
+                let lcn = run.lcn.expect("MFT run must be allocated");
+                return (lcn * bpc + (logical - cursor)) as usize;
+            }
+            cursor += run_bytes;
+        }
+        panic!("MFT logical offset out of fixture bounds: {logical}");
+    }
+
+    fn write_mft_record(&mut self, frn: u64, rec: &[u8]) {
+        assert_eq!(rec.len(), self.mft_record_size);
+        let base_logical = frn * self.mft_record_size as u64;
+        for (i, &byte) in rec.iter().enumerate() {
+            let phys = self.mft_logical_to_phys(base_logical + i as u64);
+            self.volume[phys] = byte;
+        }
+    }
+
+    fn write_cluster(&mut self, lcn: u64, data: &[u8]) {
+        let off = (lcn * u64::from(self.bytes_per_cluster)) as usize;
+        self.volume[off..off + data.len()].copy_from_slice(data);
+    }
+
+    fn write_bitmap_record(&mut self, allocated_lcns: &[u64]) {
+        let bitmap_bytes_len = (self.total_clusters as usize).div_ceil(8);
+        let mut bm = vec![0u8; bitmap_bytes_len];
+        for &lcn in allocated_lcns {
+            bm[(lcn / 8) as usize] |= 1 << (lcn % 8);
+        }
+        let rec6 = build_mft_record(
+            self.mft_record_size,
+            1,
+            MFT_FLAG_IN_USE,
+            0,
+            0,
+            &[build_resident_attr(ATTR_DATA, "", 0, &bm)],
+            false,
+        );
+        self.write_mft_record(6, &rec6);
+    }
+}
+
+const FT_STD_CREATED: u64 = 133_500_000_000_000_000;
+const FT_STD_MODIFIED: u64 = 133_600_000_000_000_000;
+const FT_FN_CREATED: u64 = 133_100_000_000_000_000;
+const FT_FN_MODIFIED: u64 = 133_200_000_000_000_000;
+
+#[test]
+fn ntfs_512b_and_4kn_fragmented_mft_with_patches() {
+    for (sector_size, spc) in [(512u32, 8u32), (4096u32, 1u32)] {
+        // Non-contiguous $MFT: clusters [2..6) and [20..24) => 32 KiB = 32 records (0..31).
+        let mut builder = NtfsImageBuilder::new(
+            sector_size,
+            spc,
+            64,
+            vec![
+                DataRun { lcn: Some(2), cluster_count: 4 },
+                DataRun { lcn: Some(20), cluster_count: 4 },
+            ],
+        );
+
+        // Cluster 30 allocated for file, cluster 31 marked busy in bitmap (partial overlap).
+        let mut payload = vec![0x42u8; 4096];
+        payload[..16].copy_from_slice(b"HELLO-NTFS-DATA!");
+        builder.write_cluster(30, &payload);
+        // Put 0xDEADBEEF garbage in cluster 31 tail beyond ValidDataLength.
+        let mut tail_dirty = vec![0u8; 4096];
+        for chunk in tail_dirty.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        }
+        builder.write_cluster(31, &tail_dirty);
+
+        // Bitmap: cluster 30 FREE, cluster 31 ALLOCATED => 50% overlap (Partial).
+        builder.write_bitmap_record(&[31]);
+
+        // FRN 24: Deleted resident file with DOS + Win32 names, Zone.Identifier ADS, and
+        // distinct $STANDARD_INFORMATION vs $FILE_NAME timestamps.
+        let rec24 = build_mft_record(
+            1024,
+            7,
+            0, // deleted file
+            0,
+            0,
+            &[
+                build_std_info(FT_STD_CREATED, FT_STD_MODIFIED, 0),
+                build_file_name(5, 5, "SECRET~1.ENV", 2, FT_FN_CREATED, FT_FN_MODIFIED, 12),
+                build_file_name(5, 5, ".env", 1, FT_FN_CREATED, FT_FN_MODIFIED, 12),
+                build_resident_attr(ATTR_DATA, "", 0, b"API_KEY=real"),
+                build_resident_attr(
+                    ATTR_DATA,
+                    "Zone.Identifier",
+                    0,
+                    b"[ZoneTransfer]\r\nZoneId=3",
+                ),
+            ],
+            false,
+        );
+        builder.write_mft_record(24, &rec24);
+
+        // FRN 25: Deleted non-resident file with ValidDataLength (4096) < RealSize (6000)
+        // and intentionally corrupted USA fixup (degraded, MUST still be recoverable!).
+        let rec25 = build_mft_record(
+            1024,
+            3,
+            0,
+            0,
+            0,
+            &[
+                build_file_name(5, 5, "report.bin", 3, FT_FN_CREATED, FT_FN_MODIFIED, 6000),
+                build_non_resident_attr(
+                    ATTR_DATA,
+                    "",
+                    0,
+                    0,
+                    1,
+                    8192,
+                    6000,
+                    4096, // ValidDataLength stops at 4096; bytes [4096..6000] MUST be zeroed!
+                    &[DataRun { lcn: Some(30), cluster_count: 2 }],
+                ),
+            ],
+            true, // corrupt USA!
+        );
+        builder.write_mft_record(25, &rec25);
+
+        let mut reader = SliceVolumeReader::new(&builder.volume, sector_size).unwrap();
+        let session = scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .expect("scan must succeed on both 512B and 4Kn");
+        assert_eq!(session.bpb.bytes_per_sector, sector_size);
+        assert!(session.stats.bitmap_used);
+
+        // Verify .env is NOT blacklisted and picked Win32 name + $STANDARD_INFORMATION timestamps.
+        let page = session.query_entries(&RecoveryQuery::default());
+        let env_entry = page.items.iter().find(|e| e.frn == 24).expect(".env must be visible");
+        assert_eq!(env_entry.name, ".env");
+        assert_eq!(env_entry.created_ms, super::ntfs::mft::ntfs_filetime_to_unix_ms(FT_STD_CREATED));
+        assert_eq!(env_entry.modified_ms, super::ntfs::mft::ntfs_filetime_to_unix_ms(FT_STD_MODIFIED));
+
+        // Extract .env and confirm Zone.Identifier ADS did NOT replace unnamed $DATA.
+        let mut out_env = Vec::new();
+        let rep_env = extract_file_to_writer(
+            &session,
+            &mut reader,
+            env_entry,
+            &mut out_env,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(out_env, b"API_KEY=real");
+        assert_eq!(rep_env.bytes_written, 12);
+
+        // Extract report.bin (corrupt USA degraded) and verify ValidDataLength zero-padding.
+        let report_entry = page.items.iter().find(|e| e.frn == 25).expect("report.bin must be kept");
+        assert!(report_entry.fixup_degraded);
+        assert_eq!(report_entry.health, FileHealth::Partial);
+        let mut out_rep = Vec::new();
+        let rep_info = extract_file_to_writer(
+            &session,
+            &mut reader,
+            report_entry,
+            &mut out_rep,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(rep_info.fixup_degraded);
+        assert_eq!(out_rep.len(), 6000);
+        assert_eq!(&out_rep[..16], b"HELLO-NTFS-DATA!");
+        assert!(out_rep[4096..6000].iter().all(|&b| b == 0), "ValidDataLength tail must be zeroed");
+
+        // Patch #1: mutate FRN 24 sequence_number to simulate slot reuse and assert RecordReused.
+        let mut reused = builder.volume.clone();
+        let mut b2 = NtfsImageBuilder {
+            bytes_per_cluster: sector_size * spc,
+            total_clusters: 64,
+            mft_record_size: 1024,
+            mft_runs: builder.mft_runs.clone(),
+            volume: reused,
+        };
+        let rec24_reused = build_mft_record(1024, 8, MFT_FLAG_IN_USE, 0, 0, &[], false);
+        b2.write_mft_record(24, &rec24_reused);
+        reused = b2.volume;
+        let mut reused_reader = SliceVolumeReader::new(&reused, sector_size).unwrap();
+        let err = extract_file_to_writer(
+            &session,
+            &mut reused_reader,
+            env_entry,
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExtractError::RecordReused { frn: 24, expected_seq: 7, actual_seq: 8, now_in_use: true }));
+    }
+}
+
+#[test]
+fn non_resident_attribute_list_and_reused_extension_guard() {
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+    // Cluster 10 holds non-resident $ATTRIBUTE_LIST payload; clusters 11 & 12 hold file data.
+    let mut data_c1 = vec![0xAAu8; 4096];
+    data_c1[..4].copy_from_slice(b"PART");
+    let mut data_c2 = vec![0xBBu8; 4096];
+    data_c2[..4].copy_from_slice(b"TWO!");
+    builder.write_cluster(11, &data_c1);
+    builder.write_cluster(12, &data_c2);
+
+    // Extension record 26 holds VCN 1 (valid seq 9); extension record 27 has REUSED seq 99 (expected 4).
+    let mut attr_list_bytes = Vec::new();
+    attr_list_bytes.extend_from_slice(&build_attr_list_entry(ATTR_DATA, 0, 25, 2));
+    attr_list_bytes.extend_from_slice(&build_attr_list_entry(ATTR_DATA, 1, 26, 9));
+    attr_list_bytes.extend_from_slice(&build_attr_list_entry(ATTR_DATA, 2, 27, 4));
+    builder.write_cluster(10, &attr_list_bytes);
+
+    let base_rec = build_mft_record(
+        1024,
+        2,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "fragmented.dat", 3, 0, 0, 8192),
+            build_non_resident_attr(
+                ATTR_ATTRIBUTE_LIST,
+                "",
+                0,
+                0,
+                0,
+                4096,
+                attr_list_bytes.len() as u64,
+                attr_list_bytes.len() as u64,
+                &[DataRun { lcn: Some(10), cluster_count: 1 }],
+            ),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                0,
+                0,
+                0,
+                4096,
+                8192,
+                8192,
+                &[DataRun { lcn: Some(11), cluster_count: 1 }],
+            ),
+        ],
+        false,
+    );
+    let ext_ok = build_mft_record(
+        1024,
+        9,
+        0,
+        25, // base FRN
+        2,  // base seq
+        &[build_non_resident_attr(
+            ATTR_DATA,
+            "",
+            0,
+            1,
+            1,
+            4096,
+            0, // continuation extent carries 0 real_size on real NTFS
+            0,
+            &[DataRun { lcn: Some(12), cluster_count: 1 }],
+        )],
+        false,
+    );
+    let ext_reused = build_mft_record(
+        1024,
+        99, // mismatched sequence number!
+        0,
+        25,
+        2,
+        &[build_non_resident_attr(
+            ATTR_DATA,
+            "",
+            0,
+            2,
+            2,
+            4096,
+            0,
+            0,
+            &[DataRun { lcn: Some(13), cluster_count: 1 }],
+        )],
+        false,
+    );
+    builder.write_cluster(13, &vec![0xCCu8; 4096]);
+    builder.write_mft_record(25, &base_rec);
+    builder.write_mft_record(26, &ext_ok);
+    builder.write_mft_record(27, &ext_reused);
+
+    let mut reader = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let entry = session.entries.iter().find(|e| e.frn == 25).unwrap();
+    let mut out = Vec::new();
+    let rep = extract_file_to_writer(&session, &mut reader, entry, &mut out, &AtomicBool::new(false)).unwrap();
+    assert_eq!(rep.bytes_written, 8192);
+    assert_eq!(&out[..4], b"PART");
+    assert_eq!(&out[4096..4100], b"TWO!");
+}
+
+#[test]
+fn sparse_runs_encoding_blocks_and_wof_detection() {
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+    builder.write_cluster(20, &vec![0x5Au8; 4096]);
+
+    // FRN 24: Sparse run followed by allocated cluster (8192 bytes).
+    let rec_sparse = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "sparse.bin", 3, 0, 0, 8192),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                ATTR_FLAG_SPARSE,
+                0,
+                1,
+                8192,
+                8192,
+                8192,
+                &[
+                    DataRun { lcn: None, cluster_count: 1 },
+                    DataRun { lcn: Some(20), cluster_count: 1 },
+                ],
+            ),
+        ],
+        false,
+    );
+    // FRN 25: EFS encrypted file.
+    let rec_efs = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_std_info(0, 0, FILE_ATTR_ENCRYPTED),
+            build_file_name(5, 5, "secret.efs", 3, 0, 0, 10),
+            build_resident_attr(ATTR_DATA, "", ATTR_FLAG_ENCRYPTED, b"ciphertext"),
+        ],
+        false,
+    );
+    // FRN 26: LZNT1 compressed file.
+    let rec_lznt1 = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "packed.log", 3, 0, 0, 10),
+            build_resident_attr(ATTR_DATA, "", ATTR_FLAG_COMPRESSED, b"compressed"),
+        ],
+        false,
+    );
+    // FRN 27: WOF compressed file with IO_REPARSE_TAG_WOF + WofCompressedData named stream.
+    let rec_wof = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "notepad.exe", 3, 0, 0, 0),
+            build_resident_attr(ATTR_REPARSE_POINT, "", 0, &IO_REPARSE_TAG_WOF.to_le_bytes()),
+            build_resident_attr(ATTR_DATA, "WofCompressedData", 0, b"wofdata"),
+        ],
+        false,
+    );
+    builder.write_mft_record(24, &rec_sparse);
+    builder.write_mft_record(25, &rec_efs);
+    builder.write_mft_record(26, &rec_lznt1);
+    builder.write_mft_record(27, &rec_wof);
+
+    let mut reader = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+
+    // Sparse file extraction.
+    let sparse_e = session.entries.iter().find(|e| e.frn == 24).unwrap();
+    assert!(sparse_e.is_sparse);
+    let mut out = Vec::new();
+    extract_file_to_writer(&session, &mut reader, sparse_e, &mut out, &AtomicBool::new(false)).unwrap();
+    assert!(out[..4096].iter().all(|&b| b == 0));
+    assert!(out[4096..8192].iter().all(|&b| b == 0x5A));
+
+    // Leading sparse run must NOT trigger false TRIM detection when allocated cluster is non-zero.
+    let runs = vec![
+        DataRun { lcn: None, cluster_count: 1 },
+        DataRun { lcn: Some(20), cluster_count: 1 },
+    ];
+    assert!(!probe_suspected_trim(&mut reader, &session.bpb, &runs, 8192));
+
+    // Zero-byte file must NOT trigger TRIM detection.
+    assert!(!probe_suspected_trim(&mut reader, &session.bpb, &[], 0));
+
+    // Encodings must be classified and blocked from plain export.
+    for (frn, expected) in [
+        (25, DataEncoding::EncryptedEfs),
+        (26, DataEncoding::CompressedLznt1),
+        (27, DataEncoding::WofCompressed),
+    ] {
+        let e = session.entries.iter().find(|x| x.frn == frn).unwrap();
+        assert_eq!(e.encoding, expected);
+        let err = extract_file_to_writer(&session, &mut reader, e, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err, ExtractError::UnsupportedEncoding(expected));
+    }
+}
+
+#[test]
+fn recycle_bin_v1_v2_file_and_dir_restoration_and_cycles() {
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 10 }]);
+
+    // Directory 24: Cycle A <-> B (24 -> 25 -> 24).
+    let dir_a = build_mft_record(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(25, 1, "A", 3, 0, 0, 0)], false);
+    let dir_b = build_mft_record(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(24, 1, "B", 3, 0, 0, 0)], false);
+    // File 26 inside cycle dir A -> must become orphaned.
+    let f_cycle = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(24, 1, "loop.txt", 3, 0, 0, 4), build_resident_attr(ATTR_DATA, "", 0, b"loop")], false);
+
+    // $Recycle.Bin container dir 27.
+    let bin_dir = build_mft_record(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(5, 5, "$Recycle.Bin", 3, 0, 0, 0)], false);
+    // File pair v1: $I123.docx + $R123.docx.
+    let i_v1 = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(27, 1, "$I123.docx", 3, 0, 0, 544), build_resident_attr(ATTR_DATA, "", 0, &build_dollar_i_v1(r"C:\Docs\contract.docx", 5, FT_STD_MODIFIED))], false);
+    let r_v1 = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(27, 1, "$R123.docx", 3, 0, 0, 5), build_resident_attr(ATTR_DATA, "", 0, b"hello")], false);
+
+    // Directory pair v2: $I999 + deleted dir $R999 + nested child file inside $R999\sub\notes.md.
+    let i_v2 = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(27, 1, "$I999", 3, 0, 0, 80), build_resident_attr(ATTR_DATA, "", 0, &build_dollar_i_v2(r"C:\Projects\OldApp", 0, FT_STD_MODIFIED))], false);
+    let r_dir = build_mft_record(1024, 2, MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(27, 1, "$R999", 3, 0, 0, 0)], false);
+    let sub_dir = build_mft_record(1024, 3, MFT_FLAG_DIRECTORY, 0, 0, &[build_file_name(31, 2, "sub", 3, 0, 0, 0)], false);
+    let child_file = build_mft_record(1024, 1, 0, 0, 0, &[build_file_name(32, 3, "notes.md", 3, 0, 0, 2), build_resident_attr(ATTR_DATA, "", 0, b"ok")], false);
+
+    builder.write_mft_record(24, &dir_a);
+    builder.write_mft_record(25, &dir_b);
+    builder.write_mft_record(26, &f_cycle);
+    builder.write_mft_record(27, &bin_dir);
+    builder.write_mft_record(28, &i_v1);
+    builder.write_mft_record(29, &r_v1);
+    builder.write_mft_record(30, &i_v2);
+    builder.write_mft_record(31, &r_dir);
+    builder.write_mft_record(32, &sub_dir);
+    builder.write_mft_record(33, &child_file);
+
+    let mut reader = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session = scan_ntfs_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let page = session.query_entries(&RecoveryQuery::default());
+
+    // $I metadata files must be hidden by default.
+    assert!(page.items.iter().all(|e| e.frn != 28 && e.frn != 30));
+
+    // Single deleted file restored via v1.
+    let f_v1 = page.items.iter().find(|e| e.frn == 29).unwrap();
+    assert_eq!(f_v1.name, "contract.docx");
+    assert_eq!(f_v1.full_path, r"C:\Docs\contract.docx");
+    assert!(f_v1.from_recycle_bin);
+
+    // Nested file inside deleted $R directory inherits v2 restored directory path!
+    let f_child = page.items.iter().find(|e| e.frn == 33).unwrap();
+    assert_eq!(f_child.name, "notes.md");
+    assert_eq!(f_child.full_path, r"C:\Projects\OldApp\sub\notes.md");
+    assert!(f_child.from_recycle_bin);
+
+    // Cycle file becomes orphan without looping.
+    let f_cyc = page.items.iter().find(|e| e.frn == 26).unwrap();
+    assert!(f_cyc.orphaned);
+    assert!(f_cyc.full_path.starts_with(ORPHAN_VIRTUAL_DIR));
+
+    assert_eq!(session.stats.recycle_restored_dirs, 1);
+    assert_eq!(session.stats.recycle_restored_files, 2);
+
+    // Confirm classify helper handles case-insensitive prefixes.
+    assert_eq!(classify_recycle_name("$iABC.txt"), Some((RecycleEntryKind::Index, "abc.txt".into())));
+    assert_eq!(classify_recycle_name("$rDIR"), Some((RecycleEntryKind::Payload, "dir".into())));
+    assert!(parse_dollar_i(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn fault_injecting_sector_fallback_and_trim_probe() {
+    let mut builder = NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+    // Cluster 15 (offset 61440..65536): fill with 0x77.
+    let good_data = vec![0x77u8; 4096];
+    builder.write_cluster(15, &good_data);
+    // Cluster 16: all zeros to verify SSD TRIM probe flags SuspectedTrimmed without hiding.
+    builder.write_cluster(16, &vec![0u8; 4096]);
+
+    let rec24 = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "video.mp4", 3, 0, 0, 4096),
+            build_non_resident_attr(ATTR_DATA, "", 0, 0, 0, 4096, 4096, 4096, &[DataRun { lcn: Some(15), cluster_count: 1 }]),
+        ],
+        false,
+    );
+    let rec25 = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "trimmed.bin", 3, 0, 0, 4096),
+            build_non_resident_attr(ATTR_DATA, "", 0, 0, 0, 4096, 4096, 4096, &[DataRun { lcn: Some(16), cluster_count: 1 }]),
+        ],
+        false,
+    );
+    builder.write_mft_record(24, &rec24);
+    builder.write_mft_record(25, &rec25);
+
+    let inner = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let mut fault_reader = FaultInjectingReader::new(inner);
+    // Inject single 512B bad sector inside cluster 15 (second sector: 61440 + 512 .. +1024).
+    fault_reader.inject_media_fault(61_952..62_464);
+
+    let opts = NtfsScanOptions {
+        external_bitmap: VolumeBitmapView::from_bytes(vec![0u8; 8], 64),
+        probe_ssd_trim: true,
+        ..Default::default()
+    };
+    let session = scan_ntfs_volume(&mut fault_reader, &opts, &AtomicBool::new(false)).unwrap();
+    let trim_e = session.entries.iter().find(|e| e.frn == 25).unwrap();
+    assert_eq!(trim_e.health, FileHealth::SuspectedTrimmed);
+
+    let vid_e = session.entries.iter().find(|e| e.frn == 24).unwrap();
+    let mut out = Vec::new();
+    let rep = extract_file_to_writer(&session, &mut fault_reader, vid_e, &mut out, &AtomicBool::new(false)).unwrap();
+    assert_eq!(rep.bytes_written, 4096);
+    assert_eq!(rep.bad_bytes, 512);
+    assert!(out[..512].iter().all(|&b| b == 0x77));
+    assert!(out[512..1024].iter().all(|&b| b == 0));
+    assert!(out[1024..4096].iter().all(|&b| b == 0x77));
+
+    // Confirm disconnect aborts cleanly.
+    fault_reader.inject_disconnect_at(0);
+    let err = scan_ntfs_volume(&mut fault_reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap_err();
+    assert!(matches!(err, super::ntfs::scanner::ScanError::Disconnected(_)));
+}
+
+#[test]
+fn export_policy_sanitization_and_preview_whitelist() {
+    assert!(is_windows_reserved_device_name("CON"));
+    assert!(is_windows_reserved_device_name("nul.txt"));
+    assert!(is_windows_reserved_device_name("COM1.foo.bar"));
+    assert!(!is_windows_reserved_device_name("console.log"));
+
+    assert_eq!(sanitize_filename_segment("CON"), "_CON");
+    assert_eq!(sanitize_filename_segment("file:ads.txt"), "file_ads.txt");
+    assert_eq!(sanitize_filename_segment("trail. . "), "trail");
+    assert_eq!(sanitize_filename_segment(".."), "_unnamed");
+
+    let rel = sanitize_relative_export_path(r"\\?\C:\Users\..\..\Windows\NUL.txt");
+    assert_eq!(rel, vec!["Users", "Windows", "_NUL.txt"]);
+
+    // Preview blocks SVG, HTML, PDF both by extension and by magic content.
+    assert!(matches!(
+        build_safe_preview("icon.svg", b"<svg></svg>", 11, PreviewMode::Auto),
+        PreviewPayload::Blocked { .. }
+    ));
+    assert!(matches!(
+        build_safe_preview("disguised.txt", b"  <!DOCTYPE html><script>alert(1)</script>", 42, PreviewMode::Auto),
+        PreviewPayload::Blocked { .. }
+    ));
+    assert!(matches!(
+        build_safe_preview("doc.dat", b"%PDF-1.7", 8, PreviewMode::Hex),
+        PreviewPayload::Blocked { .. }
+    ));
+
+    // Allows PNG, plain text, and hex.
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+    assert!(matches!(
+        build_safe_preview("pic.png", &png, png.len() as u64, PreviewMode::Auto),
+        PreviewPayload::RasterImage { mime: "image/png", .. }
+    ));
+    assert!(matches!(
+        build_safe_preview("notes.txt", b"hello world", 11, PreviewMode::Auto),
+        PreviewPayload::Text { .. }
+    ));
+    assert!(matches!(
+        build_safe_preview("blob.bin", &[0x00, 0x01, 0x02], 3, PreviewMode::Hex),
+        PreviewPayload::Hex { .. }
+    ));
+
+    // Sanity check BPB/MFT/DataRun helpers used in tests.
+    let mut boot = [0u8; 512];
+    boot[3..11].copy_from_slice(b"NTFS    ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 8;
+    boot[40..48].copy_from_slice(&1024u64.to_le_bytes());
+    boot[48..56].copy_from_slice(&2u64.to_le_bytes());
+    boot[64] = (-10i8) as u8;
+    boot[68] = (-12i8) as u8;
+    assert!(NtfsBpb::parse(&boot).is_ok());
+    assert!(decode_data_runs(&[0x00], 16).unwrap().is_empty());
+    assert!(parse_mft_record_raw(&[0u8; 10], 0).is_err());
+}

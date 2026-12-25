@@ -11,6 +11,7 @@ pub mod in_place_updater;
 pub mod memory_cleaner;
 pub mod migrator;
 pub mod models;
+pub mod recovery;
 pub mod rules;
 pub mod scanner;
 pub mod shredder;
