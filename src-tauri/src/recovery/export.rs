@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::export_policy::{
     build_safe_preview, detect_raster_image_mime, is_blocked_preview_extension,
-    sanitize_filename_segment, sanitize_relative_export_path, PreviewMode, PreviewPayload,
-    MAX_EXPORT_SEGMENT_UTF16_UNITS, MAX_HEX_PREVIEW_BYTES, MAX_IMAGE_PREVIEW_BYTES,
-    MAX_TEXT_PREVIEW_BYTES,
+    sanitize_ascii_fallback_segment, sanitize_filename_segment, sanitize_relative_export_path,
+    PreviewMode, PreviewPayload, MAX_EXPORT_SEGMENT_UTF16_UNITS, MAX_HEX_PREVIEW_BYTES,
+    MAX_IMAGE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
 };
 use super::ntfs::scanner::{
     extract_file_to_writer_with_options, probe_entry_trim_on_demand, DeletedFileEntry,
@@ -490,18 +490,21 @@ fn append_collision_suffix(file_name: &str, idx: usize) -> String {
     format!("{trimmed_stem}{suffix}{ext}")
 }
 
-/// Resolves a sanitized destination path strictly inside `target_root`, creates parent folders,
-/// and opens the target file with `create_new(true)` (appending `_1`, `_2`, ... on conflict).
-/// Never overwrites any existing file.
-pub fn create_unique_export_file(
+fn is_illegal_byte_sequence_err(err: &std::io::Error) -> bool {
+    // macOS/BSD EILSEQ = 92, Linux EILSEQ = 84.
+    matches!(err.raw_os_error(), Some(92) | Some(84))
+}
+
+enum CreateExportAttempt {
+    Ok((PathBuf, File)),
+    IllegalByteSequence(String),
+    Err(String),
+}
+
+fn try_create_unique_export_with_segments(
     target_root: &Path,
-    entry: &DeletedFileEntry,
-    path_mode: ExportPathMode,
-) -> Result<(PathBuf, File), String> {
-    let segments = match path_mode {
-        ExportPathMode::PreserveStructure => sanitize_relative_export_path(&entry.full_path),
-        ExportPathMode::Flatten => vec![sanitize_filename_segment(&entry.name)],
-    };
+    segments: &[String],
+) -> CreateExportAttempt {
     let (dir_segs, file_seg) = if segments.len() > 1 {
         (&segments[..segments.len() - 1], &segments[segments.len() - 1])
     } else {
@@ -514,11 +517,18 @@ pub fn create_unique_export_file(
     }
     // Defense-in-depth containment check against any unexpected path component escape.
     if !parent.starts_with(target_root) {
-        return Err("导出路径越界，已拒绝创建文件".to_string());
+        return CreateExportAttempt::Err("导出路径越界，已拒绝创建文件".to_string());
     }
 
     let parent_fs = to_fs_path(&parent);
-    fs::create_dir_all(&parent_fs).map_err(|e| format!("创建导出子目录失败：{e}"))?;
+    if let Err(err) = fs::create_dir_all(&parent_fs) {
+        let msg = format!("创建导出子目录失败：{err}");
+        return if is_illegal_byte_sequence_err(&err) {
+            CreateExportAttempt::IllegalByteSequence(msg)
+        } else {
+            CreateExportAttempt::Err(msg)
+        };
+    }
 
     for attempt in 0..=MAX_COLLISION_ATTEMPTS {
         let candidate_name = if attempt == 0 {
@@ -528,17 +538,58 @@ pub fn create_unique_export_file(
         };
         let dest = parent.join(&candidate_name);
         if !dest.starts_with(target_root) {
-            return Err("导出文件路径越界，已拒绝写入".to_string());
+            return CreateExportAttempt::Err("导出文件路径越界，已拒绝写入".to_string());
         }
         let dest_fs = to_fs_path(&dest);
         match OpenOptions::new().write(true).create_new(true).open(&dest_fs) {
-            Ok(file) => return Ok((dest, file)),
+            Ok(file) => return CreateExportAttempt::Ok((dest, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("创建导出文件失败：{err}")),
+            Err(err) => {
+                let msg = format!("创建导出文件失败：{err}");
+                return if is_illegal_byte_sequence_err(&err) {
+                    CreateExportAttempt::IllegalByteSequence(msg)
+                } else {
+                    CreateExportAttempt::Err(msg)
+                };
+            }
         }
     }
 
-    Err("同名文件冲突次数过多，请更换空的导出目录".to_string())
+    CreateExportAttempt::Err("同名文件冲突次数过多，请更换空的导出目录".to_string())
+}
+
+/// Resolves a sanitized destination path strictly inside `target_root`, creates parent folders,
+/// and opens the target file with `create_new(true)` (appending `_1`, `_2`, ... on conflict).
+/// Never overwrites any existing file.
+///
+/// On `EILSEQ` (macOS APFS rejecting unassigned BMP/Plane 1 code points), transparently retries
+/// once with deterministic ASCII `_uXXXX` fallback segments.
+pub fn create_unique_export_file(
+    target_root: &Path,
+    entry: &DeletedFileEntry,
+    path_mode: ExportPathMode,
+) -> Result<(PathBuf, File), String> {
+    let segments = match path_mode {
+        ExportPathMode::PreserveStructure => sanitize_relative_export_path(&entry.full_path),
+        ExportPathMode::Flatten => vec![sanitize_filename_segment(&entry.name)],
+    };
+
+    match try_create_unique_export_with_segments(target_root, &segments) {
+        CreateExportAttempt::Ok(pair) => Ok(pair),
+        CreateExportAttempt::Err(msg) => Err(msg),
+        CreateExportAttempt::IllegalByteSequence(_) => {
+            let ascii_segments: Vec<String> = segments
+                .iter()
+                .map(|seg| sanitize_ascii_fallback_segment(seg))
+                .collect();
+            match try_create_unique_export_with_segments(target_root, &ascii_segments) {
+                CreateExportAttempt::Ok(pair) => Ok(pair),
+                CreateExportAttempt::IllegalByteSequence(msg) | CreateExportAttempt::Err(msg) => {
+                    Err(msg)
+                }
+            }
+        }
+    }
 }
 
 fn is_transient_av_lock_error(err: &std::io::Error) -> bool {

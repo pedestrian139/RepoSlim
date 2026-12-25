@@ -1437,3 +1437,75 @@ fn multibyte_unicode_segment_caps_utf8_and_collision_suffix() {
     assert_eq!(std::fs::read(&p1).unwrap(), b"FIRST");
     assert_eq!(std::fs::read(&p2).unwrap(), b"SECND");
 }
+
+#[test]
+fn macos_apfs_unassigned_and_nonchar_unicode_sanitization_and_fallback() {
+    use super::export::{create_unique_export_file, ExportPathMode};
+    use super::export_policy::{
+        sanitize_ascii_fallback_segment, MAX_EXPORT_SEGMENT_UTF16_UNITS,
+        MAX_EXPORT_SEGMENT_UTF8_BYTES,
+    };
+    use super::ntfs::scanner::DeletedFileEntry;
+
+    // Exact CI minimal failing input from macOS APFS EILSEQ (os error 92).
+    assert_eq!(sanitize_filename_segment("\u{2ee5e}"), "_");
+    assert_eq!(
+        sanitize_relative_export_path("\u{2ee5e}/sub/\u{2ee5e}.txt"),
+        vec!["_", "sub", "_.txt"]
+    );
+
+    // Non-characters, C1 controls, and Bidi RLO override are neutralized.
+    assert_eq!(sanitize_filename_segment("a\u{fffe}b\u{ffff}c\u{fdd0}d"), "a_b_c_d");
+    assert_eq!(sanitize_filename_segment("a\u{0085}b"), "a_b");
+    assert_eq!(sanitize_filename_segment("photo\u{202e}gpj.exe"), "photo_gpj.exe");
+
+    // Legitimate BMP CJK and Plane 1 Emoji filenames stay intact.
+    assert_eq!(sanitize_filename_segment("毕业论文_2026.docx"), "毕业论文_2026.docx");
+    assert_eq!(sanitize_filename_segment("🚀报告.txt"), "🚀报告.txt");
+
+    // Deterministic ASCII fallback for BMP/Plane 1 code points rejected by APFS Unicode 9.0.
+    let fb = sanitize_ascii_fallback_segment("\u{0378}");
+    assert_eq!(fb, "_u0378");
+    assert!(fb.is_ascii());
+    assert!(fb.encode_utf16().count() <= MAX_EXPORT_SEGMENT_UTF16_UNITS);
+    assert!(fb.len() <= MAX_EXPORT_SEGMENT_UTF8_BYTES);
+
+    // Export regression on the exact CI failing path inside TempDir (no overwrite, no escape).
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("export_root");
+    std::fs::create_dir_all(&root).unwrap();
+    let entry = DeletedFileEntry {
+        frn: 24,
+        sequence_number: 1,
+        file_size: 5,
+        name: "\u{2ee5e}".to_string(),
+        full_path: "\u{2ee5e}".to_string(),
+        extension: String::new(),
+        created_ms: None,
+        modified_ms: None,
+        is_resident: true,
+        is_sparse: false,
+        encoding: DataEncoding::Plain,
+        health: FileHealth::Good,
+        overlap_ratio: None,
+        fixup_degraded: false,
+        orphaned: false,
+        from_recycle_bin: false,
+        is_recycle_metadata: false,
+        is_system_meta: false,
+    };
+    let (p1, mut f1) =
+        create_unique_export_file(&root, &entry, ExportPathMode::PreserveStructure).unwrap();
+    std::io::Write::write_all(&mut f1, b"FIRST").unwrap();
+    drop(f1);
+    let (p2, mut f2) =
+        create_unique_export_file(&root, &entry, ExportPathMode::PreserveStructure).unwrap();
+    std::io::Write::write_all(&mut f2, b"SECND").unwrap();
+    drop(f2);
+
+    assert!(p1.starts_with(&root));
+    assert!(p2.starts_with(&root));
+    assert_ne!(p1, p2);
+    assert_eq!(std::fs::read(&p1).unwrap(), b"FIRST");
+    assert_eq!(std::fs::read(&p2).unwrap(), b"SECND");
+}

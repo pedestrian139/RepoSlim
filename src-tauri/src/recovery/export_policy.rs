@@ -36,11 +36,23 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
-fn is_illegal_win_char(ch: char) -> bool {
+fn is_disallowed_filename_char(ch: char) -> bool {
     let code = ch as u32;
     code < 0x20
         || code == 0x7F
         || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        // C1 controls
+        || (0x80..=0x9F).contains(&code)
+        // Unicode non-characters
+        || (0xFDD0..=0xFDEF).contains(&code)
+        || (code & 0xFFFF) == 0xFFFE
+        || (code & 0xFFFF) == 0xFFFF
+        // Bidi Trojan override controls & BOM
+        || (0x202A..=0x202E).contains(&code)
+        || (0x2066..=0x2069).contains(&code)
+        || code == 0xFEFF
+        // Planes 2..16 (rejects unassigned code points like U+2EE5E on macOS APFS)
+        || code >= 0x20000
 }
 
 fn truncate_segment_preserve_ext(s: &str, max_utf16: usize, max_utf8: usize) -> String {
@@ -112,7 +124,7 @@ fn truncate_segment_preserve_ext(s: &str, max_utf16: usize, max_utf8: usize) -> 
 pub fn sanitize_filename_segment(raw: &str) -> String {
     let replaced: String = raw
         .chars()
-        .map(|ch| if is_illegal_win_char(ch) { '_' } else { ch })
+        .map(|ch| if is_disallowed_filename_char(ch) { '_' } else { ch })
         .collect();
 
     let mut cleaned = replaced.trim_end_matches(['.', ' ']).to_string();
@@ -150,6 +162,21 @@ pub fn sanitize_filename_segment(raw: &str) -> String {
         }
     }
     final_name
+}
+
+/// Deterministic ASCII-only fallback used when the host filesystem (e.g. macOS APFS Unicode 9.0
+/// validation) rejects a BMP/Plane 1 code point with `EILSEQ`.
+pub fn sanitize_ascii_fallback_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "_u{:04x}", ch as u32);
+        }
+    }
+    sanitize_filename_segment(&out)
 }
 
 fn strip_leading_root_prefix(raw: &str) -> &str {
