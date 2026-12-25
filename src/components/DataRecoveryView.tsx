@@ -180,6 +180,10 @@ export function DataRecoveryView({
     () => selectedEntries.filter((e) => !getDataEncodingMeta(e.encoding).exportable).length,
     [selectedEntries],
   );
+  const selectedUncertainFragCount = useMemo(
+    () => selectedEntries.filter((e) => Boolean(e.fragmentationUncertain)).length,
+    [selectedEntries],
+  );
 
   // Debounce keyword input (250ms) to avoid hammering backend query IPC.
   useEffect(() => {
@@ -391,7 +395,8 @@ export function DataRecoveryView({
     if (!selectedVolume.supported) {
       onNotify({
         type: 'warning',
-        message: selectedVolume.unsupportedReason ?? '当前仅支持 NTFS 卷，exFAT/FAT32 将在后续版本开放',
+        message:
+          selectedVolume.unsupportedReason ?? '支持 NTFS 与 exFAT；FAT32 将在后续版本开放',
       });
       return;
     }
@@ -639,7 +644,7 @@ export function DataRecoveryView({
           <p className="mt-0.5 text-xs text-muted">纯只读逻辑卷元数据恢复。</p>
         </header>
         <Notice tone="info" title="当前平台暂不支持">
-          原生只读 NTFS 逻辑卷恢复目前仅在 Windows 平台开放。
+          原生只读 NTFS 与 exFAT 逻辑卷恢复目前仅在 Windows 平台开放。
         </Notice>
       </div>
     );
@@ -919,7 +924,7 @@ export function DataRecoveryView({
               <div className="flex h-44 flex-col items-center justify-center gap-1 text-xs text-muted">
                 <span>
                   {scanVersion === 0
-                    ? '请选择 NTFS 逻辑卷并点击「开始只读扫描」'
+                    ? '请选择 NTFS 或 exFAT 逻辑卷并点击「开始只读扫描」'
                     : '当前筛选条件下没有匹配的已删文件'}
                 </span>
               </div>
@@ -982,6 +987,22 @@ export function DataRecoveryView({
                             )}
                             {entry.isSparse && (
                               <span className="rs-pill bg-hover text-muted">稀疏</span>
+                            )}
+                            {entry.fragmentationUncertain && (
+                              <span
+                                className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                title="exFAT 多簇文件 FAT 链已清零，已按首簇连续区间估算"
+                              >
+                                连续估算 / 碎片不确定
+                              </span>
+                            )}
+                            {entry.encoding === 'compressed_lznt1' && (
+                              <span
+                                className="rs-pill bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                title={eMeta.note}
+                              >
+                                {eMeta.label}
+                              </span>
                             )}
                             {!eMeta.exportable && (
                               <span
@@ -1119,7 +1140,17 @@ export function DataRecoveryView({
                       校验降级
                     </span>
                   )}
+                  {activeEntry.fragmentationUncertain && (
+                    <span className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                      连续估算 / 碎片不确定
+                    </span>
+                  )}
                 </div>
+                {activeEntry.fragmentationUncertain && (
+                  <Notice tone="warn" title="碎片不确定（连续估算）">
+                    该 exFAT 多簇文件的 FAT 链已清零，当前预览和导出按首簇起连续区间估算，大文件若曾发生碎片化，后段内容可能不连续。
+                  </Notice>
+                )}
 
                 {previewData.payload.kind === 'text' && (
                   <>
@@ -1229,7 +1260,13 @@ export function DataRecoveryView({
 
               {selectedUnsupportedCount > 0 && (
                 <Notice tone="warn" title="包含暂不支持直接解码的文件">
-                  当前选中项中有 {selectedUnsupportedCount} 个 EFS / WOF / LZNT1 文件，导出时将自动跳过并记录在失败明细中。
+                  当前选中项中有 {selectedUnsupportedCount} 个 EFS / WOF 文件，导出时将自动跳过并记录在失败明细中。
+                </Notice>
+              )}
+
+              {selectedUncertainFragCount > 0 && (
+                <Notice tone="warn" title="包含碎片不确定的 exFAT 条目">
+                  当前选中项中有 {selectedUncertainFragCount} 个 exFAT 多簇文件的 FAT 链已清零，导出时将按首簇连续区间尽力抢救，请导出后校验文件内容完整性。
                 </Notice>
               )}
 

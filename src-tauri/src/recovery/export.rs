@@ -10,6 +10,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::exfat::scanner::{
+    extract_exfat_file_to_writer_with_options, probe_exfat_entry_trim_on_demand, ExfatScanSession,
+};
 use super::export_policy::{
     build_safe_preview, detect_raster_image_mime, is_blocked_preview_extension,
     sanitize_ascii_fallback_segment, sanitize_filename_segment, sanitize_relative_export_path,
@@ -18,8 +21,97 @@ use super::export_policy::{
 };
 use super::ntfs::scanner::{
     extract_file_to_writer_with_options, probe_entry_trim_on_demand, DeletedFileEntry,
-    ExtractError, NtfsScanSession,
+    ExtractError, ExtractReport, NtfsScanSession,
 };
+
+/// Unified read-only backend trait implemented by NTFS, exFAT, and `RecoveryEngineSession`.
+pub trait RecoverySessionBackend {
+    fn entries(&self) -> &[DeletedFileEntry];
+
+    fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError>;
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError>;
+}
+
+impl RecoverySessionBackend for NtfsScanSession {
+    fn entries(&self) -> &[DeletedFileEntry] {
+        &self.entries
+    }
+
+    fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError> {
+        extract_file_to_writer_with_options(
+            self,
+            reader,
+            entry,
+            writer,
+            cancel_flag,
+            max_bytes,
+            on_bytes_written,
+        )
+    }
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError> {
+        probe_entry_trim_on_demand(self, reader, entry)
+    }
+}
+
+impl RecoverySessionBackend for ExfatScanSession {
+    fn entries(&self) -> &[DeletedFileEntry] {
+        &self.entries
+    }
+
+    fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError> {
+        extract_exfat_file_to_writer_with_options(
+            self,
+            reader,
+            entry,
+            writer,
+            cancel_flag,
+            max_bytes,
+            on_bytes_written,
+        )
+    }
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError> {
+        probe_exfat_entry_trim_on_demand(self, reader, entry)
+    }
+}
 use super::reader::VolumeReader;
 use super::win_volume::{is_same_volume_identity, VolumeIdentityInfo};
 use crate::rules::blacklist::{is_blacklisted_with_home, user_home_dir};
@@ -318,8 +410,8 @@ pub fn validate_export_target_dir(
     Ok(target_path)
 }
 
-fn select_entries_by_frn<'a>(
-    session: &'a NtfsScanSession,
+fn select_entries_by_frn<'a, S: RecoverySessionBackend>(
+    session: &'a S,
     frns: &[u64],
 ) -> Vec<&'a DeletedFileEntry> {
     let mut seen = HashSet::with_capacity(frns.len());
@@ -328,7 +420,7 @@ fn select_entries_by_frn<'a>(
         if !seen.insert(frn) {
             continue;
         }
-        if let Some(entry) = session.entries.iter().find(|e| e.frn == frn) {
+        if let Some(entry) = session.entries().iter().find(|e| e.frn == frn) {
             selected.push(entry);
         }
     }
@@ -337,8 +429,8 @@ fn select_entries_by_frn<'a>(
 
 /// Evaluates export safety (target directory, Volume GUID same-volume risk, FAT32 4 GiB limit,
 /// and free-space reserve including sparse logical sizes) without touching disk contents.
-pub fn preflight_export_with_identities(
-    session: &NtfsScanSession,
+pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
+    session: &S,
     source_vol: &VolumeIdentityInfo,
     target_vol: &VolumeIdentityInfo,
     target_dir: &str,
@@ -360,8 +452,9 @@ pub fn preflight_export_with_identities(
     }
 
     let mut total_logical_bytes = 0u64;
-    let mut all_resident = true;
+    let mut all_resident = !selected.is_empty();
     let mut has_sparse = false;
+    let mut has_uncertain_frag = false;
     let is_fat32 = target_vol
         .filesystem
         .as_deref()
@@ -373,6 +466,9 @@ pub fn preflight_export_with_identities(
         }
         if entry.is_sparse {
             has_sparse = true;
+        }
+        if entry.fragmentation_uncertain {
+            has_uncertain_frag = true;
         }
         match total_logical_bytes.checked_add(entry.file_size) {
             Some(sum) => total_logical_bytes = sum,
@@ -399,6 +495,12 @@ pub fn preflight_export_with_identities(
 
     if has_sparse {
         warnings.push("所选文件包含稀疏文件，空间校验已按展开后的逻辑总大小计算".to_string());
+    }
+    if has_uncertain_frag {
+        warnings.push(
+            "所选 exFAT 文件中包含多簇 FAT 链已清零的条目，已按首簇连续区间估算导出（碎片不确定）"
+                .to_string(),
+        );
     }
 
     let required_bytes_with_reserve =
@@ -601,8 +703,8 @@ fn is_transient_av_lock_error(err: &std::io::Error) -> bool {
 /// Enforces preflight checks, explicit `allow_same_volume`, `create_new` collision handling,
 /// per-item error isolation, bad-sector partial retention, and throttled progress callbacks.
 #[allow(clippy::too_many_arguments)]
-pub fn run_export_with_reader<F: FnMut(RecoveryExportProgress)>(
-    session: &NtfsScanSession,
+pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExportProgress)>(
+    session: &S,
     reader: &mut dyn VolumeReader,
     source_vol: &VolumeIdentityInfo,
     target_vol: &VolumeIdentityInfo,
@@ -751,8 +853,7 @@ pub fn run_export_with_reader<F: FnMut(RecoveryExportProgress)>(
 
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         let base_written = total_bytes_written;
-        let extract_res = extract_file_to_writer_with_options(
-            session,
+        let extract_res = session.extract_entry_with_options(
             reader,
             entry,
             &mut writer,
@@ -874,8 +975,8 @@ pub fn run_export_with_reader<F: FnMut(RecoveryExportProgress)>(
 ///
 /// Never reads more than `4 KiB` (Hex), `64 KiB` (Text), or `8 MiB` (Image/Auto raster),
 /// and short-circuits blocked extensions (`SVG`/`HTML`/`PDF`/scripts) with **0 disk reads**.
-pub fn run_preview_with_reader(
-    session: &NtfsScanSession,
+pub fn run_preview_with_reader<S: RecoverySessionBackend>(
+    session: &S,
     reader: &mut dyn VolumeReader,
     entry: &DeletedFileEntry,
     mode: PreviewMode,
@@ -920,8 +1021,7 @@ pub fn run_preview_with_reader(
     };
 
     let mut data = Vec::new();
-    let mut rep = extract_file_to_writer_with_options(
-        session,
+    let mut rep = session.extract_entry_with_options(
         reader,
         entry,
         &mut data,
@@ -937,8 +1037,7 @@ pub fn run_preview_with_reader(
         && detect_raster_image_mime(&data).is_some()
     {
         data.clear();
-        rep = extract_file_to_writer_with_options(
-            session,
+        rep = session.extract_entry_with_options(
             reader,
             entry,
             &mut data,
@@ -949,7 +1048,7 @@ pub fn run_preview_with_reader(
     }
 
     let suspected_trim = if is_ssd {
-        probe_entry_trim_on_demand(session, reader, entry).ok().flatten()
+        session.probe_entry_trim(reader, entry).ok().flatten()
     } else {
         None
     };

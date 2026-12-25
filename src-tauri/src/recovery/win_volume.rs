@@ -967,12 +967,19 @@ mod imp {
             let volume_guid = query_volume_guid_for_mount_point(&root);
 
             let (supported, unsupported_reason) = match filesystem.as_deref() {
-                Some(fs) if fs.eq_ignore_ascii_case("NTFS") => (true, None),
+                Some(fs) if fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("EXFAT") => {
+                    (true, None)
+                }
                 Some(fs) => (
                     false,
-                    Some(format!("当前仅开放 NTFS 纯只读恢复引擎（{fs} 将在后续版本支持）")),
+                    Some(format!(
+                        "当前支持 NTFS 与 exFAT 纯只读恢复引擎，{fs} 将在后续版本开放"
+                    )),
                 ),
-                None => (false, Some("无法识别文件系统类型（可能为 RAW 或未解锁 BitLocker）".to_string())),
+                None => (
+                    false,
+                    Some("无法识别文件系统类型（可能为 RAW 或未解锁 BitLocker）".to_string()),
+                ),
             };
 
             volumes.push(RecoveryVolumeInfo {
@@ -1053,6 +1060,7 @@ mod imp {
     pub fn with_open_volume_for_scan<T, F>(
         drive_letter: char,
         cancel_flag: Arc<AtomicBool>,
+        query_live_bitmap: bool,
         f: F,
     ) -> Result<T, String>
     where
@@ -1061,7 +1069,11 @@ mod imp {
         let _sleep_guard = SleepInhibitGuard::acquire();
         let _prio_guard = ThreadPriorityGuard::lower();
         let mut reader = WinVolumeReader::open(drive_letter, cancel_flag)?;
-        let live_bitmap = reader.query_live_volume_bitmap();
+        let live_bitmap = if query_live_bitmap {
+            reader.query_live_volume_bitmap()
+        } else {
+            None
+        };
         f(&mut reader, live_bitmap)
     }
 
@@ -1103,12 +1115,13 @@ mod imp {
     pub fn with_open_volume_for_scan<T, F>(
         _drive_letter: char,
         _cancel_flag: Arc<AtomicBool>,
+        _query_live_bitmap: bool,
         _f: F,
     ) -> Result<T, String>
     where
         F: FnOnce(&mut dyn VolumeReader, Option<VolumeBitmapView>) -> Result<T, String>,
     {
-        Err("当前平台暂不支持原生只读 NTFS 逻辑卷扫描".to_string())
+        Err("当前平台暂不支持原生只读 NTFS / exFAT 逻辑卷扫描".to_string())
     }
 
     pub fn with_open_volume_for_io<T, F>(
@@ -1119,6 +1132,6 @@ mod imp {
     where
         F: FnOnce(&mut dyn VolumeReader) -> Result<T, String>,
     {
-        Err("当前平台暂不支持原生只读 NTFS 逻辑卷读取".to_string())
+        Err("当前平台暂不支持原生只读 NTFS / exFAT 逻辑卷读取".to_string())
     }
 }

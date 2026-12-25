@@ -11,12 +11,15 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::bpb::{BpbError, NtfsBpb};
+use super::lznt1::{decompress_lznt1_unit, validate_compression_unit, Lznt1Error};
 use super::mft::{
     parse_mft_record_raw, read_runs_into_vec, resolve_complete_record, DataRun, MftParseError,
     MftTable, ResolvedData, FIRST_USER_MFT_RECORD, MFT_RECORD_BITMAP, MFT_RECORD_ROOT_DIR,
 };
-use super::recycle_bin::{classify_recycle_name, parse_dollar_i, RecycleBinMeta, RecycleEntryKind};
 use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, VolumeReader};
+use crate::recovery::recycle_bin::{
+    classify_recycle_name, parse_dollar_i, RecycleBinMeta, RecycleEntryKind,
+};
 
 /// Hard memory ceiling for `$Bitmap` (128 MiB). Larger volumes gracefully skip overlap scoring.
 pub const MAX_BITMAP_BYTES: usize = 128 * 1024 * 1024;
@@ -143,6 +146,8 @@ pub struct DeletedFileEntry {
     pub from_recycle_bin: bool,
     pub is_recycle_metadata: bool,
     pub is_system_meta: bool,
+    #[serde(default)]
+    pub fragmentation_uncertain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -324,14 +329,14 @@ impl fmt::Display for ExtractError {
 
 impl std::error::Error for ExtractError {}
 
-fn extract_extension(name: &str) -> String {
+pub(crate) fn extract_extension(name: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_lowercase(),
         _ => String::new(),
     }
 }
 
-fn split_win_original_path(path: &str) -> (String, String) {
+pub(crate) fn split_win_original_path(path: &str) -> (String, String) {
     let trimmed = path.trim_end_matches(['\\', '/']);
     match trimmed.rsplit_once(['\\', '/']) {
         Some((_, name)) if !name.is_empty() => (trimmed.to_string(), name.to_string()),
@@ -905,6 +910,7 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
                 from_recycle_bin: false,
                 is_recycle_metadata: parsed_valid_dollar_i,
                 is_system_meta: resolved.frn < FIRST_USER_MFT_RECORD,
+                fragmentation_uncertain: false,
             });
             pending_meta.push(PendingEntryMeta {
                 entry_idx,
@@ -1003,106 +1009,114 @@ pub fn scan_ntfs_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
     })
 }
 
+pub(crate) fn query_entries_slice(
+    entries: &[DeletedFileEntry],
+    query: &RecoveryQuery,
+) -> RecoveryPage {
+    let keyword = query
+        .keyword
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let ext_set: Option<HashSet<String>> = query.extensions.as_ref().map(|list| {
+        list.iter()
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+
+    let mut matched: Vec<&DeletedFileEntry> = entries
+        .iter()
+        .filter(|e| {
+            if query.hide_system_meta && e.is_system_meta {
+                return false;
+            }
+            if query.hide_recycle_metadata && e.is_recycle_metadata {
+                return false;
+            }
+            if query.hide_suspected_trimmed && e.health == FileHealth::SuspectedTrimmed {
+                return false;
+            }
+            if query.orphaned_only && !e.orphaned {
+                return false;
+            }
+            if query.recycle_bin_only && !e.from_recycle_bin {
+                return false;
+            }
+            if let Some(min_sz) = query.min_size {
+                if e.file_size < min_sz {
+                    return false;
+                }
+            }
+            if let Some(max_sz) = query.max_size {
+                if e.file_size > max_sz {
+                    return false;
+                }
+            }
+            if let Some(ref exts) = ext_set {
+                if !exts.is_empty() && !exts.contains(&e.extension) {
+                    return false;
+                }
+            }
+            if let Some(ref healths) = query.health_filter {
+                if !healths.is_empty() && !healths.contains(&e.health) {
+                    return false;
+                }
+            }
+            if let Some(ref kw) = keyword {
+                if !e.name.to_lowercase().contains(kw)
+                    && !e.full_path.to_lowercase().contains(kw)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        let ord = match query.sort_by {
+            RecoverySortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            RecoverySortField::Size => a.file_size.cmp(&b.file_size),
+            RecoverySortField::Modified => {
+                a.modified_ms.unwrap_or(0).cmp(&b.modified_ms.unwrap_or(0))
+            }
+            RecoverySortField::Health => health_rank(a.health).cmp(&health_rank(b.health)),
+        };
+        let directed = match query.sort_order {
+            RecoverySortOrder::Asc => ord,
+            RecoverySortOrder::Desc => ord.reverse(),
+        };
+        directed.then_with(|| a.frn.cmp(&b.frn))
+    });
+
+    let total_matched = matched.len();
+    let limit = query.limit.clamp(1, 500);
+    let offset = query.offset.min(total_matched);
+    let items = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect();
+
+    RecoveryPage {
+        total_matched,
+        offset,
+        limit,
+        items,
+    }
+}
+
 impl NtfsScanSession {
     /// Filters, sorts, and paginates deleted file entries purely on the backend.
     /// Never applies RepoSlim's cleaning blacklist so `.env`, `.git`, and `.ssh` stay recoverable.
     pub fn query_entries(&self, query: &RecoveryQuery) -> RecoveryPage {
-        let keyword = query
-            .keyword
-            .as_deref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
-        let ext_set: Option<HashSet<String>> = query.extensions.as_ref().map(|list| {
-            list.iter()
-                .map(|s| s.trim().trim_start_matches('.').to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-
-        let mut matched: Vec<&DeletedFileEntry> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                if query.hide_system_meta && e.is_system_meta {
-                    return false;
-                }
-                if query.hide_recycle_metadata && e.is_recycle_metadata {
-                    return false;
-                }
-                if query.hide_suspected_trimmed && e.health == FileHealth::SuspectedTrimmed {
-                    return false;
-                }
-                if query.orphaned_only && !e.orphaned {
-                    return false;
-                }
-                if query.recycle_bin_only && !e.from_recycle_bin {
-                    return false;
-                }
-                if let Some(min_sz) = query.min_size {
-                    if e.file_size < min_sz {
-                        return false;
-                    }
-                }
-                if let Some(max_sz) = query.max_size {
-                    if e.file_size > max_sz {
-                        return false;
-                    }
-                }
-                if let Some(ref exts) = ext_set {
-                    if !exts.is_empty() && !exts.contains(&e.extension) {
-                        return false;
-                    }
-                }
-                if let Some(ref healths) = query.health_filter {
-                    if !healths.is_empty() && !healths.contains(&e.health) {
-                        return false;
-                    }
-                }
-                if let Some(ref kw) = keyword {
-                    if !e.name.to_lowercase().contains(kw)
-                        && !e.full_path.to_lowercase().contains(kw)
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        matched.sort_by(|a, b| {
-            let ord = match query.sort_by {
-                RecoverySortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                RecoverySortField::Size => a.file_size.cmp(&b.file_size),
-                RecoverySortField::Modified => a.modified_ms.unwrap_or(0).cmp(&b.modified_ms.unwrap_or(0)),
-                RecoverySortField::Health => health_rank(a.health).cmp(&health_rank(b.health)),
-            };
-            let directed = match query.sort_order {
-                RecoverySortOrder::Asc => ord,
-                RecoverySortOrder::Desc => ord.reverse(),
-            };
-            directed.then_with(|| a.frn.cmp(&b.frn))
-        });
-
-        let total_matched = matched.len();
-        let limit = query.limit.clamp(1, 500);
-        let offset = query.offset.min(total_matched);
-        let items = matched
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect();
-
-        RecoveryPage {
-            total_matched,
-            offset,
-            limit,
-            items,
-        }
+        query_entries_slice(&self.entries, query)
     }
 }
 
-fn write_zeros<W: Write>(writer: &mut W, mut remaining: u64) -> Result<u64, ExtractError> {
+pub(crate) fn write_zeros<W: Write>(writer: &mut W, mut remaining: u64) -> Result<u64, ExtractError> {
     static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
     let mut written = 0u64;
     while remaining > 0 {
@@ -1118,7 +1132,7 @@ fn write_zeros<W: Write>(writer: &mut W, mut remaining: u64) -> Result<u64, Extr
 
 /// Reads an aligned slice from `reader`, falling back to individual `sector_size` reads
 /// on `MediaError` so only genuinely damaged sectors are zero-filled.
-fn write_phys_chunk_with_fallback<W: Write>(
+pub(crate) fn write_phys_chunk_with_fallback<W: Write>(
     reader: &mut dyn VolumeReader,
     phys_offset: u64,
     byte_len: usize,
@@ -1214,11 +1228,73 @@ fn write_phys_chunk_with_fallback<W: Write>(
     Ok((written, bad_bytes))
 }
 
+fn slice_runs_window(runs: &[DataRun], start_vcn: u64, count: u64) -> Vec<DataRun> {
+    let end_vcn = start_vcn.saturating_add(count);
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for run in runs {
+        let run_end = cursor.saturating_add(run.cluster_count);
+        if run_end <= start_vcn {
+            cursor = run_end;
+            continue;
+        }
+        if cursor >= end_vcn {
+            break;
+        }
+        let s = start_vcn.max(cursor);
+        let e = end_vcn.min(run_end);
+        let take = e.saturating_sub(s);
+        if take > 0 {
+            let lcn = run.lcn.and_then(|base| base.checked_add(s - cursor));
+            out.push(DataRun {
+                lcn,
+                cluster_count: take,
+            });
+        }
+        cursor = run_end;
+    }
+    out
+}
+
+fn read_allocated_runs_exact(
+    reader: &mut dyn VolumeReader,
+    bpb: &NtfsBpb,
+    runs: &[DataRun],
+    out: &mut Vec<u8>,
+) -> Result<(), ReadFault> {
+    let bpc = u64::from(bpb.bytes_per_cluster);
+    out.clear();
+    for run in runs {
+        let Some(lcn) = run.lcn else {
+            continue;
+        };
+        let byte_len_u64 = run.cluster_count.checked_mul(bpc).ok_or(ReadFault::OutOfBounds {
+            offset: lcn,
+            len: 0,
+            volume_size: bpb.volume_size_bytes,
+        })?;
+        let byte_len = usize::try_from(byte_len_u64).map_err(|_| ReadFault::OutOfBounds {
+            offset: lcn,
+            len: 0,
+            volume_size: bpb.volume_size_bytes,
+        })?;
+        let phys_off = bpb.lcn_to_byte_offset(lcn).ok_or(ReadFault::OutOfBounds {
+            offset: lcn,
+            len: byte_len,
+            volume_size: bpb.volume_size_bytes,
+        })?;
+        let start = out.len();
+        out.resize(start + byte_len, 0);
+        read_exact_unaligned(reader, phys_off, &mut out[start..start + byte_len])?;
+    }
+    Ok(())
+}
+
 /// Streams a deleted file's primary unnamed `$DATA` stream into `writer`.
 ///
 /// Enforces:
 /// - Patch #1: hard `sequence_number` + `!in_use` + `!is_directory` re-read guard (`RecordReused`).
-/// - Patch #3: rejects EFS, LZNT1, and WOF encodings instead of exporting silent garbage.
+/// - Patch #3: rejects EFS and WOF encodings; transparently decompresses NTFS LZNT1 by CU boundary.
 /// - `ValidDataLength` (`initialized_size`) zero-padding for `[initialized_size..real_size]`.
 /// - Sector-level fallback zero-fill on `MediaError` with exact `bad_bytes` accounting.
 pub fn extract_file_to_writer<W: Write>(
@@ -1279,7 +1355,10 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
         resolved.is_compressed_lznt1,
         resolved.is_wof,
     );
-    if encoding != DataEncoding::Plain {
+    if matches!(
+        encoding,
+        DataEncoding::EncryptedEfs | DataEncoding::WofCompressed
+    ) {
         return Err(ExtractError::UnsupportedEncoding(encoding));
     }
 
@@ -1296,6 +1375,7 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
             on_bytes_written(bytes_written);
         }
         ResolvedData::Resident(bytes) => {
+            // NTFS resident attributes are never LZNT1-compressed on disk.
             let take = usize::try_from(target_size).unwrap_or(bytes.len()).min(bytes.len());
             writer
                 .write_all(&bytes[..take])
@@ -1309,8 +1389,16 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
         ResolvedData::NonResident {
             runs,
             initialized_size,
+            compression_unit,
         } => {
             let valid_len = initialized_size.min(target_size);
+            let cu_cfg = if encoding == DataEncoding::CompressedLznt1 {
+                validate_compression_unit(compression_unit, session.bpb.bytes_per_cluster)
+                    .map_err(|e| ExtractError::Parse(e.to_string()))?
+            } else {
+                None
+            };
+
             let sector = reader.sector_size().max(512);
             let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
             let sector_usize = usize::try_from(sector).unwrap_or(512);
@@ -1318,34 +1406,152 @@ pub fn extract_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
             let mut staging = AlignedBuffer::new(chunk_cap.max(sector_usize), align)
                 .map_err(ExtractError::Io)?;
 
-            let mut file_pos = 0u64;
-            while file_pos < valid_len {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Err(ExtractError::Cancelled);
+            if let Some((cu_clusters, cu_bytes)) = cu_cfg {
+                let cu_bytes_u64 = cu_bytes as u64;
+                let mut cu_vcn = 0u64;
+                let mut file_pos = 0u64;
+                let mut raw_cu = Vec::new();
+
+                while file_pos < valid_len {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    let cu_need = (valid_len - file_pos).min(cu_bytes_u64);
+                    let cu_runs = slice_runs_window(&runs, cu_vcn, cu_clusters);
+
+                    if cu_runs.is_empty() || cu_runs.iter().all(|r| r.lcn.is_none()) {
+                        // All-sparse CU: emit zeros without touching disk.
+                        bytes_written += write_zeros(writer, cu_need)?;
+                    } else if cu_runs.iter().all(|r| r.lcn.is_some()) {
+                        // Full-allocated CU with no trailing sparse run: stored uncompressed.
+                        let mut cu_pos = 0u64;
+                        while cu_pos < cu_need {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                return Err(ExtractError::Cancelled);
+                            }
+                            let Some((phys_opt, avail)) = super::mft::map_runs_offset(
+                                &cu_runs,
+                                session.bpb.bytes_per_cluster,
+                                cu_pos,
+                            ) else {
+                                break;
+                            };
+                            let step = (cu_need - cu_pos).min(avail).min(chunk_cap as u64);
+                            let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                            if let Some(phys_off) = phys_opt {
+                                let (w, bad) = write_phys_chunk_with_fallback(
+                                    reader,
+                                    phys_off,
+                                    step_usize,
+                                    &mut staging,
+                                    writer,
+                                )?;
+                                bytes_written += w;
+                                bad_bytes += bad;
+                            } else {
+                                bytes_written += write_zeros(writer, step)?;
+                            }
+                            cu_pos += step;
+                        }
+                        if cu_pos < cu_need {
+                            bytes_written += write_zeros(writer, cu_need - cu_pos)?;
+                        }
+                    } else {
+                        // Front-allocated + trailing-sparse CU: LZNT1-compressed.
+                        let mut seen_sparse = false;
+                        let mut malformed_layout = false;
+                        for r in &cu_runs {
+                            if r.lcn.is_none() {
+                                seen_sparse = true;
+                            } else if seen_sparse {
+                                malformed_layout = true;
+                                break;
+                            }
+                        }
+
+                        if malformed_layout {
+                            bytes_written += write_zeros(writer, cu_need)?;
+                            bad_bytes += cu_need;
+                        } else {
+                            let alloc_runs: Vec<DataRun> =
+                                cu_runs.iter().copied().filter(|r| r.lcn.is_some()).collect();
+                            match read_allocated_runs_exact(
+                                reader,
+                                &session.bpb,
+                                &alloc_runs,
+                                &mut raw_cu,
+                            ) {
+                                Ok(()) => match decompress_lznt1_unit(&raw_cu, cu_bytes) {
+                                    Ok(decompressed) => {
+                                        let need_usize = usize::try_from(cu_need)
+                                            .unwrap_or(decompressed.len());
+                                        let take = decompressed.len().min(need_usize);
+                                        if take > 0 {
+                                            writer
+                                                .write_all(&decompressed[..take])
+                                                .map_err(|e| ExtractError::Io(e.to_string()))?;
+                                            bytes_written += take as u64;
+                                        }
+                                        if (take as u64) < cu_need {
+                                            bytes_written +=
+                                                write_zeros(writer, cu_need - take as u64)?;
+                                        }
+                                    }
+                                    Err(Lznt1Error::CorruptedLznt1(_)) => {
+                                        // Degrade only this corrupted CU without aborting the file.
+                                        bytes_written += write_zeros(writer, cu_need)?;
+                                        bad_bytes += cu_need;
+                                    }
+                                    Err(other) => {
+                                        return Err(ExtractError::Parse(other.to_string()));
+                                    }
+                                },
+                                Err(ReadFault::Disconnected { message }) => {
+                                    return Err(ExtractError::Disconnected(message));
+                                }
+                                Err(_) => {
+                                    // Degrade only this unreadable CU without aborting the file.
+                                    bytes_written += write_zeros(writer, cu_need)?;
+                                    bad_bytes += cu_need;
+                                }
+                            }
+                        }
+                    }
+
+                    file_pos += cu_need;
+                    cu_vcn = cu_vcn.saturating_add(cu_clusters);
+                    on_bytes_written(bytes_written);
                 }
-                let Some((phys_opt, avail)) =
-                    super::mft::map_runs_offset(&runs, session.bpb.bytes_per_cluster, file_pos)
-                else {
-                    break;
-                };
-                let step = (valid_len - file_pos).min(avail).min(chunk_cap as u64);
-                let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
-                if let Some(phys_off) = phys_opt {
-                    let (w, bad) = write_phys_chunk_with_fallback(
-                        reader,
-                        phys_off,
-                        step_usize,
-                        &mut staging,
-                        writer,
-                    )?;
-                    bytes_written += w;
-                    bad_bytes += bad;
-                } else {
-                    // Sparse run: emit zeros directly without touching disk.
-                    bytes_written += write_zeros(writer, step)?;
+            } else {
+                let mut file_pos = 0u64;
+                while file_pos < valid_len {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    let Some((phys_opt, avail)) =
+                        super::mft::map_runs_offset(&runs, session.bpb.bytes_per_cluster, file_pos)
+                    else {
+                        break;
+                    };
+                    let step = (valid_len - file_pos).min(avail).min(chunk_cap as u64);
+                    let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                    if let Some(phys_off) = phys_opt {
+                        let (w, bad) = write_phys_chunk_with_fallback(
+                            reader,
+                            phys_off,
+                            step_usize,
+                            &mut staging,
+                            writer,
+                        )?;
+                        bytes_written += w;
+                        bad_bytes += bad;
+                    } else {
+                        // Sparse run: emit zeros directly without touching disk.
+                        bytes_written += write_zeros(writer, step)?;
+                    }
+                    file_pos += step;
+                    on_bytes_written(bytes_written);
                 }
-                file_pos += step;
-                on_bytes_written(bytes_written);
             }
 
             // Strictly zero-fill [valid_data_len..target_size] (and any short run tail).

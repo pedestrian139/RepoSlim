@@ -57,6 +57,8 @@ use reposlim_lib::migrator::{
     run_preflight, MigrationOptions, MigrationRequest, PreflightErrorCode, BACKUP_DIR_SUFFIX,
     RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
+use reposlim_lib::recovery::exfat::bpb::ExfatBpb;
+use reposlim_lib::recovery::exfat::scanner::parse_exfat_dir_entries;
 use reposlim_lib::recovery::export::{create_unique_export_file, ExportPathMode};
 use reposlim_lib::recovery::export_policy::{
     build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
@@ -64,6 +66,7 @@ use reposlim_lib::recovery::export_policy::{
     MAX_EXPORT_SEGMENT_UTF8_BYTES,
 };
 use reposlim_lib::recovery::ntfs::bpb::NtfsBpb;
+use reposlim_lib::recovery::ntfs::lznt1::{compress_lznt1_unit, decompress_lznt1_unit};
 use reposlim_lib::recovery::ntfs::mft::{
     decode_data_runs, parse_attribute_list_entries, parse_mft_record_raw, DataRun,
 };
@@ -1684,11 +1687,27 @@ proptest! {
         fname in ".{0,32}",
     ) {
         let _ = NtfsBpb::parse(&bytes);
+        let _ = ExfatBpb::parse(&bytes);
+        let _ = parse_exfat_dir_entries(&bytes);
         let _ = parse_mft_record_raw(&bytes, 24);
         let _ = decode_data_runs(&bytes, 128);
         let _ = parse_attribute_list_entries(&bytes);
         let _ = parse_dollar_i(&bytes);
+        if let Ok(dec) = decompress_lznt1_unit(&bytes, 65_536) {
+            prop_assert!(dec.len() <= 65_536);
+        }
         let _ = build_safe_preview(&fname, &bytes, bytes.len() as u64, PreviewMode::Auto);
+    }
+
+    #[test]
+    fn p29_lznt1_roundtrip_and_bounds(
+        plain in proptest::collection::vec(any::<u8>(), 0..=12_288),
+    ) {
+        let compressed = compress_lznt1_unit(&plain);
+        let cu_bytes = plain.len().max(4096).next_multiple_of(4096);
+        let decompressed = decompress_lznt1_unit(&compressed, cu_bytes).unwrap();
+        prop_assert_eq!(decompressed.len(), plain.len());
+        prop_assert_eq!(decompressed, plain);
     }
 
     #[test]
@@ -1795,6 +1814,7 @@ proptest! {
             from_recycle_bin: false,
             is_recycle_metadata: false,
             is_system_meta: false,
+            fragmentation_uncertain: false,
         };
 
         let inner = SliceVolumeReader::new(&vol, 512).unwrap();
@@ -1859,6 +1879,7 @@ proptest! {
             from_recycle_bin: false,
             is_recycle_metadata: false,
             is_system_meta: false,
+            fragmentation_uncertain: false,
         };
         let mode = if flatten {
             ExportPathMode::Flatten

@@ -83,6 +83,7 @@ export interface NtfsScanStats {
 export interface RecoveryScanSummary {
   opId: number;
   driveLetter: string;
+  fileSystem: string;
   phase: RecoveryOpPhase;
   mediaKind: DiskMediaKind;
   stats: NtfsScanStats;
@@ -125,6 +126,7 @@ export interface DeletedFileEntry {
   fromRecycleBin: boolean;
   isRecycleMetadata: boolean;
   isSystemMeta: boolean;
+  fragmentationUncertain?: boolean;
 }
 
 export interface RecoveryPage {
@@ -327,9 +329,9 @@ export function getDataEncodingMeta(encoding: DataEncoding): EncodingMeta {
       return { exportable: true, label: '标准', note: '可直接只读提取导出' };
     case 'compressed_lznt1':
       return {
-        exportable: false,
-        label: 'LZNT1 压缩',
-        note: '当前版本暂不支持直接解码 NTFS 压缩（LZNT1）文件，导出时将跳过',
+        exportable: true,
+        label: 'NTFS 压缩（自动解压）',
+        note: 'NTFS LZNT1 压缩文件，预览和导出时将自动只读解压还原',
       };
     case 'encrypted_efs':
       return {
@@ -362,16 +364,18 @@ export function buildVolumeHints(volume: RecoveryVolumeInfo | null): VolumeHint[
       title: '当前文件系统暂未开放',
       message:
         volume.unsupportedReason ??
-        '当前仅支持 NTFS 纯只读恢复引擎，exFAT 与 FAT32 将在后续版本开放。',
+        '当前支持 NTFS 与 exFAT 纯只读恢复引擎，FAT32 将在后续版本开放。',
     });
   }
 
   if (volume.mediaKind === 'ssd_nvme' || volume.mediaKind === 'ssd_sata') {
+    const isExfat = volume.filesystem?.toUpperCase() === 'EXFAT';
     hints.push({
       tone: 'info',
       title: 'SSD TRIM 说明',
-      message:
-        '固态硬盘删除非驻留文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；但小于约 700 B 的 MFT 驻留小文件（如 .env、密钥或短配置）通常不受 TRIM 影响。',
+      message: isExfat
+        ? '固态硬盘删除文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；exFAT 无 MFT 驻留小文件机制。'
+        : '固态硬盘删除非驻留文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；但小于约 700 B 的 MFT 驻留小文件（如 .env、密钥或短配置）通常不受 TRIM 影响。',
     });
   }
 

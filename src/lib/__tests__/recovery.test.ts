@@ -49,9 +49,26 @@ const sampleExfatUsb: RecoveryVolumeInfo = {
   isSystemDrive: false,
   dirtyBit: 'clean',
   dirtyNote: null,
-  supported: false,
-  unsupportedReason: '当前仅开放 NTFS 纯只读恢复引擎（exFAT 将在后续版本支持）',
+  supported: true,
+  unsupportedReason: null,
   volumeGuid: '\\\\?\\Volume{BBBB}\\',
+};
+
+const sampleFat32Usb: RecoveryVolumeInfo = {
+  driveLetter: 'F:',
+  volumeRoot: 'F:\\',
+  label: 'OLD_USB',
+  filesystem: 'FAT32',
+  totalBytes: 16 * 1024 * 1024 * 1024,
+  freeBytes: 8 * 1024 * 1024 * 1024,
+  mediaKind: 'unknown',
+  isRemovable: true,
+  isSystemDrive: false,
+  dirtyBit: 'clean',
+  dirtyNote: null,
+  supported: false,
+  unsupportedReason: '当前支持 NTFS 与 exFAT 纯只读恢复引擎，FAT32 将在后续版本开放',
+  volumeGuid: '\\\\?\\Volume{CCCC}\\',
 };
 
 describe('recovery pure helpers', () => {
@@ -63,7 +80,8 @@ describe('recovery pure helpers', () => {
     expect(getFileHealthMeta('degraded').label).toBe('校验降级');
 
     expect(getDataEncodingMeta('plain').exportable).toBe(true);
-    expect(getDataEncodingMeta('compressed_lznt1').exportable).toBe(false);
+    expect(getDataEncodingMeta('compressed_lznt1').exportable).toBe(true);
+    expect(getDataEncodingMeta('compressed_lznt1').label).toContain('自动解压');
     expect(getDataEncodingMeta('encrypted_efs').exportable).toBe(false);
     expect(getDataEncodingMeta('wof_compressed').exportable).toBe(false);
   });
@@ -73,8 +91,16 @@ describe('recovery pure helpers', () => {
     expect(hints.some((h) => h.title.includes('SSD TRIM') && h.message.includes('700 B'))).toBe(true);
     expect(hints.some((h) => h.title.includes('脏卷'))).toBe(true);
 
-    const usbHints = buildVolumeHints(sampleExfatUsb);
-    expect(usbHints.some((h) => h.title.includes('暂未开放') && h.message.includes('exFAT'))).toBe(true);
+    const exfatHints = buildVolumeHints(sampleExfatUsb);
+    expect(exfatHints.some((h) => h.title.includes('暂未开放'))).toBe(false);
+
+    const exfatSsdHints = buildVolumeHints({ ...sampleExfatUsb, mediaKind: 'ssd_nvme' });
+    expect(exfatSsdHints.some((h) => h.title.includes('SSD TRIM') && h.message.includes('exFAT'))).toBe(
+      true,
+    );
+
+    const fatHints = buildVolumeHints(sampleFat32Usb);
+    expect(fatHints.some((h) => h.title.includes('暂未开放') && h.message.includes('FAT32'))).toBe(true);
   });
 
   it('distinguishes same-volume resident vs non-resident risk and enforces export gates', () => {
@@ -175,7 +201,7 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
       platformSupported: true,
     };
     const page: RecoveryPage = {
-      totalMatched: 1,
+      totalMatched: 2,
       offset: 0,
       limit: 50,
       items: [
@@ -198,6 +224,28 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
           fromRecycleBin: true,
           isRecycleMetadata: false,
           isSystemMeta: false,
+          fragmentationUncertain: false,
+        },
+        {
+          frn: 48,
+          sequenceNumber: 9,
+          fileSize: 32_768,
+          name: 'big.bin',
+          fullPath: '\\big.bin',
+          extension: 'bin',
+          createdMs: 1_700_000_000_000,
+          modifiedMs: 1_700_000_000_000,
+          isResident: false,
+          isSparse: false,
+          encoding: 'compressed_lznt1',
+          health: 'partial',
+          overlapRatio: 0,
+          fixupDegraded: false,
+          orphaned: false,
+          fromRecycleBin: false,
+          isRecycleMetadata: false,
+          isSystemMeta: false,
+          fragmentationUncertain: true,
         },
       ],
     };
@@ -218,6 +266,8 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
     expect(html).toContain('回收站还原');
     expect(html).toContain('驻留');
     expect(html).toContain('完好');
+    expect(html).toContain('NTFS 压缩（自动解压）');
+    expect(html).toContain('连续估算 / 碎片不确定');
     expect(html).not.toContain('<iframe');
     expect(html).not.toContain('<object');
     expect(html).not.toContain('<embed');

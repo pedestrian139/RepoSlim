@@ -860,6 +860,7 @@ pub enum ResolvedData {
     NonResident {
         runs: Vec<DataRun>,
         initialized_size: u64,
+        compression_unit: u16,
     },
 }
 
@@ -1014,6 +1015,7 @@ pub fn resolve_complete_record(
             ResolvedData::NonResident {
                 runs,
                 initialized_size: init_size,
+                compression_unit: head.compression_unit,
             },
         )
     } else if let Some((_, bytes)) = resident_opt {

@@ -730,10 +730,15 @@ fn sparse_runs_encoding_blocks_and_wof_detection() {
     // Zero-byte file must NOT trigger TRIM detection.
     assert!(!probe_suspected_trim(&mut reader, &session.bpb, &[], 0));
 
-    // Encodings must be classified and blocked from plain export.
+    // FRN 26 (resident ATTR_FLAG_COMPRESSED) now extracts directly; EFS & WOF remain blocked.
+    let lz_e = session.entries.iter().find(|x| x.frn == 26).unwrap();
+    assert_eq!(lz_e.encoding, DataEncoding::CompressedLznt1);
+    let mut lz_out = Vec::new();
+    extract_file_to_writer(&session, &mut reader, lz_e, &mut lz_out, &AtomicBool::new(false)).unwrap();
+    assert_eq!(lz_out, b"compressed");
+
     for (frn, expected) in [
         (25, DataEncoding::EncryptedEfs),
-        (26, DataEncoding::CompressedLznt1),
         (27, DataEncoding::WofCompressed),
     ] {
         let e = session.entries.iter().find(|x| x.frn == frn).unwrap();
@@ -1275,6 +1280,7 @@ fn export_tempdir_collision_same_volume_fat32_sparse_bad_sector_and_cancel() {
         from_recycle_bin: false,
         is_recycle_metadata: false,
         is_system_meta: false,
+        fragmentation_uncertain: false,
     });
     let dst_fat32 = VolumeIdentityInfo {
         volume_guid: Some(r"\\?\Volume{FAT}\".to_string()),
@@ -1423,6 +1429,7 @@ fn multibyte_unicode_segment_caps_utf8_and_collision_suffix() {
         from_recycle_bin: false,
         is_recycle_metadata: false,
         is_system_meta: false,
+        fragmentation_uncertain: false,
     };
     let (p1, mut f1) = create_unique_export_file(&root, &entry, ExportPathMode::Flatten).unwrap();
     std::io::Write::write_all(&mut f1, b"FIRST").unwrap();
@@ -1493,6 +1500,7 @@ fn macos_apfs_unassigned_and_nonchar_unicode_sanitization_and_fallback() {
         from_recycle_bin: false,
         is_recycle_metadata: false,
         is_system_meta: false,
+        fragmentation_uncertain: false,
     };
     let (p1, mut f1) =
         create_unique_export_file(&root, &entry, ExportPathMode::PreserveStructure).unwrap();
@@ -1508,4 +1516,577 @@ fn macos_apfs_unassigned_and_nonchar_unicode_sanitization_and_fallback() {
     assert_ne!(p1, p2);
     assert_eq!(std::fs::read(&p1).unwrap(), b"FIRST");
     assert_eq!(std::fs::read(&p2).unwrap(), b"SECND");
+}
+
+// ---------------------------------------------------------------------------
+// Batch 4 / Phase 1B Tests: NTFS LZNT1 Decompression & exFAT Recovery Engine
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_compressed_non_resident_attr(
+    compression_unit: u16,
+    allocated_size: u64,
+    real_size: u64,
+    initialized_size: u64,
+    highest_vcn: u64,
+    runs: &[DataRun],
+) -> Vec<u8> {
+    let mut attr = build_non_resident_attr(
+        ATTR_DATA,
+        "",
+        ATTR_FLAG_COMPRESSED,
+        0,
+        highest_vcn,
+        allocated_size,
+        real_size,
+        initialized_size,
+        runs,
+    );
+    // Offset 0x22 (34) stores compression_unit shift (commonly 4 => 16 clusters).
+    attr[34..36].copy_from_slice(&compression_unit.to_le_bytes());
+    attr
+}
+
+#[test]
+fn lznt1_decoder_overlapping_rle_cross_chunk_and_safety_guards() {
+    use super::ntfs::lznt1::{
+        compress_lznt1_unit, decompress_lznt1_unit, validate_compression_unit, Lznt1Error,
+    };
+
+    // CU validation guards against OOM bombs.
+    assert_eq!(validate_compression_unit(0, 4096).unwrap(), None);
+    assert_eq!(validate_compression_unit(4, 4096).unwrap(), Some((16, 65_536)));
+    assert!(matches!(
+        validate_compression_unit(9, 4096),
+        Err(Lznt1Error::UnsupportedCompressionUnit { .. })
+    ));
+    assert!(matches!(
+        validate_compression_unit(8, 128 * 1024), // 256 * 128 KiB = 32 MiB > 16 MiB
+        Err(Lznt1Error::UnsupportedCompressionUnit { .. })
+    ));
+    assert!(matches!(
+        decompress_lznt1_unit(&[], 17 * 1024 * 1024),
+        Err(Lznt1Error::UnsupportedCompressionUnit { .. })
+    ));
+
+    // Overlapping RLE (displacement == 1) across 4096-byte chunk boundary.
+    let mut rle_plain = Vec::with_capacity(8192 + 123);
+    rle_plain.extend(std::iter::repeat_n(b'Z', 5000));
+    rle_plain.extend(b"BOUNDARY-PATTERN-".iter().copied().cycle().take(3315));
+    let comp = compress_lznt1_unit(&rle_plain);
+    let dec = decompress_lznt1_unit(&comp, 16_384).unwrap();
+    assert_eq!(dec, rle_plain);
+
+    // Exact cu_bytes followed by trailing 0x0000 terminator must succeed.
+    let exact_plain = vec![0x42u8; 4096];
+    let exact_comp = compress_lznt1_unit(&exact_plain);
+    assert_eq!(decompress_lznt1_unit(&exact_comp, 4096).unwrap(), exact_plain);
+
+    // Malformed streams must return CorruptedLznt1 without panicking.
+    // 1. Bad signature bits (0x1000 instead of 0x3000).
+    let bad_sig = [0x01u8, 0x10, 0xAA, 0xBB];
+    assert!(matches!(
+        decompress_lznt1_unit(&bad_sig, 4096),
+        Err(Lznt1Error::CorruptedLznt1(_))
+    ));
+    // 2. Copy token displacement > current_chunk.len().
+    // Header: compressed chunk len=4 (0xB003), tag=0x03 (bit0 lit, bit1 copy), lit='A', token disp=5 (0x5000).
+    let bad_disp = [0x03u8, 0xB0, 0x02, b'A', 0x00, 0x50];
+    assert!(matches!(
+        decompress_lznt1_unit(&bad_disp, 4096),
+        Err(Lznt1Error::CorruptedLznt1(_))
+    ));
+    // 3. Truncated chunk data.
+    let trunc = [0x10u8, 0xB0, 0x01, 0x02];
+    assert!(matches!(
+        decompress_lznt1_unit(&trunc, 4096),
+        Err(Lznt1Error::CorruptedLznt1(_))
+    ));
+}
+
+#[test]
+fn ntfs_lznt1_end_to_end_multi_cu_preview_vdl_and_bad_cu_isolation() {
+    use super::export::{run_preview_with_reader, PreviewPayloadDto};
+    use super::ntfs::lznt1::compress_lznt1_unit;
+
+    // 4096 B/cluster, compression_unit = 2 (4 clusters = 16 KiB per CU).
+    // CU 0: compressed (2 alloc + 2 sparse) — highly repetitive ASCII text.
+    // CU 1: all-sparse (4 sparse) — zero filled without disk reads.
+    // CU 2: full-allocated (4 alloc, no sparse) — stored raw uncompressed.
+    // CU 3: corrupted LZNT1 (1 alloc + 3 sparse) — degrades only this CU.
+    // RealSize = 65_536, ValidDataLength = 60_000 (tail [60_000..65_536] forced zero).
+    let bpc = 4096usize;
+    let cu_bytes = 4 * bpc; // 16_384
+    let mut builder =
+        NtfsImageBuilder::new(512, 8, 64, vec![DataRun { lcn: Some(2), cluster_count: 8 }]);
+
+    let cu0_plain: Vec<u8> = b"LZNT1-TEST-LINE-0123456789ABCDEF\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(cu_bytes)
+        .collect();
+    let cu0_comp = compress_lznt1_unit(&cu0_plain);
+    assert!(cu0_comp.len() <= 2 * bpc, "CU0 must fit in 2 clusters");
+    let mut cu0_disk = vec![0u8; 2 * bpc];
+    cu0_disk[..cu0_comp.len()].copy_from_slice(&cu0_comp);
+    builder.write_cluster(20, &cu0_disk[..bpc]);
+    builder.write_cluster(21, &cu0_disk[bpc..]);
+
+    let cu2_raw: Vec<u8> = (0..cu_bytes).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    for i in 0..4usize {
+        builder.write_cluster(24 + i as u64, &cu2_raw[i * bpc..(i + 1) * bpc]);
+    }
+
+    // Corrupt CU 3 at LCN 30 with invalid chunk signature.
+    let mut bad_cu = vec![0xFFu8; bpc];
+    bad_cu[0] = 0x05;
+    bad_cu[1] = 0x10;
+    builder.write_cluster(30, &bad_cu);
+
+    let runs = vec![
+        // CU 0: 2 alloc + 2 sparse
+        DataRun { lcn: Some(20), cluster_count: 2 },
+        DataRun { lcn: None, cluster_count: 2 },
+        // CU 1: 4 sparse
+        DataRun { lcn: None, cluster_count: 4 },
+        // CU 2: 4 alloc (uncompressed)
+        DataRun { lcn: Some(24), cluster_count: 4 },
+        // CU 3: 1 alloc (corrupt) + 3 sparse
+        DataRun { lcn: Some(30), cluster_count: 1 },
+        DataRun { lcn: None, cluster_count: 3 },
+    ];
+    let real_size = (4 * cu_bytes) as u64; // 65_536
+    let vdl = 60_000u64;
+
+    let rec = build_mft_record(
+        1024,
+        1,
+        0,
+        0,
+        0,
+        &[
+            build_file_name(5, 5, "packed.log", 3, 0, 0, real_size),
+            build_compressed_non_resident_attr(2, real_size, real_size, vdl, 15, &runs),
+        ],
+        false,
+    );
+    builder.write_mft_record(24, &rec);
+
+    let mut scan_r = SliceVolumeReader::new(&builder.volume, 512).unwrap();
+    let session =
+        scan_ntfs_volume(&mut scan_r, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+    let e = session.entries.iter().find(|x| x.frn == 24).unwrap();
+    assert_eq!(e.encoding, DataEncoding::CompressedLznt1);
+
+    // Full extraction verifies all 4 CUs + VDL tail zeroing + bad-CU isolation.
+    let mut out = Vec::new();
+    let rep =
+        extract_file_to_writer(&session, &mut scan_r, e, &mut out, &AtomicBool::new(false))
+            .unwrap();
+    assert_eq!(rep.bytes_written, real_size);
+    assert_eq!(&out[..cu_bytes], &cu0_plain[..]);
+    assert!(out[cu_bytes..2 * cu_bytes].iter().all(|&b| b == 0));
+    assert_eq!(&out[2 * cu_bytes..3 * cu_bytes], &cu2_raw[..]);
+    // CU 3 valid part (60_000 - 49_152 = 10_848 bytes) degraded to zeros and counted in bad_bytes.
+    let expected_cu3_bad = vdl - (3 * cu_bytes as u64);
+    assert_eq!(rep.bad_bytes, expected_cu3_bad);
+    assert!(out[3 * cu_bytes..].iter().all(|&b| b == 0));
+
+    // Preview truncation: 4 KiB hex preview reads only CU 0 (never CU 2 or CU 3).
+    let mut counting =
+        CountingVolumeReader::new(SliceVolumeReader::new(&builder.volume, 512).unwrap());
+    let prev = run_preview_with_reader(
+        &session,
+        &mut counting,
+        e,
+        PreviewMode::Hex,
+        false,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(matches!(prev.payload, PreviewPayloadDto::Hex { truncated: true, .. }));
+    assert_eq!(prev.bytes_read, 4096);
+    assert!(
+        counting.bytes_read < 24 * 1024,
+        "preview should only read MFT + CU0, got {} bytes",
+        counting.bytes_read
+    );
+}
+
+struct ExfatImageBuilder {
+    bytes_per_sector: u32,
+    bytes_per_cluster: u32,
+    fat_offset_sectors: u32,
+    cluster_heap_offset_sectors: u32,
+    cluster_count: u32,
+    volume: Vec<u8>,
+}
+
+impl ExfatImageBuilder {
+    fn new(sector_shift: u8, cluster_shift: u8, cluster_count: u32) -> Self {
+        let bytes_per_sector = 1u32 << sector_shift;
+        let sectors_per_cluster = 1u32 << cluster_shift;
+        let bytes_per_cluster = bytes_per_sector * sectors_per_cluster;
+        let fat_offset_sectors = 24u32;
+        let fat_bytes_needed = (cluster_count + 2) * 4;
+        let fat_length_sectors = fat_bytes_needed.div_ceil(bytes_per_sector).max(1);
+        let cluster_heap_offset_sectors = fat_offset_sectors + fat_length_sectors;
+        let volume_length_sectors =
+            u64::from(cluster_heap_offset_sectors) + u64::from(cluster_count) * u64::from(sectors_per_cluster);
+        let mut volume = vec![0u8; (volume_length_sectors * u64::from(bytes_per_sector)) as usize];
+
+        volume[3..11].copy_from_slice(b"EXFAT   ");
+        volume[72..80].copy_from_slice(&volume_length_sectors.to_le_bytes());
+        volume[80..84].copy_from_slice(&fat_offset_sectors.to_le_bytes());
+        volume[84..88].copy_from_slice(&fat_length_sectors.to_le_bytes());
+        volume[88..92].copy_from_slice(&cluster_heap_offset_sectors.to_le_bytes());
+        volume[92..96].copy_from_slice(&cluster_count.to_le_bytes());
+        volume[96..100].copy_from_slice(&2u32.to_le_bytes()); // root dir cluster = 2
+        volume[100..104].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        volume[108] = sector_shift;
+        volume[109] = cluster_shift;
+        volume[110] = 1; // number_of_fats
+
+        let mut b = Self {
+            bytes_per_sector,
+            bytes_per_cluster,
+            fat_offset_sectors,
+            cluster_heap_offset_sectors,
+            cluster_count,
+            volume,
+        };
+        // Media descriptor + EOC for reserved clusters 0, 1, and root dir cluster 2.
+        b.set_fat(0, 0xFFFF_FFF8);
+        b.set_fat(1, 0xFFFF_FFFF);
+        b.set_fat(2, 0xFFFF_FFFF);
+        b
+    }
+
+    fn set_fat(&mut self, cluster: u32, value: u32) {
+        let off = (u64::from(self.fat_offset_sectors) * u64::from(self.bytes_per_sector)
+            + u64::from(cluster) * 4) as usize;
+        self.volume[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn cluster_off(&self, cluster: u32) -> usize {
+        assert!(cluster >= 2 && cluster <= self.cluster_count + 1);
+        (u64::from(self.cluster_heap_offset_sectors) * u64::from(self.bytes_per_sector)
+            + u64::from(cluster - 2) * u64::from(self.bytes_per_cluster)) as usize
+    }
+
+    fn write_cluster(&mut self, cluster: u32, data: &[u8]) {
+        let off = self.cluster_off(cluster);
+        let copy_len = data.len().min(self.bytes_per_cluster as usize);
+        self.volume[off..off + copy_len].copy_from_slice(&data[..copy_len]);
+    }
+
+    fn write_bitmap_cluster(&mut self, bitmap_cluster: u32, allocated_clusters: &[u32]) {
+        let bitmap_len = (self.cluster_count as usize).div_ceil(8);
+        let mut bm = vec![0u8; bitmap_len];
+        for &c in allocated_clusters {
+            let idx = (c - 2) as usize;
+            bm[idx / 8] |= 1 << (idx % 8);
+        }
+        self.write_cluster(bitmap_cluster, &bm);
+        self.set_fat(bitmap_cluster, 0xFFFF_FFFF);
+    }
+
+    fn make_bitmap_entry(bitmap_cluster: u32, bitmap_len: u64) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[0] = 0x81;
+        e[1] = 0; // primary bitmap
+        e[20..24].copy_from_slice(&bitmap_cluster.to_le_bytes());
+        e[24..32].copy_from_slice(&bitmap_len.to_le_bytes());
+        e
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_entry_set(
+        deleted: bool,
+        name: &str,
+        attrs: u16,
+        no_fat_chain: bool,
+        first_cluster: u32,
+        valid_len: u64,
+        data_len: u64,
+        checksum: u16,
+    ) -> Vec<[u8; 32]> {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let name_entries = utf16.len().div_ceil(15).max(1);
+        let secondary_count = (1 + name_entries) as u8;
+        let mut out = Vec::with_capacity(1 + secondary_count as usize);
+
+        let mut primary = [0u8; 32];
+        primary[0] = if deleted { 0x05 } else { 0x85 };
+        primary[1] = secondary_count;
+        primary[2..4].copy_from_slice(&checksum.to_le_bytes());
+        primary[4..6].copy_from_slice(&attrs.to_le_bytes());
+        // Valid DOS timestamp: 2024-05-01 12:30:00 UTC (+08:00 => +32 * 15min => 0x80 | 32 = 0xA0)
+        let dos_ts: u32 = ((2024 - 1980) << 25) | (5 << 21) | (1 << 16) | (12 << 11) | (30 << 5);
+        primary[8..12].copy_from_slice(&dos_ts.to_le_bytes());
+        primary[12..16].copy_from_slice(&dos_ts.to_le_bytes());
+        primary[20] = 50; // +500ms
+        primary[21] = 50;
+        primary[22] = 0xA0; // UTC+8
+        primary[23] = 0xA0;
+        out.push(primary);
+
+        let mut stream = [0u8; 32];
+        stream[0] = if deleted { 0x40 } else { 0xC0 };
+        stream[1] = if no_fat_chain { 0x03 } else { 0x01 };
+        stream[3] = utf16.len() as u8;
+        stream[8..16].copy_from_slice(&valid_len.to_le_bytes());
+        stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+        stream[24..32].copy_from_slice(&data_len.to_le_bytes());
+        out.push(stream);
+
+        for chunk in utf16.chunks(15) {
+            let mut ne = [0u8; 32];
+            ne[0] = if deleted { 0x41 } else { 0xC1 };
+            for (i, &u) in chunk.iter().enumerate() {
+                ne[2 + i * 2..4 + i * 2].copy_from_slice(&u.to_le_bytes());
+            }
+            out.push(ne);
+        }
+        out
+    }
+
+    fn write_dir_entries(&mut self, cluster: u32, entries: &[[u8; 32]]) {
+        let mut buf = vec![0u8; self.bytes_per_cluster as usize];
+        for (i, e) in entries.iter().enumerate() {
+            let s = i * 32;
+            buf[s..s + 32].copy_from_slice(e);
+        }
+        self.write_cluster(cluster, &buf);
+    }
+}
+
+#[test]
+fn exfat_512b_and_4kn_full_recovery_matrix() {
+    use super::exfat::bpb::ExfatBpb;
+    use super::exfat::scanner::{
+        exfat_timestamp_to_unix_ms, extract_exfat_file_to_writer_with_options, scan_exfat_volume,
+        EXFAT_ATTR_DIRECTORY,
+    };
+    use super::export::{
+        preflight_export_with_identities, run_export_with_reader, ExportFilesRequest,
+        ExportPathMode, RecoveryOpPhase,
+    };
+    use super::win_volume::VolumeIdentityInfo;
+
+    // Test both 512B (shift=9, cluster_shift=3 => 4 KiB) and 4Kn (shift=12, cluster_shift=0 => 4 KiB).
+    for (sector_shift, sector_size) in [(9u8, 512u32), (12u8, 4096u32)] {
+        let cluster_shift = 12u8 - sector_shift;
+        let mut b = ExfatImageBuilder::new(sector_shift, cluster_shift, 40);
+        // Bitmap at cluster 3; mark cluster 2 (root), 3 (bitmap), and 25 (conflict test) allocated.
+        b.write_bitmap_cluster(3, &[2, 3, 25]);
+
+        // Cluster 4: deleted NoFatChain=1 file with VDL < DataLength and 0xDEADBEEF tail.
+        let mut c4 = vec![0u8; 4096];
+        c4[..12].copy_from_slice(b"EXFAT-PLAIN!");
+        for w in c4[100..4096].as_chunks_mut::<4>().0 {
+            w.copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        }
+        b.write_cluster(4, &c4);
+
+        // Cluster 5: single-cluster NoFatChain=0 file (deterministic location).
+        b.write_cluster(5, b"SINGLE-CLUSTER");
+
+        // Clusters 6 -> 10: multi-cluster NoFatChain=0 with intact non-contiguous FAT chain.
+        b.write_cluster(6, &vec![b'A'; 4096]);
+        b.write_cluster(10, &vec![b'B'; 4096]);
+        b.set_fat(6, 10);
+        b.set_fat(10, 0xFFFF_FFFF);
+
+        // Clusters 12, 13: multi-cluster NoFatChain=0 with wiped FAT chain (must be fragmentation_uncertain=true!).
+        b.write_cluster(12, &vec![b'C'; 4096]);
+        b.write_cluster(13, &vec![b'D'; 4096]);
+        b.set_fat(12, 0);
+        b.set_fat(13, 0);
+
+        // Cluster 15: deleted directory containing a 0x85 "fake in-use" child file (cluster 16)
+        // and a nested active subfolder (cluster 17) containing another 0x85 file (cluster 18).
+        b.write_cluster(16, b"FAKE-IN-USE");
+        b.write_cluster(18, b"DEEP-CHILD");
+        let mut dir15 = Vec::new();
+        dir15.extend(ExfatImageBuilder::make_entry_set(false, "fake_active.txt", 0x20, true, 16, 11, 11, 0x1005));
+        dir15.extend(ExfatImageBuilder::make_entry_set(false, "sub", EXFAT_ATTR_DIRECTORY, true, 17, 4096, 4096, 0x1006));
+        b.write_dir_entries(15, &dir15);
+        let dir17 = ExfatImageBuilder::make_entry_set(false, "deep.txt", 0x20, true, 18, 10, 10, 0x1007);
+        b.write_dir_entries(17, &dir17);
+
+        // Cluster 20: FAT loop directory (20 -> 21 -> 20) must never hang!
+        b.set_fat(20, 21);
+        b.set_fat(21, 20);
+        b.write_dir_entries(20, &ExfatImageBuilder::make_entry_set(true, "loopfile.txt", 0x20, true, 22, 4, 4, 0x1008));
+        b.write_cluster(22, b"LOOP");
+
+        // Cluster 25: overwritten file (bitmap marks cluster 25 allocated).
+        b.write_cluster(25, b"OVERWRITTEN!");
+
+        // Cluster 30: $RECYCLE.BIN directory with $I12345 (cluster 31) and $R12345 (cluster 32).
+        let dollar_i = build_dollar_i_v2(r"E:\Docs\lost_note.txt", 9, FT_STD_MODIFIED);
+        b.write_cluster(31, &dollar_i);
+        b.write_cluster(32, b"RESTORED!");
+        let mut rbin = Vec::new();
+        rbin.extend(ExfatImageBuilder::make_entry_set(false, "$I12345", 0x20, true, 31, dollar_i.len() as u64, dollar_i.len() as u64, 0x2001));
+        rbin.extend(ExfatImageBuilder::make_entry_set(true, "$R12345", 0x20, true, 32, 9, 9, 0x2002));
+        b.write_dir_entries(30, &rbin);
+
+        // Cluster 35: all-zero file for TRIM probe + 0-byte file (must never trigger TRIM).
+        b.write_cluster(35, &vec![0u8; 4096]);
+
+        // Root directory entries.
+        let mut root_entries = vec![ExfatImageBuilder::make_bitmap_entry(3, 5)];
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "vdl.bin", 0x20, true, 4, 100, 4096, 0x1001));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "single.txt", 0x20, false, 5, 14, 14, 0x1002));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "chained.bin", 0x20, false, 6, 8192, 8192, 0x1003));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "broken.bin", 0x20, false, 12, 8192, 8192, 0x1004));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "OldFolder", EXFAT_ATTR_DIRECTORY, true, 15, 4096, 4096, 0x1009));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "LoopDir", EXFAT_ATTR_DIRECTORY, false, 20, 8192, 8192, 0x100A));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "clash.txt", 0x20, true, 25, 12, 12, 0x100B));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(false, "$RECYCLE.BIN", EXFAT_ATTR_DIRECTORY, true, 30, 4096, 4096, 0x2000));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "zeroed.bin", 0x20, true, 35, 4096, 4096, 0x3001));
+        root_entries.extend(ExfatImageBuilder::make_entry_set(true, "empty.txt", 0x20, true, 0, 0, 0, 0x3002));
+        b.write_dir_entries(2, &root_entries);
+
+        // BPB parse check.
+        let bpb = ExfatBpb::parse(&b.volume[..512]).unwrap();
+        assert_eq!(bpb.bytes_per_sector, sector_size);
+        assert_eq!(bpb.bytes_per_cluster, 4096);
+
+        // Timestamp check (UTC+8 => 2024-05-01 04:30:00.500Z).
+        let dos_ts: u32 = ((2024 - 1980) << 25) | (5 << 21) | (1 << 16) | (12 << 11) | (30 << 5);
+        assert!(exfat_timestamp_to_unix_ms(dos_ts, 50, 0xA0).unwrap() > 1_700_000_000_000);
+
+        let mut reader = SliceVolumeReader::new(&b.volume, sector_size).unwrap();
+        let opts = NtfsScanOptions {
+            probe_ssd_trim: true,
+            ..Default::default()
+        };
+        let session = scan_exfat_volume(&mut reader, &opts, &AtomicBool::new(false)).unwrap();
+        assert!(session.stats.bitmap_used);
+
+        // vdl.bin: Good, fragmentation_uncertain=false, tail zeroed (no 0xDEADBEEF).
+        let vdl_e = session.entries.iter().find(|e| e.name == "vdl.bin").unwrap();
+        assert_eq!(vdl_e.health, FileHealth::Good);
+        assert!(!vdl_e.fragmentation_uncertain);
+        let mut vdl_out = Vec::new();
+        extract_exfat_file_to_writer_with_options(&session, &mut reader, vdl_e, &mut vdl_out, &AtomicBool::new(false), None, |_| {}).unwrap();
+        assert_eq!(&vdl_out[..12], b"EXFAT-PLAIN!");
+        assert!(vdl_out[100..].iter().all(|&x| x == 0));
+
+        // single.txt: NoFatChain=0 but single cluster => deterministic Good.
+        let single_e = session.entries.iter().find(|e| e.name == "single.txt").unwrap();
+        assert_eq!(single_e.health, FileHealth::Good);
+        assert!(!single_e.fragmentation_uncertain);
+
+        // chained.bin: intact non-contiguous FAT chain 6 -> 10.
+        let chained_e = session.entries.iter().find(|e| e.name == "chained.bin").unwrap();
+        assert_eq!(chained_e.health, FileHealth::Good);
+        assert!(!chained_e.fragmentation_uncertain);
+        let mut chained_out = Vec::new();
+        extract_exfat_file_to_writer_with_options(&session, &mut reader, chained_e, &mut chained_out, &AtomicBool::new(false), None, |_| {}).unwrap();
+        assert!(chained_out[..4096].iter().all(|&x| x == b'A'));
+        assert!(chained_out[4096..].iter().all(|&x| x == b'B'));
+
+        // broken.bin: multi-cluster FAT chain wiped => fragmentation_uncertain=true, NEVER Good.
+        let broken_e = session.entries.iter().find(|e| e.name == "broken.bin").unwrap();
+        assert!(broken_e.fragmentation_uncertain);
+        assert_ne!(broken_e.health, FileHealth::Good);
+        assert_eq!(broken_e.health, FileHealth::Partial);
+
+        // Deleted folder recursion caught BOTH 0x85 fake in-use children.
+        assert!(session.entries.iter().any(|e| e.name == "fake_active.txt"));
+        assert!(session.entries.iter().any(|e| e.name == "deep.txt"));
+        // LoopDir terminated cleanly and yielded loopfile.txt.
+        assert!(session.entries.iter().any(|e| e.name == "loopfile.txt"));
+        // Bitmap conflict flagged clash.txt as Overwritten.
+        let clash_e = session.entries.iter().find(|e| e.name == "clash.txt").unwrap();
+        assert_eq!(clash_e.health, FileHealth::Overwritten);
+
+        // $RECYCLE.BIN restored lost_note.txt; $I12345 is hidden by default query.
+        let rb_e = session.entries.iter().find(|e| e.name == "lost_note.txt").unwrap();
+        assert!(rb_e.from_recycle_bin);
+        assert_eq!(rb_e.full_path, r"E:\Docs\lost_note.txt");
+        let page = session.query_entries(&RecoveryQuery::default());
+        assert!(!page.items.iter().any(|e| e.name == "$I12345"));
+
+        // TRIM probe flags zeroed.bin but NEVER empty.txt.
+        let zeroed_e = session.entries.iter().find(|e| e.name == "zeroed.bin").unwrap();
+        assert_eq!(zeroed_e.health, FileHealth::SuspectedTrimmed);
+        let empty_e = session.entries.iter().find(|e| e.name == "empty.txt").unwrap();
+        assert_ne!(empty_e.health, FileHealth::SuspectedTrimmed);
+
+        // Preflight reports all_resident == false for exFAT + warns on fragmentation_uncertain.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("exfat_out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src_vol = VolumeIdentityInfo {
+            volume_guid: Some(r"\\?\Volume{EXFAT_SRC}\".to_string()),
+            filesystem: Some("exFAT".to_string()),
+            ..Default::default()
+        };
+        let dst_vol = VolumeIdentityInfo {
+            volume_guid: Some(r"\\?\Volume{EXFAT_DST}\".to_string()),
+            filesystem: Some("NTFS".to_string()),
+            free_bytes: Some(1024 * 1024 * 1024),
+            ..Default::default()
+        };
+        let pre = preflight_export_with_identities(
+            &session,
+            &src_vol,
+            &dst_vol,
+            &dest.to_string_lossy(),
+            &[single_e.frn, broken_e.frn],
+            None,
+            None,
+        );
+        assert!(!pre.all_resident);
+        assert!(pre.warnings.iter().any(|w| w.contains("碎片不确定")));
+
+        // Bad-sector fallback during TempDir export.
+        let mut fault_r = FaultInjectingReader::new(SliceVolumeReader::new(&b.volume, sector_size).unwrap());
+        let bad_off = b.cluster_off(6) as u64;
+        fault_r.inject_media_fault(bad_off..bad_off + u64::from(sector_size));
+        let exp_res = run_export_with_reader(
+            &session,
+            &mut fault_r,
+            &src_vol,
+            &dst_vol,
+            &ExportFilesRequest {
+                target_dir: dest.to_string_lossy().into_owned(),
+                frns: vec![chained_e.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        );
+        assert_eq!(exp_res.phase, RecoveryOpPhase::Completed);
+        assert_eq!(exp_res.succeeded_count, 1);
+        assert_eq!(exp_res.total_bad_bytes, u64::from(sector_size));
+
+        // Slot reuse guard: flip vdl.bin primary type 0x05 -> 0x85 => RecordReused.
+        let mut reused_vol = b.volume.clone();
+        let vdl_slot_off = session.locators[&vdl_e.frn].entry_disk_offset as usize;
+        reused_vol[vdl_slot_off] = 0x85;
+        let mut reused_r = SliceVolumeReader::new(&reused_vol, sector_size).unwrap();
+        let reused_err = extract_exfat_file_to_writer_with_options(
+            &session,
+            &mut reused_r,
+            vdl_e,
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(reused_err, ExtractError::RecordReused { now_in_use: true, .. }));
+    }
 }

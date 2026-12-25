@@ -1,0 +1,1214 @@
+//! Pure cross-platform exFAT deleted-file scanner, cycle-safe FAT chain walker,
+//! deleted-subtree recursion, `$RECYCLE.BIN` `$I`/`$R` restoration, honest fragmentation
+//! grading, anti-reuse re-read guard, and sector-fallback streaming file extractor.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use super::bitmap::{load_exfat_bitmap, ExfatBitmapView};
+use super::bpb::ExfatBpb;
+use crate::recovery::ntfs::scanner::{
+    extract_extension, query_entries_slice, split_win_original_path, write_phys_chunk_with_fallback,
+    write_zeros, DataEncoding, DeletedFileEntry, ExtractError, ExtractReport, FileHealth,
+    NtfsScanOptions, NtfsScanProgressUpdate, NtfsScanStats, RecoveryPage, RecoveryQuery,
+    ScanError, MAX_DIR_DEPTH, RECOVERY_PROGRESS_THROTTLE_MS,
+};
+use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, VolumeReader};
+use crate::recovery::recycle_bin::{
+    classify_recycle_name, parse_dollar_i, RecycleBinMeta, RecycleEntryKind,
+};
+
+pub const EXFAT_DIR_ENTRY_SIZE: usize = 32;
+pub const EXFAT_ENTRY_END_OF_DIR: u8 = 0x00;
+pub const EXFAT_ENTRY_FILE_ACTIVE: u8 = 0x85;
+pub const EXFAT_ENTRY_STREAM_ACTIVE: u8 = 0xC0;
+pub const EXFAT_ENTRY_NAME_ACTIVE: u8 = 0xC1;
+pub const EXFAT_ENTRY_FILE_DELETED: u8 = 0x05;
+pub const EXFAT_ENTRY_STREAM_DELETED: u8 = 0x40;
+pub const EXFAT_ENTRY_NAME_DELETED: u8 = 0x41;
+
+pub const EXFAT_ATTR_DIRECTORY: u16 = 0x0010;
+pub const EXFAT_FLAG_NO_FAT_CHAIN: u8 = 0x02;
+
+pub const EXFAT_FAT_FREE: u32 = 0;
+pub const EXFAT_FAT_BAD: u32 = 0xFFFF_FFF7;
+pub const EXFAT_FAT_EOC_MIN: u32 = 0xFFFF_FFF8;
+
+pub const MAX_DIR_CLUSTERS_BUDGET: usize = 65_536;
+const MAX_DELETED_DIR_CONTIGUOUS_FALLBACK: usize = 256;
+const MAX_RECYCLE_DOLLAR_I_BYTES: u64 = 4096;
+const FAT_CACHE_WINDOW_BYTES: usize = 64 * 1024;
+const STREAM_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+const TRIM_SAMPLE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FatChainStatus {
+    Complete,
+    BrokenOrCleared,
+    LoopDetected,
+}
+
+/// Small bounded 64 KiB FAT window cache preventing full-FAT RAM allocations.
+struct ExfatFatCache {
+    window_start_byte: u64,
+    window: Vec<u8>,
+}
+
+impl ExfatFatCache {
+    fn new() -> Self {
+        Self {
+            window_start_byte: u64::MAX,
+            window: Vec::new(),
+        }
+    }
+
+    fn read_entry(
+        &mut self,
+        reader: &mut dyn VolumeReader,
+        bpb: &ExfatBpb,
+        cluster: u32,
+    ) -> Result<u32, ReadFault> {
+        let Some(entry_off) = bpb.fat_entry_byte_offset(cluster) else {
+            return Ok(EXFAT_FAT_FREE);
+        };
+        let fat_base = u64::from(bpb.fat_offset_sectors).saturating_mul(u64::from(bpb.bytes_per_sector));
+        let fat_bytes = u64::from(bpb.fat_length_sectors).saturating_mul(u64::from(bpb.bytes_per_sector));
+        let fat_end = fat_base.saturating_add(fat_bytes);
+
+        let cache_end = self.window_start_byte.saturating_add(self.window.len() as u64);
+        if self.window_start_byte == u64::MAX
+            || entry_off < self.window_start_byte
+            || entry_off.saturating_add(4) > cache_end
+        {
+            let win_bytes = FAT_CACHE_WINDOW_BYTES as u64;
+            let aligned_start = entry_off - ((entry_off - fat_base) % win_bytes);
+            let read_len = (fat_end.saturating_sub(aligned_start)).min(win_bytes);
+            let read_usize = usize::try_from(read_len).unwrap_or(4);
+            let mut buf = vec![0u8; read_usize];
+            read_exact_unaligned(reader, aligned_start, &mut buf)?;
+            self.window_start_byte = aligned_start;
+            self.window = buf;
+        }
+
+        let rel = usize::try_from(entry_off - self.window_start_byte).unwrap_or(0);
+        if rel + 4 > self.window.len() {
+            return Ok(EXFAT_FAT_FREE);
+        }
+        Ok(u32::from_le_bytes([
+            self.window[rel],
+            self.window[rel + 1],
+            self.window[rel + 2],
+            self.window[rel + 3],
+        ]))
+    }
+
+    fn follow_chain(
+        &mut self,
+        reader: &mut dyn VolumeReader,
+        bpb: &ExfatBpb,
+        first_cluster: u32,
+        max_clusters: usize,
+    ) -> Result<(Vec<u32>, FatChainStatus), ReadFault> {
+        if !bpb.is_valid_cluster(first_cluster) || max_clusters == 0 {
+            return Ok((Vec::new(), FatChainStatus::BrokenOrCleared));
+        }
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur = first_cluster;
+
+        while chain.len() < max_clusters {
+            if !bpb.is_valid_cluster(cur) {
+                return Ok((chain, FatChainStatus::BrokenOrCleared));
+            }
+            if !visited.insert(cur) {
+                return Ok((chain, FatChainStatus::LoopDetected));
+            }
+            chain.push(cur);
+
+            let next = match self.read_entry(reader, bpb, cur) {
+                Ok(v) => v,
+                Err(ReadFault::Disconnected { message }) => {
+                    return Err(ReadFault::Disconnected { message });
+                }
+                Err(_) => return Ok((chain, FatChainStatus::BrokenOrCleared)),
+            };
+
+            if next >= EXFAT_FAT_EOC_MIN {
+                return Ok((chain, FatChainStatus::Complete));
+            }
+            if next == EXFAT_FAT_FREE || next == EXFAT_FAT_BAD {
+                return Ok((chain, FatChainStatus::BrokenOrCleared));
+            }
+            if chain.len() >= max_clusters {
+                return Ok((chain, FatChainStatus::Complete));
+            }
+            cur = next;
+        }
+
+        Ok((chain, FatChainStatus::Complete))
+    }
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&buf[off..off + 8]);
+    u64::from_le_bytes(arr)
+}
+
+/// Converts civil date (Gregorian calendar) to days since Unix epoch (1970-01-01).
+/// Howard Hinnant's branch-free pure integer formula.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = i64::from(month);
+    let y = year - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Decodes exFAT timestamp (`u32` DOS date/time + `u8` 10ms increment + `u8` UTC offset)
+/// into Unix epoch milliseconds.
+pub fn exfat_timestamp_to_unix_ms(dos_ts: u32, inc_10ms: u8, utc_offset_raw: u8) -> Option<i64> {
+    if dos_ts == 0 {
+        return None;
+    }
+    let second = ((dos_ts & 0x1F) * 2).min(58);
+    let minute = (dos_ts >> 5) & 0x3F;
+    let hour = (dos_ts >> 11) & 0x1F;
+    let day = (dos_ts >> 16) & 0x1F;
+    let month = (dos_ts >> 21) & 0x0F;
+    let year = 1980i64 + i64::from((dos_ts >> 25) & 0x7F);
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600)?
+        .checked_add(i64::from(minute) * 60)?
+        .checked_add(i64::from(second))?;
+    let extra_ms = if inc_10ms < 200 {
+        i64::from(inc_10ms) * 10
+    } else {
+        0
+    };
+    let mut utc_ms = secs.checked_mul(1_000)?.checked_add(extra_ms)?;
+
+    // Bit 7 indicates OffsetFromUtc is valid; lower 7 bits are signed 15-minute increments.
+    if (utc_offset_raw & 0x80) != 0 {
+        let raw_q = (utc_offset_raw & 0x7F) as i16;
+        let q = if raw_q >= 64 { raw_q - 128 } else { raw_q };
+        let offset_ms = i64::from(q) * 15 * 60 * 1_000;
+        // UTC = local - offset
+        utc_ms = utc_ms.checked_sub(offset_ms)?;
+    }
+
+    Some(utc_ms)
+}
+
+/// Decoded single exFAT File + Stream Extension + File Name directory entry set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedExfatEntrySet {
+    pub entry_disk_offset: u64,
+    pub stream_ext_disk_offset: u64,
+    pub was_deleted_entry: bool,
+    pub set_checksum: u16,
+    pub file_attributes: u16,
+    pub created_ms: Option<i64>,
+    pub modified_ms: Option<i64>,
+    pub no_fat_chain: bool,
+    pub first_cluster: u32,
+    pub valid_data_length: u64,
+    pub data_length: u64,
+    pub name: String,
+}
+
+impl ParsedExfatEntrySet {
+    pub fn is_directory(&self) -> bool {
+        (self.file_attributes & EXFAT_ATTR_DIRECTORY) != 0
+    }
+}
+
+/// Stateless 32-byte slot parser handling cross-cluster entry sets seamlessly.
+struct EntrySetAccumulator {
+    in_set: bool,
+    was_deleted: bool,
+    entry_disk_offset: u64,
+    stream_ext_disk_offset: u64,
+    expected_secondary: u8,
+    seen_secondary: u8,
+    set_checksum: u16,
+    file_attributes: u16,
+    created_ms: Option<i64>,
+    modified_ms: Option<i64>,
+    got_stream: bool,
+    no_fat_chain: bool,
+    name_length: usize,
+    first_cluster: u32,
+    valid_data_length: u64,
+    data_length: u64,
+    name_units: Vec<u16>,
+}
+
+impl EntrySetAccumulator {
+    fn new() -> Self {
+        Self {
+            in_set: false,
+            was_deleted: false,
+            entry_disk_offset: 0,
+            stream_ext_disk_offset: 0,
+            expected_secondary: 0,
+            seen_secondary: 0,
+            set_checksum: 0,
+            file_attributes: 0,
+            created_ms: None,
+            modified_ms: None,
+            got_stream: false,
+            no_fat_chain: false,
+            name_length: 0,
+            first_cluster: 0,
+            valid_data_length: 0,
+            data_length: 0,
+            name_units: Vec::with_capacity(64),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_set = false;
+        self.got_stream = false;
+        self.seen_secondary = 0;
+        self.name_units.clear();
+    }
+
+    fn start_primary(&mut self, slot: &[u8], disk_offset: u64, deleted: bool) {
+        self.reset();
+        let secondary_count = slot[1];
+        if !(2..=18).contains(&secondary_count) {
+            return;
+        }
+        self.in_set = true;
+        self.was_deleted = deleted;
+        self.entry_disk_offset = disk_offset;
+        self.expected_secondary = secondary_count;
+        self.set_checksum = read_u16_le(slot, 2);
+        self.file_attributes = read_u16_le(slot, 4);
+        let create_ts = read_u32_le(slot, 8);
+        let mod_ts = read_u32_le(slot, 12);
+        let create_10ms = slot[20];
+        let mod_10ms = slot[21];
+        let create_tz = slot[22];
+        let mod_tz = slot[23];
+        self.created_ms = exfat_timestamp_to_unix_ms(create_ts, create_10ms, create_tz);
+        self.modified_ms = exfat_timestamp_to_unix_ms(mod_ts, mod_10ms, mod_tz);
+    }
+
+    fn feed(&mut self, slot: &[u8], disk_offset: u64) -> Option<ParsedExfatEntrySet> {
+        let entry_type = slot[0];
+
+        if entry_type == EXFAT_ENTRY_FILE_ACTIVE || entry_type == EXFAT_ENTRY_FILE_DELETED {
+            let deleted = entry_type == EXFAT_ENTRY_FILE_DELETED;
+            self.start_primary(slot, disk_offset, deleted);
+            return None;
+        }
+
+        if !self.in_set {
+            return None;
+        }
+
+        let expect_stream = if self.was_deleted {
+            EXFAT_ENTRY_STREAM_DELETED
+        } else {
+            EXFAT_ENTRY_STREAM_ACTIVE
+        };
+        let expect_name = if self.was_deleted {
+            EXFAT_ENTRY_NAME_DELETED
+        } else {
+            EXFAT_ENTRY_NAME_ACTIVE
+        };
+
+        if !self.got_stream {
+            if entry_type != expect_stream {
+                self.reset();
+                return None;
+            }
+            let flags = slot[1];
+            let name_len = usize::from(slot[3]);
+            if name_len == 0 {
+                self.reset();
+                return None;
+            }
+            self.got_stream = true;
+            self.stream_ext_disk_offset = disk_offset;
+            self.no_fat_chain = (flags & EXFAT_FLAG_NO_FAT_CHAIN) != 0;
+            self.name_length = name_len;
+            let raw_valid_len = read_u64_le(slot, 8);
+            self.first_cluster = read_u32_le(slot, 20);
+            self.data_length = read_u64_le(slot, 24);
+            self.valid_data_length = raw_valid_len.min(self.data_length);
+            self.seen_secondary = self.seen_secondary.saturating_add(1);
+            return None;
+        }
+
+        if entry_type != expect_name {
+            self.reset();
+            return None;
+        }
+
+        for chunk in slot[2..32].as_chunks::<2>().0 {
+            if self.name_units.len() < self.name_length {
+                self.name_units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        self.seen_secondary = self.seen_secondary.saturating_add(1);
+
+        if self.seen_secondary < self.expected_secondary {
+            return None;
+        }
+
+        let name = String::from_utf16_lossy(&self.name_units);
+        let parsed = if name.is_empty() {
+            None
+        } else {
+            Some(ParsedExfatEntrySet {
+                entry_disk_offset: self.entry_disk_offset,
+                stream_ext_disk_offset: self.stream_ext_disk_offset,
+                was_deleted_entry: self.was_deleted,
+                set_checksum: self.set_checksum,
+                file_attributes: self.file_attributes,
+                created_ms: self.created_ms,
+                modified_ms: self.modified_ms,
+                no_fat_chain: self.no_fat_chain,
+                first_cluster: self.first_cluster,
+                valid_data_length: self.valid_data_length,
+                data_length: self.data_length,
+                name,
+            })
+        };
+        self.reset();
+        parsed
+    }
+}
+
+/// Pure slice parser exposed for unit tests and property-based fuzzing.
+/// Zero panics and zero unbounded allocations on arbitrary input bytes.
+pub fn parse_exfat_dir_entries(data: &[u8]) -> Vec<ParsedExfatEntrySet> {
+    let mut acc = EntrySetAccumulator::new();
+    let mut out = Vec::new();
+    for (idx, slot) in data.as_chunks::<EXFAT_DIR_ENTRY_SIZE>().0.iter().enumerate() {
+        let off = (idx as u64).saturating_mul(EXFAT_DIR_ENTRY_SIZE as u64);
+        if slot[0] == EXFAT_ENTRY_END_OF_DIR {
+            acc.reset();
+            continue;
+        }
+        if let Some(parsed) = acc.feed(slot, off) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+/// Compact per-entry locator retained in [`ExfatScanSession`] for anti-reuse validation
+/// and lazy streaming extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExfatEntryLocator {
+    pub entry_disk_offset: u64,
+    pub stream_ext_disk_offset: u64,
+    pub set_checksum: u16,
+    pub first_cluster: u32,
+    pub data_length: u64,
+    pub valid_data_length: u64,
+    pub no_fat_chain: bool,
+    pub was_deleted_entry: bool,
+}
+
+/// Completed exFAT scan session.
+///
+/// Invariant: holds NO `ExfatBitmapView` buffer (dropped explicitly before returning).
+#[derive(Debug, Clone)]
+pub struct ExfatScanSession {
+    pub bpb: ExfatBpb,
+    pub locators: HashMap<u64, ExfatEntryLocator>,
+    pub entries: Vec<DeletedFileEntry>,
+    pub stats: NtfsScanStats,
+}
+
+impl ExfatScanSession {
+    /// Filters, sorts, and paginates deleted file entries using shared query logic.
+    pub fn query_entries(&self, query: &RecoveryQuery) -> RecoveryPage {
+        query_entries_slice(&self.entries, query)
+    }
+
+    /// Clones only the BPB and locator map entries for the requested FRNs.
+    pub fn clone_minimal_for_frns(&self, frns: &[u64]) -> Self {
+        let set: HashSet<u64> = frns.iter().copied().collect();
+        let entries: Vec<DeletedFileEntry> = self
+            .entries
+            .iter()
+            .filter(|e| set.contains(&e.frn))
+            .cloned()
+            .collect();
+        let locators: HashMap<u64, ExfatEntryLocator> = set
+            .into_iter()
+            .filter_map(|frn| self.locators.get(&frn).map(|loc| (frn, loc.clone())))
+            .collect();
+        Self {
+            bpb: self.bpb.clone(),
+            locators,
+            entries,
+            stats: NtfsScanStats::default(),
+        }
+    }
+}
+
+struct DirQueueItem {
+    first_cluster: u32,
+    data_length: u64,
+    no_fat_chain: bool,
+    path_prefix: String,
+    in_deleted_subtree: bool,
+    depth: usize,
+    recycle_override_prefix: Option<String>,
+}
+
+fn is_under_recycle_bin(path_prefix: &str) -> bool {
+    path_prefix
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("$RECYCLE.BIN"))
+}
+
+fn resolve_data_clusters(
+    fat: &mut ExfatFatCache,
+    reader: &mut dyn VolumeReader,
+    bpb: &ExfatBpb,
+    first_cluster: u32,
+    data_length: u64,
+    no_fat_chain: bool,
+    max_clusters: usize,
+) -> Result<(Vec<u32>, bool), ReadFault> {
+    if data_length == 0 || !bpb.is_valid_cluster(first_cluster) {
+        return Ok((Vec::new(), false));
+    }
+    let bpc_u64 = u64::from(bpb.bytes_per_cluster);
+    let needed_u64 = data_length.div_ceil(bpc_u64);
+    let needed = usize::try_from(needed_u64).unwrap_or(max_clusters).min(max_clusters);
+    if needed == 0 {
+        return Ok((Vec::new(), false));
+    }
+
+    if no_fat_chain || needed == 1 {
+        let mut out = Vec::with_capacity(needed);
+        for i in 0..needed {
+            let c = match u32::try_from(i).ok().and_then(|d| first_cluster.checked_add(d)) {
+                Some(v) if bpb.is_valid_cluster(v) => v,
+                _ => break,
+            };
+            out.push(c);
+        }
+        return Ok((out, false));
+    }
+
+    let (chain, status) = fat.follow_chain(reader, bpb, first_cluster, needed)?;
+    if status == FatChainStatus::Complete && chain.len() == needed {
+        return Ok((chain, false));
+    }
+
+    // FAT chain was wiped/truncated or looped: honestly estimate contiguous clusters.
+    let mut approx = Vec::with_capacity(needed);
+    for i in 0..needed {
+        let c = match u32::try_from(i).ok().and_then(|d| first_cluster.checked_add(d)) {
+            Some(v) if bpb.is_valid_cluster(v) => v,
+            _ => break,
+        };
+        approx.push(c);
+    }
+    Ok((approx, true))
+}
+
+fn read_small_file_bytes(
+    fat: &mut ExfatFatCache,
+    reader: &mut dyn VolumeReader,
+    bpb: &ExfatBpb,
+    set: &ParsedExfatEntrySet,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if set.data_length == 0 || set.data_length > max_bytes || !bpb.is_valid_cluster(set.first_cluster)
+    {
+        return None;
+    }
+    let bpc_u64 = u64::from(bpb.bytes_per_cluster);
+    let max_clusters = usize::try_from(set.data_length.div_ceil(bpc_u64)).ok()?;
+    let (clusters, _) = resolve_data_clusters(
+        fat,
+        reader,
+        bpb,
+        set.first_cluster,
+        set.data_length,
+        set.no_fat_chain,
+        max_clusters,
+    )
+    .ok()?;
+    let valid_len = usize::try_from(set.valid_data_length.min(set.data_length)).ok()?;
+    let total_len = usize::try_from(set.data_length).ok()?;
+    let mut out = vec![0u8; total_len];
+    let mut written = 0usize;
+    let bpc = bpb.bytes_per_cluster as usize;
+    for c in clusters {
+        if written >= valid_len {
+            break;
+        }
+        let off = bpb.cluster_to_byte_offset(c)?;
+        let take = (valid_len - written).min(bpc);
+        read_exact_unaligned(reader, off, &mut out[written..written + take]).ok()?;
+        written += take;
+    }
+    Some(out)
+}
+
+fn probe_exfat_clusters_trim(
+    reader: &mut dyn VolumeReader,
+    bpb: &ExfatBpb,
+    clusters: &[u32],
+    file_size: u64,
+) -> bool {
+    if file_size == 0 || clusters.is_empty() {
+        return false;
+    }
+    let len = clusters.len();
+    let sample_indices = [0usize, len / 2, len - 1];
+    let sample_len = usize::try_from(bpb.bytes_per_cluster.min(TRIM_SAMPLE_BYTES as u32))
+        .unwrap_or(TRIM_SAMPLE_BYTES);
+    let mut buf = vec![0u8; sample_len];
+    let mut prev_cluster = None;
+    let mut checked_any = false;
+
+    for idx in sample_indices {
+        let c = clusters[idx];
+        if prev_cluster == Some(c) {
+            continue;
+        }
+        prev_cluster = Some(c);
+        let Some(off) = bpb.cluster_to_byte_offset(c) else {
+            return false;
+        };
+        if off.saturating_add(sample_len as u64) > bpb.volume_size_bytes {
+            return false;
+        }
+        if read_exact_unaligned(reader, off, &mut buf).is_err() {
+            return false;
+        }
+        checked_any = true;
+        if buf.iter().any(|&b| b != 0) {
+            return false;
+        }
+    }
+
+    checked_any
+}
+
+fn join_win_path(prefix: &str, name: &str) -> String {
+    let trimmed = prefix.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        format!(r"\{name}")
+    } else {
+        format!(r"{trimmed}\{name}")
+    }
+}
+
+/// Scans an exFAT volume read-only into a compact [`ExfatScanSession`].
+///
+/// Ephemeral `ExfatBitmapView` is explicitly dropped before constructing the returned session.
+pub fn scan_exfat_volume(
+    reader: &mut dyn VolumeReader,
+    opts: &NtfsScanOptions,
+    cancel_flag: &AtomicBool,
+) -> Result<ExfatScanSession, ScanError> {
+    scan_exfat_volume_with_progress(reader, opts, cancel_flag, |_| {})
+}
+
+/// Scans an exFAT volume read-only with cooperative cancellation and ~180ms throttled progress.
+pub fn scan_exfat_volume_with_progress<F: FnMut(NtfsScanProgressUpdate)>(
+    reader: &mut dyn VolumeReader,
+    opts: &NtfsScanOptions,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<ExfatScanSession, ScanError> {
+    let boot_len = usize::try_from(reader.sector_size().max(512)).unwrap_or(512);
+    let mut boot = vec![0u8; boot_len];
+    read_exact_unaligned(reader, 0, &mut boot).map_err(|err| match err {
+        ReadFault::Disconnected { message } => ScanError::Disconnected(message),
+        other => ScanError::Mft(crate::recovery::ntfs::mft::MftParseError::ReadFailed(other)),
+    })?;
+    let bpb = ExfatBpb::parse(&boot)
+        .map_err(|e| ScanError::Mft(crate::recovery::ntfs::mft::MftParseError::InvalidDataRun(
+            match e {
+                super::bpb::ExfatBpbError::InvalidSignature => "未检测到 exFAT OEM 标识",
+                _ => "exFAT VBR 引导参数非法",
+            },
+        )))?;
+
+    let mut stats = NtfsScanStats::default();
+    let (bitmap, too_large) = load_exfat_bitmap(reader, &bpb);
+    stats.bitmap_used = bitmap.is_some();
+    stats.bitmap_skipped_too_large = too_large;
+
+    let mut fat = ExfatFatCache::new();
+    let mut visited_dir_clusters: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<DirQueueItem> = VecDeque::new();
+    queue.push_back(DirQueueItem {
+        first_cluster: bpb.first_cluster_of_root_dir,
+        data_length: 0,
+        no_fat_chain: false,
+        path_prefix: String::new(),
+        in_deleted_subtree: false,
+        depth: 0,
+        recycle_override_prefix: None,
+    });
+
+    let mut locators: HashMap<u64, ExfatEntryLocator> = HashMap::new();
+    let mut entries: Vec<DeletedFileEntry> = Vec::new();
+    let mut dir_clusters_scanned = 0usize;
+    let mut consecutive_errors = 0u32;
+    let mut trim_probes_remaining = opts.trim_sample_budget;
+    let scan_start = Instant::now();
+    let mut last_emit_ms = 0u64;
+    let bpc = bpb.bytes_per_cluster as usize;
+    let bpc_u64 = u64::from(bpb.bytes_per_cluster);
+    let mut cluster_buf = vec![0u8; bpc];
+
+    while let Some(dir) = queue.pop_front() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            stats.cancelled = true;
+            break;
+        }
+        if dir.depth > MAX_DIR_DEPTH || dir_clusters_scanned >= MAX_DIR_CLUSTERS_BUDGET {
+            continue;
+        }
+        if !bpb.is_valid_cluster(dir.first_cluster) {
+            continue;
+        }
+
+        let dir_budget = MAX_DIR_CLUSTERS_BUDGET.saturating_sub(dir_clusters_scanned);
+        let dir_clusters = if dir.no_fat_chain && dir.data_length > 0 {
+            let need = usize::try_from(dir.data_length.div_ceil(bpc_u64))
+                .unwrap_or(MAX_DELETED_DIR_CONTIGUOUS_FALLBACK)
+                .clamp(1, dir_budget.min(MAX_DELETED_DIR_CONTIGUOUS_FALLBACK));
+            (0..need)
+                .filter_map(|i| u32::try_from(i).ok().and_then(|d| dir.first_cluster.checked_add(d)))
+                .filter(|&c| bpb.is_valid_cluster(c))
+                .collect::<Vec<u32>>()
+        } else {
+            let max_c = if dir.in_deleted_subtree && dir.data_length > 0 {
+                usize::try_from(dir.data_length.div_ceil(bpc_u64))
+                    .unwrap_or(MAX_DELETED_DIR_CONTIGUOUS_FALLBACK)
+                    .clamp(1, dir_budget.min(MAX_DELETED_DIR_CONTIGUOUS_FALLBACK))
+            } else {
+                dir_budget.min(4096)
+            };
+            match fat.follow_chain(reader, &bpb, dir.first_cluster, max_c) {
+                Ok((chain, FatChainStatus::Complete)) => chain,
+                Ok((mut chain, _)) if dir.in_deleted_subtree && dir.data_length > 0 => {
+                    let target = usize::try_from(dir.data_length.div_ceil(bpc_u64))
+                        .unwrap_or(MAX_DELETED_DIR_CONTIGUOUS_FALLBACK)
+                        .clamp(1, max_c);
+                    let mut next_c = dir.first_cluster.saturating_add(chain.len() as u32);
+                    while chain.len() < target && bpb.is_valid_cluster(next_c) {
+                        if !chain.contains(&next_c) {
+                            chain.push(next_c);
+                        }
+                        next_c = next_c.saturating_add(1);
+                    }
+                    chain
+                }
+                Ok((chain, _)) => chain,
+                Err(ReadFault::Disconnected { message }) => {
+                    drop(bitmap);
+                    return Err(ScanError::Disconnected(message));
+                }
+                Err(_) => {
+                    stats.skipped_bad_chunks = stats.skipped_bad_chunks.saturating_add(1);
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= opts.max_consecutive_errors {
+                        drop(bitmap);
+                        return Err(ScanError::AbortedTooManyErrors(consecutive_errors));
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let mut acc = EntrySetAccumulator::new();
+        let mut dir_sets: Vec<ParsedExfatEntrySet> = Vec::new();
+
+        for cluster in dir_clusters {
+            if cancel_flag.load(Ordering::SeqCst) {
+                stats.cancelled = true;
+                break;
+            }
+            if dir_clusters_scanned >= MAX_DIR_CLUSTERS_BUDGET {
+                break;
+            }
+            if !visited_dir_clusters.insert(cluster) {
+                continue;
+            }
+            let Some(off) = bpb.cluster_to_byte_offset(cluster) else {
+                continue;
+            };
+            match read_exact_unaligned(reader, off, &mut cluster_buf) {
+                Ok(()) => {
+                    consecutive_errors = 0;
+                    dir_clusters_scanned = dir_clusters_scanned.saturating_add(1);
+                    stats.scanned_records = stats.scanned_records.saturating_add(1);
+                }
+                Err(ReadFault::Disconnected { message }) => {
+                    drop(bitmap);
+                    return Err(ScanError::Disconnected(message));
+                }
+                Err(_) => {
+                    stats.skipped_bad_chunks = stats.skipped_bad_chunks.saturating_add(1);
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= opts.max_consecutive_errors {
+                        drop(bitmap);
+                        return Err(ScanError::AbortedTooManyErrors(consecutive_errors));
+                    }
+                    acc.reset();
+                    continue;
+                }
+            }
+
+            for (slot_idx, slot) in cluster_buf
+                .as_chunks::<EXFAT_DIR_ENTRY_SIZE>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                if slot[0] == EXFAT_ENTRY_END_OF_DIR {
+                    acc.reset();
+                    continue;
+                }
+                let disk_off = off.saturating_add((slot_idx * EXFAT_DIR_ENTRY_SIZE) as u64);
+                if let Some(parsed) = acc.feed(slot, disk_off) {
+                    dir_sets.push(parsed);
+                }
+            }
+        }
+
+        if stats.cancelled {
+            break;
+        }
+
+        // Pre-pass: collect valid `$I` records inside `$RECYCLE.BIN` directories.
+        let in_recycle = dir.recycle_override_prefix.is_some() || is_under_recycle_bin(&dir.path_prefix);
+        let mut recycle_index_map: HashMap<String, RecycleBinMeta> = HashMap::new();
+        let mut valid_dollar_i_offsets: HashSet<u64> = HashSet::new();
+        if in_recycle {
+            for set in &dir_sets {
+                if set.is_directory() {
+                    continue;
+                }
+                if let Some((RecycleEntryKind::Index, key)) = classify_recycle_name(&set.name) {
+                    if let Some(bytes) =
+                        read_small_file_bytes(&mut fat, reader, &bpb, set, MAX_RECYCLE_DOLLAR_I_BYTES)
+                    {
+                        if let Some(meta) = parse_dollar_i(&bytes) {
+                            recycle_index_map.insert(key, meta);
+                            valid_dollar_i_offsets.insert(set.entry_disk_offset);
+                        }
+                    }
+                }
+            }
+        }
+
+        let effective_dir_prefix = dir
+            .recycle_override_prefix
+            .as_deref()
+            .unwrap_or(&dir.path_prefix);
+
+        for set in dir_sets {
+            if set.name == "." || set.name == ".." {
+                continue;
+            }
+
+            if set.is_directory() {
+                let child_in_deleted = dir.in_deleted_subtree || set.was_deleted_entry;
+                let mut child_override = None;
+                if in_recycle {
+                    if let Some((RecycleEntryKind::Payload, key)) = classify_recycle_name(&set.name) {
+                        if let Some(meta) = recycle_index_map.get(&key) {
+                            child_override = Some(meta.original_path.clone());
+                            stats.recycle_restored_dirs =
+                                stats.recycle_restored_dirs.saturating_add(1);
+                        }
+                    }
+                }
+                let child_prefix = join_win_path(effective_dir_prefix, &set.name);
+                if dir.depth < MAX_DIR_DEPTH && bpb.is_valid_cluster(set.first_cluster) {
+                    queue.push_back(DirQueueItem {
+                        first_cluster: set.first_cluster,
+                        data_length: set.data_length,
+                        no_fat_chain: set.no_fat_chain,
+                        path_prefix: child_prefix,
+                        in_deleted_subtree: child_in_deleted,
+                        depth: dir.depth + 1,
+                        recycle_override_prefix: child_override,
+                    });
+                }
+                continue;
+            }
+
+            // Inside a deleted subtree, collect BOTH 0x05 AND 0x85 "fake in-use" child files.
+            if !dir.in_deleted_subtree && !set.was_deleted_entry {
+                continue;
+            }
+
+            let frn = set.entry_disk_offset / (EXFAT_DIR_ENTRY_SIZE as u64);
+            if locators.contains_key(&frn) {
+                continue;
+            }
+
+            let mut display_name = set.name.clone();
+            let mut full_path = join_win_path(effective_dir_prefix, &set.name);
+            let mut from_recycle_bin = dir.recycle_override_prefix.is_some();
+            let is_recycle_metadata = valid_dollar_i_offsets.contains(&set.entry_disk_offset);
+
+            if in_recycle {
+                if let Some((RecycleEntryKind::Payload, key)) = classify_recycle_name(&set.name) {
+                    if let Some(meta) = recycle_index_map.get(&key) {
+                        let (orig_full, orig_name) = split_win_original_path(&meta.original_path);
+                        display_name = orig_name;
+                        full_path = orig_full;
+                        from_recycle_bin = true;
+                        stats.recycle_restored_files =
+                            stats.recycle_restored_files.saturating_add(1);
+                    }
+                }
+            } else if from_recycle_bin {
+                stats.recycle_restored_files = stats.recycle_restored_files.saturating_add(1);
+            }
+
+            let mut fragmentation_uncertain = false;
+            let mut sampled_clusters: Vec<u32> = Vec::new();
+            let (overlap_ratio, mut health) = if set.data_length == 0 {
+                (None, FileHealth::Good)
+            } else {
+                match resolve_data_clusters(
+                    &mut fat,
+                    reader,
+                    &bpb,
+                    set.first_cluster,
+                    set.data_length,
+                    set.no_fat_chain,
+                    MAX_DIR_CLUSTERS_BUDGET,
+                ) {
+                    Ok((clusters, uncertain)) => {
+                        fragmentation_uncertain = uncertain;
+                        let ratio = bitmap.as_ref().and_then(|bm: &ExfatBitmapView| {
+                            if set.no_fat_chain || uncertain {
+                                let count = set.data_length.div_ceil(bpc_u64);
+                                bm.overlap_ratio_contiguous(set.first_cluster, count)
+                            } else {
+                                bm.overlap_ratio_clusters(&clusters)
+                            }
+                        });
+                        sampled_clusters = clusters;
+                        let mut h = match ratio {
+                            Some(r) if r <= 0.0 => FileHealth::Good,
+                            Some(r) if r < 0.8 => FileHealth::Partial,
+                            Some(_) => FileHealth::Overwritten,
+                            None => FileHealth::Good,
+                        };
+                        // Honest cap: never report Good when multi-cluster FAT chain was wiped.
+                        if fragmentation_uncertain && h == FileHealth::Good {
+                            h = FileHealth::Partial;
+                        }
+                        (ratio, h)
+                    }
+                    Err(ReadFault::Disconnected { message }) => {
+                        drop(bitmap);
+                        return Err(ScanError::Disconnected(message));
+                    }
+                    Err(_) => {
+                        fragmentation_uncertain = !set.no_fat_chain && set.data_length > bpc_u64;
+                        (None, FileHealth::Partial)
+                    }
+                }
+            };
+
+            if opts.probe_ssd_trim
+                && trim_probes_remaining > 0
+                && set.data_length > 0
+                && !sampled_clusters.is_empty()
+            {
+                trim_probes_remaining -= 1;
+                if probe_exfat_clusters_trim(reader, &bpb, &sampled_clusters, set.data_length) {
+                    health = FileHealth::SuspectedTrimmed;
+                }
+            }
+
+            locators.insert(
+                frn,
+                ExfatEntryLocator {
+                    entry_disk_offset: set.entry_disk_offset,
+                    stream_ext_disk_offset: set.stream_ext_disk_offset,
+                    set_checksum: set.set_checksum,
+                    first_cluster: set.first_cluster,
+                    data_length: set.data_length,
+                    valid_data_length: set.valid_data_length,
+                    no_fat_chain: set.no_fat_chain,
+                    was_deleted_entry: set.was_deleted_entry,
+                },
+            );
+            entries.push(DeletedFileEntry {
+                frn,
+                sequence_number: set.set_checksum,
+                file_size: set.data_length,
+                extension: extract_extension(&display_name),
+                name: display_name,
+                full_path,
+                created_ms: set.created_ms,
+                modified_ms: set.modified_ms,
+                is_resident: false,
+                is_sparse: false,
+                encoding: DataEncoding::Plain,
+                health,
+                overlap_ratio,
+                fixup_degraded: false,
+                orphaned: false,
+                from_recycle_bin,
+                is_recycle_metadata,
+                is_system_meta: false,
+                fragmentation_uncertain,
+            });
+        }
+
+        let elapsed_ms = u64::try_from(scan_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms.saturating_sub(last_emit_ms) >= RECOVERY_PROGRESS_THROTTLE_MS {
+            last_emit_ms = elapsed_ms;
+            on_progress(NtfsScanProgressUpdate {
+                total_records: dir_clusters_scanned as u64 + queue.len() as u64,
+                scanned_records: stats.scanned_records,
+                deleted_files: entries.len(),
+                skipped_bad_chunks: stats.skipped_bad_chunks,
+            });
+        }
+    }
+
+    // Explicitly drop ephemeral Allocation Bitmap BEFORE returning session.
+    drop(bitmap);
+
+    stats.total_mft_records = dir_clusters_scanned as u64;
+    stats.deleted_files = entries.len();
+    on_progress(NtfsScanProgressUpdate {
+        total_records: stats.total_mft_records,
+        scanned_records: stats.scanned_records,
+        deleted_files: stats.deleted_files,
+        skipped_bad_chunks: stats.skipped_bad_chunks,
+    });
+
+    Ok(ExfatScanSession {
+        bpb,
+        locators,
+        entries,
+        stats,
+    })
+}
+
+fn verify_exfat_slot_not_reused(
+    reader: &mut dyn VolumeReader,
+    entry_frn: u64,
+    loc: &ExfatEntryLocator,
+) -> Result<(), ExtractError> {
+    let mut primary = [0u8; EXFAT_DIR_ENTRY_SIZE];
+    read_exact_unaligned(reader, loc.entry_disk_offset, &mut primary).map_err(|err| match err {
+        ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        other => ExtractError::Io(other.to_string()),
+    })?;
+    let mut stream = [0u8; EXFAT_DIR_ENTRY_SIZE];
+    read_exact_unaligned(reader, loc.stream_ext_disk_offset, &mut stream).map_err(|err| {
+        match err {
+            ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+            other => ExtractError::Io(other.to_string()),
+        }
+    })?;
+
+    let expected_primary = if loc.was_deleted_entry {
+        EXFAT_ENTRY_FILE_DELETED
+    } else {
+        EXFAT_ENTRY_FILE_ACTIVE
+    };
+    let expected_stream = if loc.was_deleted_entry {
+        EXFAT_ENTRY_STREAM_DELETED
+    } else {
+        EXFAT_ENTRY_STREAM_ACTIVE
+    };
+    let actual_checksum = read_u16_le(&primary, 2);
+    let actual_attrs = read_u16_le(&primary, 4);
+    let actual_first_cluster = read_u32_le(&stream, 20);
+    let actual_data_length = read_u64_le(&stream, 24);
+    let now_in_use = primary[0] == EXFAT_ENTRY_FILE_ACTIVE;
+
+    if primary[0] != expected_primary
+        || actual_checksum != loc.set_checksum
+        || (actual_attrs & EXFAT_ATTR_DIRECTORY) != 0
+        || stream[0] != expected_stream
+        || actual_first_cluster != loc.first_cluster
+        || actual_data_length != loc.data_length
+    {
+        return Err(ExtractError::RecordReused {
+            frn: entry_frn,
+            expected_seq: loc.set_checksum,
+            actual_seq: actual_checksum,
+            now_in_use,
+        });
+    }
+    Ok(())
+}
+
+/// Streams an exFAT file to `writer` with anti-reuse slot validation, `max_bytes` preview
+/// truncation, `valid_data_length` tail zero-fill, cancel support, and sector-level fallback.
+pub fn extract_exfat_file_to_writer_with_options<W: Write, F: FnMut(u64)>(
+    session: &ExfatScanSession,
+    reader: &mut dyn VolumeReader,
+    entry: &DeletedFileEntry,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    max_bytes: Option<u64>,
+    mut on_bytes_written: F,
+) -> Result<ExtractReport, ExtractError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(ExtractError::Cancelled);
+    }
+    let Some(loc) = session.locators.get(&entry.frn) else {
+        return Err(ExtractError::Parse("未找到 exFAT 目录项定位元数据".to_string()));
+    };
+
+    verify_exfat_slot_not_reused(reader, entry.frn, loc)?;
+
+    let target_size = match max_bytes {
+        Some(cap) => loc.data_length.min(cap),
+        None => loc.data_length,
+    };
+    let valid_len = loc.valid_data_length.min(target_size);
+
+    let mut bytes_written = 0u64;
+    let mut bad_bytes = 0u64;
+
+    if valid_len > 0 && session.bpb.is_valid_cluster(loc.first_cluster) {
+        let mut fat = ExfatFatCache::new();
+        let (clusters, _) = resolve_data_clusters(
+            &mut fat,
+            reader,
+            &session.bpb,
+            loc.first_cluster,
+            valid_len,
+            loc.no_fat_chain,
+            MAX_DIR_CLUSTERS_BUDGET,
+        )
+        .map_err(|err| match err {
+            ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+            other => ExtractError::Io(other.to_string()),
+        })?;
+
+        let sector = reader.sector_size().max(512);
+        let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
+        let sector_usize = usize::try_from(sector).unwrap_or(512);
+        let chunk_cap = STREAM_CHUNK_MAX_BYTES - (STREAM_CHUNK_MAX_BYTES % sector_usize);
+        let mut staging = AlignedBuffer::new(chunk_cap.max(sector_usize), align)
+            .map_err(ExtractError::Io)?;
+        let bpc_u64 = u64::from(session.bpb.bytes_per_cluster);
+
+        for cluster in clusters {
+            if bytes_written >= valid_len {
+                break;
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(ExtractError::Cancelled);
+            }
+            let Some(cluster_off) = session.bpb.cluster_to_byte_offset(cluster) else {
+                break;
+            };
+            let mut in_cluster = 0u64;
+            let cluster_take = (valid_len - bytes_written).min(bpc_u64);
+            while in_cluster < cluster_take {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(ExtractError::Cancelled);
+                }
+                let step = (cluster_take - in_cluster).min(chunk_cap as u64);
+                let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                let (w, bad) = write_phys_chunk_with_fallback(
+                    reader,
+                    cluster_off.saturating_add(in_cluster),
+                    step_usize,
+                    &mut staging,
+                    writer,
+                )?;
+                bytes_written += w;
+                bad_bytes += bad;
+                in_cluster += step;
+                on_bytes_written(bytes_written);
+            }
+        }
+    }
+
+    // Strictly zero-fill [valid_data_length..target_size] (and any short cluster tail).
+    if bytes_written < target_size {
+        bytes_written += write_zeros(writer, target_size - bytes_written)?;
+        on_bytes_written(bytes_written);
+    }
+
+    Ok(ExtractReport {
+        bytes_written,
+        bad_bytes,
+        fixup_degraded: false,
+    })
+}
+
+/// On-demand 3-point TRIM/all-zero probe for an exFAT entry, enforcing anti-reuse validation.
+pub fn probe_exfat_entry_trim_on_demand(
+    session: &ExfatScanSession,
+    reader: &mut dyn VolumeReader,
+    entry: &DeletedFileEntry,
+) -> Result<Option<bool>, ExtractError> {
+    let Some(loc) = session.locators.get(&entry.frn) else {
+        return Err(ExtractError::Parse("未找到 exFAT 目录项定位元数据".to_string()));
+    };
+    verify_exfat_slot_not_reused(reader, entry.frn, loc)?;
+    if loc.data_length == 0 || !session.bpb.is_valid_cluster(loc.first_cluster) {
+        return Ok(None);
+    }
+    let mut fat = ExfatFatCache::new();
+    let (clusters, _) = resolve_data_clusters(
+        &mut fat,
+        reader,
+        &session.bpb,
+        loc.first_cluster,
+        loc.data_length,
+        loc.no_fat_chain,
+        MAX_DIR_CLUSTERS_BUDGET,
+    )
+    .map_err(|err| match err {
+        ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        other => ExtractError::Io(other.to_string()),
+    })?;
+    Ok(Some(probe_exfat_clusters_trim(
+        reader,
+        &session.bpb,
+        &clusters,
+        loc.data_length,
+    )))
+}

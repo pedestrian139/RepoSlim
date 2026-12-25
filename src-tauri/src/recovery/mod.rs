@@ -1,10 +1,12 @@
 //! Pure cross-platform read-only data recovery core engine, Windows logical volume driver,
 //! safe streaming exporter, XSS-hardened previewer, and Tauri IPC command layer.
 
+pub mod exfat;
 pub mod export;
 pub mod export_policy;
 pub mod ntfs;
 pub mod reader;
+pub mod recycle_bin;
 pub mod win_volume;
 
 #[cfg(test)]
@@ -17,16 +19,20 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
+use exfat::bpb::EXFAT_OEM_ID;
+use exfat::scanner::{scan_exfat_volume_with_progress, ExfatScanSession};
 use export::{
     preflight_export_with_identities, run_export_with_reader, run_preview_with_reader,
     ExportFilesRequest, ExportFilesResult, ExportPreflightReport, ExportPreflightRequest,
-    RecoveryExportProgress, RecoveryOpPhase, RecoveryPreviewResponse,
+    RecoveryExportProgress, RecoveryOpPhase, RecoveryPreviewResponse, RecoverySessionBackend,
 };
 use export_policy::PreviewMode;
+use ntfs::bpb::NTFS_OEM_ID;
 use ntfs::scanner::{
-    scan_ntfs_volume_with_progress, NtfsScanOptions, NtfsScanSession, NtfsScanStats, RecoveryPage,
-    RecoveryQuery, ScanError,
+    scan_ntfs_volume_with_progress, DeletedFileEntry, ExtractError, ExtractReport, NtfsScanOptions,
+    NtfsScanSession, NtfsScanStats, RecoveryPage, RecoveryQuery, ScanError,
 };
+use reader::{read_exact_unaligned, VolumeReader};
 use win_volume::{
     inspect_path_volume_identity, list_recovery_volumes_impl, normalize_drive_letter_input,
     with_open_volume_for_io, with_open_volume_for_scan, RecoveryVolumeListResponse,
@@ -37,16 +43,116 @@ use crate::shredder::DiskMediaKind;
 pub const RECOVERY_SCAN_PROGRESS_EVENT: &str = "recovery-scan-progress";
 pub const RECOVERY_EXPORT_PROGRESS_EVENT: &str = "recovery-export-progress";
 
+/// Unified recovery session backend supporting both NTFS and exFAT volumes.
+pub enum RecoveryEngineSession {
+    Ntfs(NtfsScanSession),
+    Exfat(ExfatScanSession),
+}
+
+impl RecoveryEngineSession {
+    pub fn file_system_name(&self) -> &'static str {
+        match self {
+            Self::Ntfs(_) => "NTFS",
+            Self::Exfat(_) => "exFAT",
+        }
+    }
+
+    pub fn stats(&self) -> &NtfsScanStats {
+        match self {
+            Self::Ntfs(s) => &s.stats,
+            Self::Exfat(s) => &s.stats,
+        }
+    }
+
+    pub fn query_entries(&self, query: &RecoveryQuery) -> RecoveryPage {
+        match self {
+            Self::Ntfs(s) => s.query_entries(query),
+            Self::Exfat(s) => s.query_entries(query),
+        }
+    }
+
+    pub fn clone_minimal_for_frns(&self, frns: &[u64]) -> Self {
+        match self {
+            Self::Ntfs(s) => {
+                let set: std::collections::HashSet<u64> = frns.iter().copied().collect();
+                let entries = s
+                    .entries
+                    .iter()
+                    .filter(|e| set.contains(&e.frn))
+                    .cloned()
+                    .collect();
+                Self::Ntfs(NtfsScanSession {
+                    bpb: s.bpb.clone(),
+                    mft_runs: s.mft_runs.clone(),
+                    mft_real_size: s.mft_real_size,
+                    entries,
+                    stats: NtfsScanStats::default(),
+                })
+            }
+            Self::Exfat(s) => Self::Exfat(s.clone_minimal_for_frns(frns)),
+        }
+    }
+}
+
+impl RecoverySessionBackend for RecoveryEngineSession {
+    fn entries(&self) -> &[DeletedFileEntry] {
+        match self {
+            Self::Ntfs(s) => &s.entries,
+            Self::Exfat(s) => &s.entries,
+        }
+    }
+
+    fn extract_entry_with_options<W: std::io::Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError> {
+        match self {
+            Self::Ntfs(s) => s.extract_entry_with_options(
+                reader,
+                entry,
+                writer,
+                cancel_flag,
+                max_bytes,
+                on_bytes_written,
+            ),
+            Self::Exfat(s) => s.extract_entry_with_options(
+                reader,
+                entry,
+                writer,
+                cancel_flag,
+                max_bytes,
+                on_bytes_written,
+            ),
+        }
+    }
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError> {
+        match self {
+            Self::Ntfs(s) => s.probe_entry_trim(reader, entry),
+            Self::Exfat(s) => s.probe_entry_trim(reader, entry),
+        }
+    }
+}
+
 /// Compact active recovery session stored in managed state.
 ///
 /// Invariants:
-/// - Holds NO `$Bitmap` buffer (ephemeral bitmap is dropped inside `scan_ntfs_volume_with_progress`).
+/// - Holds NO `$Bitmap` / Allocation Bitmap buffer (ephemeral bitmap is dropped inside scanners).
 /// - Holds NO open OS volume handle (handles are strictly short-lived per operation).
 pub struct RecoverySession {
     pub source_drive: char,
     pub source_identity: VolumeIdentityInfo,
     pub media_kind: DiskMediaKind,
-    pub ntfs: NtfsScanSession,
+    pub engine: RecoveryEngineSession,
 }
 
 /// Global managed state enforcing single active scan/export operation at a time.
@@ -106,6 +212,7 @@ pub struct RecoveryScanProgress {
 pub struct RecoveryScanSummary {
     pub op_id: u64,
     pub drive_letter: String,
+    pub file_system: String,
     pub phase: RecoveryOpPhase,
     pub media_kind: DiskMediaKind,
     pub stats: NtfsScanStats,
@@ -197,40 +304,92 @@ pub async fn start_recovery_scan(
         let is_ssd = matches!(media_kind, DiskMediaKind::SsdNvme | DiskMediaKind::SsdSata);
         let probe_ssd_trim = request.probe_ssd_trim.unwrap_or(is_ssd);
 
+        let expect_ntfs = source_identity
+            .filesystem
+            .as_deref()
+            .is_none_or(|fs| fs.eq_ignore_ascii_case("NTFS"));
         let scan_cancel = Arc::clone(&cancel_flag);
         let prog_emitter = emitter.clone();
         let prog_drive = drive_label.clone();
 
-        let scan_res = with_open_volume_for_scan(drive_char, cancel_flag, |reader, live_bitmap| {
-            let opts = NtfsScanOptions {
-                external_bitmap: live_bitmap,
-                probe_ssd_trim,
-                ..Default::default()
-            };
-            scan_ntfs_volume_with_progress(reader, &opts, &scan_cancel, |update| {
-                let _ = prog_emitter.emit(
-                    RECOVERY_SCAN_PROGRESS_EVENT,
-                    RecoveryScanProgress {
-                        op_id,
-                        drive_letter: prog_drive.clone(),
-                        phase: RecoveryOpPhase::Running,
-                        total_records: update.total_records,
-                        scanned_records: update.scanned_records,
-                        deleted_files: update.deleted_files,
-                        skipped_bad_chunks: update.skipped_bad_chunks,
-                        message: None,
-                    },
-                );
-            })
-            .map_err(|err| match err {
-                ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
-                other => other.to_string(),
-            })
-        });
+        let scan_res = with_open_volume_for_scan(
+            drive_char,
+            cancel_flag,
+            expect_ntfs,
+            |reader, live_bitmap| {
+                let mut boot = [0u8; 512];
+                read_exact_unaligned(reader, 0, &mut boot).map_err(|err| match err {
+                    reader::ReadFault::Disconnected { message } => {
+                        format!("DISCONNECTED:{message}")
+                    }
+                    other => other.to_string(),
+                })?;
+
+                let oem = &boot[3..11];
+                if oem == NTFS_OEM_ID {
+                    let opts = NtfsScanOptions {
+                        external_bitmap: live_bitmap,
+                        probe_ssd_trim,
+                        ..Default::default()
+                    };
+                    scan_ntfs_volume_with_progress(reader, &opts, &scan_cancel, |update| {
+                        let _ = prog_emitter.emit(
+                            RECOVERY_SCAN_PROGRESS_EVENT,
+                            RecoveryScanProgress {
+                                op_id,
+                                drive_letter: prog_drive.clone(),
+                                phase: RecoveryOpPhase::Running,
+                                total_records: update.total_records,
+                                scanned_records: update.scanned_records,
+                                deleted_files: update.deleted_files,
+                                skipped_bad_chunks: update.skipped_bad_chunks,
+                                message: None,
+                            },
+                        );
+                    })
+                    .map(RecoveryEngineSession::Ntfs)
+                    .map_err(|err| match err {
+                        ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
+                        other => other.to_string(),
+                    })
+                } else if oem == EXFAT_OEM_ID {
+                    drop(live_bitmap);
+                    let opts = NtfsScanOptions {
+                        external_bitmap: None,
+                        probe_ssd_trim,
+                        ..Default::default()
+                    };
+                    scan_exfat_volume_with_progress(reader, &opts, &scan_cancel, |update| {
+                        let _ = prog_emitter.emit(
+                            RECOVERY_SCAN_PROGRESS_EVENT,
+                            RecoveryScanProgress {
+                                op_id,
+                                drive_letter: prog_drive.clone(),
+                                phase: RecoveryOpPhase::Running,
+                                total_records: update.total_records,
+                                scanned_records: update.scanned_records,
+                                deleted_files: update.deleted_files,
+                                skipped_bad_chunks: update.skipped_bad_chunks,
+                                message: None,
+                            },
+                        );
+                    })
+                    .map(RecoveryEngineSession::Exfat)
+                    .map_err(|err| match err {
+                        ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
+                        other => other.to_string(),
+                    })
+                } else {
+                    drop(live_bitmap);
+                    Err("当前支持 NTFS 与 exFAT 纯只读恢复引擎，该卷文件系统暂不支持".to_string())
+                }
+            },
+        );
 
         match scan_res {
-            Ok(ntfs_session) => {
-                let stats = ntfs_session.stats.clone();
+            Ok(engine_session) => {
+                let file_system = engine_session.file_system_name().to_string();
+                let stats = engine_session.stats().clone();
                 let phase = if stats.cancelled {
                     RecoveryOpPhase::Cancelled
                 } else {
@@ -247,7 +406,7 @@ pub async fn start_recovery_scan(
                         source_drive: drive_char,
                         source_identity,
                         media_kind,
-                        ntfs: ntfs_session,
+                        engine: engine_session,
                     });
                 }
 
@@ -269,6 +428,7 @@ pub async fn start_recovery_scan(
                 Ok(RecoveryScanSummary {
                     op_id,
                     drive_letter: drive_label,
+                    file_system,
                     phase,
                     media_kind,
                     stats,
@@ -343,7 +503,7 @@ pub fn query_recovery_entries(
             items: Vec::new(),
         });
     };
-    Ok(session.ntfs.query_entries(&query))
+    Ok(session.engine.query_entries(&query))
 }
 
 #[tauri::command]
@@ -360,22 +520,16 @@ pub async fn preview_recovery_file(
             return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
         };
         let Some(entry) = session
-            .ntfs
-            .entries
+            .engine
+            .entries()
             .iter()
             .find(|e| e.frn == request.frn)
             .cloned()
         else {
             return Err("未在当前扫描结果中找到指定文件记录".to_string());
         };
-        // Clone only the minimal BPB + MFT run descriptors (~KB), never the full entries list.
-        let mini = NtfsScanSession {
-            bpb: session.ntfs.bpb.clone(),
-            mft_runs: session.ntfs.mft_runs.clone(),
-            mft_real_size: session.ntfs.mft_real_size,
-            entries: Vec::new(),
-            stats: NtfsScanStats::default(),
-        };
+        // Clone only the minimal descriptors (~KB), never the full entries list.
+        let mini = session.engine.clone_minimal_for_frns(&[request.frn]);
         let is_ssd = matches!(
             session.media_kind,
             DiskMediaKind::SsdNvme | DiskMediaKind::SsdSata
@@ -420,21 +574,7 @@ pub async fn preflight_recovery_export(
         let Some(ref session) = *slot else {
             return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
         };
-        let selected_set: std::collections::HashSet<u64> = request.frns.iter().copied().collect();
-        let selected_entries = session
-            .ntfs
-            .entries
-            .iter()
-            .filter(|e| selected_set.contains(&e.frn))
-            .cloned()
-            .collect();
-        let mini = NtfsScanSession {
-            bpb: session.ntfs.bpb.clone(),
-            mft_runs: session.ntfs.mft_runs.clone(),
-            mft_real_size: session.ntfs.mft_real_size,
-            entries: selected_entries,
-            stats: NtfsScanStats::default(),
-        };
+        let mini = session.engine.clone_minimal_for_frns(&request.frns);
         (session.source_identity.clone(), mini)
     };
 
@@ -488,21 +628,7 @@ pub async fn export_recovery_files(
             state.running.store(false, Ordering::SeqCst);
             return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
         };
-        let selected_set: std::collections::HashSet<u64> = request.frns.iter().copied().collect();
-        let selected_entries = session
-            .ntfs
-            .entries
-            .iter()
-            .filter(|e| selected_set.contains(&e.frn))
-            .cloned()
-            .collect();
-        let mini = NtfsScanSession {
-            bpb: session.ntfs.bpb.clone(),
-            mft_runs: session.ntfs.mft_runs.clone(),
-            mft_real_size: session.ntfs.mft_real_size,
-            entries: selected_entries,
-            stats: NtfsScanStats::default(),
-        };
+        let mini = session.engine.clone_minimal_for_frns(&request.frns);
         (session.source_drive, session.source_identity.clone(), mini)
     };
 
