@@ -218,6 +218,8 @@ pub struct RecoveryQuery {
     pub hide_recycle_metadata: bool,
     pub hide_suspected_trimmed: bool,
     pub orphaned_only: bool,
+    #[serde(default)]
+    pub recycle_bin_only: bool,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub sort_by: RecoverySortField,
@@ -236,6 +238,7 @@ impl Default for RecoveryQuery {
             hide_recycle_metadata: true,
             hide_suspected_trimmed: false,
             orphaned_only: false,
+            recycle_bin_only: false,
             min_size: None,
             max_size: None,
             sort_by: RecoverySortField::Modified,
@@ -1030,6 +1033,9 @@ impl NtfsScanSession {
                     return false;
                 }
                 if query.orphaned_only && !e.orphaned {
+                    return false;
+                }
+                if query.recycle_bin_only && !e.from_recycle_bin {
                     return false;
                 }
                 if let Some(min_sz) = query.min_size {

@@ -9,6 +9,7 @@ import {
   type ToastInput,
   type ToastItem,
 } from './components/DynamicIslandToast';
+import { DataRecoveryView } from './components/DataRecoveryView';
 import { DiskSmartView } from './components/DiskSmartView';
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
@@ -68,6 +69,7 @@ export default function App() {
   const [memoryMounted, setMemoryMounted] = useState(false);
   const [migratorMounted, setMigratorMounted] = useState(false);
   const [diskSmartMounted, setDiskSmartMounted] = useState(false);
+  const [recoveryMounted, setRecoveryMounted] = useState(false);
   const [shredderMounted, setShredderMounted] = useState(false);
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
@@ -269,13 +271,15 @@ export default function App() {
       setShredderMounted(true);
     } else if (
       !isWindows &&
-      (view === 'migrator' || view === 'memory' || view === 'diskSmart')
+      (view === 'migrator' || view === 'memory' || view === 'diskSmart' || view === 'recovery')
     ) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
     } else if (isWindows && view === 'diskSmart' && !diskSmartMounted) {
       setDiskSmartMounted(true);
+    } else if (isWindows && view === 'recovery' && !recoveryMounted) {
+      setRecoveryMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
@@ -285,6 +289,7 @@ export default function App() {
     duplicatesMounted,
     migratorMounted,
     diskSmartMounted,
+    recoveryMounted,
     memoryMounted,
     shredderMounted,
   ]);
@@ -402,6 +407,7 @@ export default function App() {
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
         showDiskSmart={isWindows}
+        showDataRecovery={isWindows}
         onNavigate={setView}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -439,6 +445,11 @@ export default function App() {
           {isWindows && diskSmartMounted && (
             <div className="h-full" hidden={view !== 'diskSmart'}>
               <DiskSmartView active={view === 'diskSmart'} os={os} onNotify={notify} />
+            </div>
+          )}
+          {isWindows && recoveryMounted && (
+            <div className="h-full" hidden={view !== 'recovery'}>
+              <DataRecoveryView active={view === 'recovery'} os={os} onNotify={notify} />
             </div>
           )}
           {isWindows && memoryMounted && (

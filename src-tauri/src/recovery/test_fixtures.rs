@@ -803,6 +803,14 @@ fn recycle_bin_v1_v2_file_and_dir_restoration_and_cycles() {
     assert_eq!(session.stats.recycle_restored_dirs, 1);
     assert_eq!(session.stats.recycle_restored_files, 2);
 
+    // Confirm recycle_bin_only backend filter returns strictly restored Recycle Bin entries.
+    let rb_page = session.query_entries(&RecoveryQuery {
+        recycle_bin_only: true,
+        ..Default::default()
+    });
+    assert_eq!(rb_page.total_matched, 2);
+    assert!(rb_page.items.iter().all(|e| e.from_recycle_bin));
+
     // Confirm classify helper handles case-insensitive prefixes.
     assert_eq!(classify_recycle_name("$iABC.txt"), Some((RecycleEntryKind::Index, "abc.txt".into())));
     assert_eq!(classify_recycle_name("$rDIR"), Some((RecycleEntryKind::Payload, "dir".into())));

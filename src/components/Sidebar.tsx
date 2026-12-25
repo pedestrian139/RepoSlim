@@ -7,6 +7,7 @@ import {
   Files,
   FolderSync,
   HardDrive,
+  RotateCcw,
   ScrollText,
   Settings,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ export type ViewKey =
   | 'duplicates'
   | 'migrator'
   | 'diskSmart'
+  | 'recovery'
   | 'memory'
   | 'shredder'
   | 'logs'
@@ -31,6 +33,7 @@ type Props = {
   showMemoryRelease: boolean;
   showMigrator: boolean;
   showDiskSmart: boolean;
+  showDataRecovery: boolean;
   onNavigate: (view: ViewKey) => void;
 };
 
@@ -52,6 +55,7 @@ export function Sidebar({
   showMemoryRelease,
   showMigrator,
   showDiskSmart,
+  showDataRecovery,
   onNavigate,
 }: Props) {
   const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
@@ -78,6 +82,7 @@ export function Sidebar({
     { key: 'duplicates' as const, label: '重复文件', Icon: Files },
     ...(showMigrator ? [{ key: 'migrator' as const, label: '软件搬家', Icon: FolderSync }] : []),
     ...(showDiskSmart ? [{ key: 'diskSmart' as const, label: '硬盘体检', Icon: Activity }] : []),
+    ...(showDataRecovery ? [{ key: 'recovery' as const, label: '数据恢复', Icon: RotateCcw }] : []),
     ...(showMemoryRelease ? [{ key: 'memory' as const, label: '内存释放', Icon: Cpu }] : []),
     { key: 'shredder' as const, label: '文件粉碎', Icon: Eraser },
     { key: 'logs' as const, label: '清理日志', Icon: ScrollText },

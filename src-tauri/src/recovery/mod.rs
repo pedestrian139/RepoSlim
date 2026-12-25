@@ -406,29 +406,56 @@ pub async fn preview_recovery_file(
 }
 
 #[tauri::command]
-pub fn preflight_recovery_export(
+pub async fn preflight_recovery_export(
     request: ExportPreflightRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, RecoveryState>,
 ) -> Result<ExportPreflightReport, String> {
     let (app_data_dir, exe_dir) = resolve_app_dirs(&app);
-    let target_vol = inspect_path_volume_identity(Path::new(request.target_dir.trim()));
-    let slot = state
-        .session
-        .lock()
-        .map_err(|_| "恢复会话状态锁异常".to_string())?;
-    let Some(ref session) = *slot else {
-        return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
+    let (source_identity, mini_session) = {
+        let slot = state
+            .session
+            .lock()
+            .map_err(|_| "恢复会话状态锁异常".to_string())?;
+        let Some(ref session) = *slot else {
+            return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
+        };
+        let selected_set: std::collections::HashSet<u64> = request.frns.iter().copied().collect();
+        let selected_entries = session
+            .ntfs
+            .entries
+            .iter()
+            .filter(|e| selected_set.contains(&e.frn))
+            .cloned()
+            .collect();
+        let mini = NtfsScanSession {
+            bpb: session.ntfs.bpb.clone(),
+            mft_runs: session.ntfs.mft_runs.clone(),
+            mft_real_size: session.ntfs.mft_real_size,
+            entries: selected_entries,
+            stats: NtfsScanStats::default(),
+        };
+        (session.source_identity.clone(), mini)
     };
-    Ok(preflight_export_with_identities(
-        &session.ntfs,
-        &session.source_identity,
-        &target_vol,
-        &request.target_dir,
-        &request.frns,
-        app_data_dir.as_deref(),
-        exe_dir.as_deref(),
-    ))
+
+    let join_res = tauri::async_runtime::spawn_blocking(move || {
+        let target_vol = inspect_path_volume_identity(Path::new(request.target_dir.trim()));
+        preflight_export_with_identities(
+            &mini_session,
+            &source_identity,
+            &target_vol,
+            &request.target_dir,
+            &request.frns,
+            app_data_dir.as_deref(),
+            exe_dir.as_deref(),
+        )
+    })
+    .await;
+
+    match join_res {
+        Ok(report) => Ok(report),
+        Err(join_err) => Err(format!("导出预检任务异常终止：{join_err}")),
+    }
 }
 
 #[tauri::command]

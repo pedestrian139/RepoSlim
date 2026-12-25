@@ -24,6 +24,23 @@ import type {
 } from '../types/contract';
 import type { SurfaceScanProgress, SurfaceScanRequest } from './diskSurfaceScan';
 import {
+  RECOVERY_EXPORT_PROGRESS_EVENT,
+  RECOVERY_SCAN_PROGRESS_EVENT,
+  type ExportFilesRequest,
+  type ExportFilesResult,
+  type ExportPreflightReport,
+  type ExportPreflightRequest,
+  type PreviewRecoveryFileRequest,
+  type RecoveryExportProgress,
+  type RecoveryPage,
+  type RecoveryPreviewResponse,
+  type RecoveryQuery,
+  type RecoveryScanProgress,
+  type RecoveryScanSummary,
+  type RecoveryVolumeListResponse,
+  type StartRecoveryScanRequest,
+} from './recovery';
+import {
   SHREDDER_PROGRESS_EVENT,
   type FreeSpaceWipePreflightResult,
   type FreeSpaceWipeReport,
@@ -1209,3 +1226,60 @@ export const cleanupWipeLeftovers = () =>
 
 export const onShredderProgress = (handler: (progress: ShredderProgressEvent) => void) =>
   tauriListen<ShredderProgressEvent>(SHREDDER_PROGRESS_EVENT, handler);
+
+// ---------------------------------------------------------------------------
+// Pure Read-Only Data Recovery (NTFS Batch 3) IPC Wrappers
+// ---------------------------------------------------------------------------
+
+export const listRecoveryVolumes = () =>
+  tauriOr<RecoveryVolumeListResponse>(
+    { volumes: [], isElevated: false, platformSupported: false },
+    'list_recovery_volumes',
+  );
+
+export const startRecoveryScan = (request: StartRecoveryScanRequest) =>
+  tauriStrict<RecoveryScanSummary>(
+    '当前为浏览器预览模式，无法扫描本地逻辑卷',
+    'start_recovery_scan',
+    { request },
+  );
+
+export const cancelRecoveryScan = () =>
+  tauriOr<void>(undefined, 'cancel_recovery_scan');
+
+export const clearRecoverySession = () =>
+  tauriOr<void>(undefined, 'clear_recovery_session');
+
+export const queryRecoveryEntries = (query: RecoveryQuery) =>
+  tauriOr<RecoveryPage>(
+    { totalMatched: 0, offset: query.offset, limit: query.limit, items: [] },
+    'query_recovery_entries',
+    { query },
+  );
+
+export const previewRecoveryFile = (request: PreviewRecoveryFileRequest) =>
+  tauriStrict<RecoveryPreviewResponse>(
+    '当前为浏览器预览模式，无法预览待恢复文件',
+    'preview_recovery_file',
+    { request },
+  );
+
+export const preflightRecoveryExport = (request: ExportPreflightRequest) =>
+  tauriStrict<ExportPreflightReport>(
+    '当前为浏览器预览模式，无法执行导出预检',
+    'preflight_recovery_export',
+    { request },
+  );
+
+export const exportRecoveryFiles = (request: ExportFilesRequest) =>
+  tauriStrict<ExportFilesResult>(
+    '当前为浏览器预览模式，无法执行文件导出',
+    'export_recovery_files',
+    { request },
+  );
+
+export const onRecoveryScanProgress = (handler: (progress: RecoveryScanProgress) => void) =>
+  tauriListen<RecoveryScanProgress>(RECOVERY_SCAN_PROGRESS_EVENT, handler);
+
+export const onRecoveryExportProgress = (handler: (progress: RecoveryExportProgress) => void) =>
+  tauriListen<RecoveryExportProgress>(RECOVERY_EXPORT_PROGRESS_EVENT, handler);
