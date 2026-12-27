@@ -10,6 +10,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::carving::scanner::{
+    extract_carved_file_to_writer_with_options, probe_carved_entry_trim_on_demand,
+    CarvingScanSession,
+};
 use super::exfat::scanner::{
     extract_exfat_file_to_writer_with_options, probe_exfat_entry_trim_on_demand, ExfatScanSession,
 };
@@ -19,12 +23,15 @@ use super::export_policy::{
     PreviewMode, PreviewPayload, MAX_EXPORT_SEGMENT_UTF16_UNITS, MAX_HEX_PREVIEW_BYTES,
     MAX_IMAGE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
 };
+use super::fat32::scanner::{
+    extract_fat32_file_to_writer_with_options, probe_fat32_entry_trim_on_demand, Fat32ScanSession,
+};
 use super::ntfs::scanner::{
     extract_file_to_writer_with_options, probe_entry_trim_on_demand, DeletedFileEntry,
     ExtractError, ExtractReport, NtfsScanSession,
 };
 
-/// Unified read-only backend trait implemented by NTFS, exFAT, and `RecoveryEngineSession`.
+/// Unified read-only backend trait implemented by NTFS, exFAT, FAT32, and `RecoveryEngineSession`.
 pub trait RecoverySessionBackend {
     fn entries(&self) -> &[DeletedFileEntry];
 
@@ -110,6 +117,74 @@ impl RecoverySessionBackend for ExfatScanSession {
         entry: &DeletedFileEntry,
     ) -> Result<Option<bool>, ExtractError> {
         probe_exfat_entry_trim_on_demand(self, reader, entry)
+    }
+}
+
+impl RecoverySessionBackend for Fat32ScanSession {
+    fn entries(&self) -> &[DeletedFileEntry] {
+        &self.entries
+    }
+
+    fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError> {
+        extract_fat32_file_to_writer_with_options(
+            self,
+            reader,
+            entry,
+            writer,
+            cancel_flag,
+            max_bytes,
+            on_bytes_written,
+        )
+    }
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError> {
+        probe_fat32_entry_trim_on_demand(self, reader, entry)
+    }
+}
+
+impl RecoverySessionBackend for CarvingScanSession {
+    fn entries(&self) -> &[DeletedFileEntry] {
+        &self.entries
+    }
+
+    fn extract_entry_with_options<W: Write, F: FnMut(u64)>(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+        writer: &mut W,
+        cancel_flag: &AtomicBool,
+        max_bytes: Option<u64>,
+        on_bytes_written: F,
+    ) -> Result<ExtractReport, ExtractError> {
+        extract_carved_file_to_writer_with_options(
+            self,
+            reader,
+            entry,
+            writer,
+            cancel_flag,
+            max_bytes,
+            on_bytes_written,
+        )
+    }
+
+    fn probe_entry_trim(
+        &self,
+        reader: &mut dyn VolumeReader,
+        entry: &DeletedFileEntry,
+    ) -> Result<Option<bool>, ExtractError> {
+        probe_carved_entry_trim_on_demand(self, reader, entry)
     }
 }
 use super::reader::VolumeReader;
@@ -338,12 +413,46 @@ fn any_key_is_same_or_descendant(cand_keys: &[String], anc_keys: &[String]) -> b
         .any(|c| anc_keys.iter().any(|a| key_is_same_or_descendant(c, a)))
 }
 
+fn path_keys_resolving_ancestors(path: &Path) -> Vec<String> {
+    let mut keys = path_keys_with_canonical(path);
+    if !path.exists() {
+        let mut ancestor = path.to_path_buf();
+        let mut suffix_parts = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
+                break;
+            };
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            if parent == ancestor {
+                break;
+            }
+            suffix_parts.push(name.to_os_string());
+            ancestor = parent.to_path_buf();
+        }
+        if ancestor.exists() && !suffix_parts.is_empty() {
+            if let Ok(mut resolved) = fs::canonicalize(&ancestor) {
+                for part in suffix_parts.into_iter().rev() {
+                    resolved.push(part);
+                }
+                let key = normalize_slashes_for_compare(&to_fs_path(&resolved).to_string_lossy());
+                if !key.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    keys
+}
+
 /// Validates the export destination directory against system blacklists, device namespaces,
-/// reparse ancestors, bare roots, and RepoSlim self directories.
-pub fn validate_export_target_dir(
+/// reparse ancestors, bare roots, RepoSlim self directories, and an optional offline source image.
+pub fn validate_export_target_dir_with_source(
     raw_target: &str,
     app_data_dir: Option<&Path>,
     exe_dir: Option<&Path>,
+    source_image_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
@@ -372,7 +481,13 @@ pub fn validate_export_target_dir(
         return Err("导出目录位于系统受保护目录内，请改选其他目录".to_string());
     }
 
-    let cand_keys = path_keys_with_canonical(Path::new(&stripped));
+    let cand_keys = path_keys_resolving_ancestors(Path::new(&stripped));
+    if let Some(src_img) = source_image_path.filter(|p| !p.as_os_str().is_empty()) {
+        let img_keys = path_keys_resolving_ancestors(src_img);
+        if any_key_is_same_or_descendant(&cand_keys, &img_keys) {
+            return Err("禁止将导出目标指向离线镜像文件自身，请改选其他目录".to_string());
+        }
+    }
     if let Some(ad) = app_data_dir.filter(|p| !p.as_os_str().is_empty()) {
         let ad_keys = path_keys_with_canonical(ad);
         if any_key_is_same_or_descendant(&cand_keys, &ad_keys) {
@@ -410,6 +525,16 @@ pub fn validate_export_target_dir(
     Ok(target_path)
 }
 
+/// Validates the export destination directory against system blacklists, device namespaces,
+/// reparse ancestors, bare roots, and RepoSlim self directories.
+pub fn validate_export_target_dir(
+    raw_target: &str,
+    app_data_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    validate_export_target_dir_with_source(raw_target, app_data_dir, exe_dir, None)
+}
+
 fn select_entries_by_frn<'a, S: RecoverySessionBackend>(
     session: &'a S,
     frns: &[u64],
@@ -432,9 +557,11 @@ fn select_entries_by_frn<'a, S: RecoverySessionBackend>(
     selected
 }
 
-/// Evaluates export safety (target directory, Volume GUID same-volume risk, FAT32 4 GiB limit,
-/// and free-space reserve including sparse logical sizes) without touching disk contents.
-pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
+/// Evaluates export safety with optional offline `source_image_path` awareness.
+/// For offline images, exporting into a new subdirectory on the same host disk never triggers
+/// a false `is_same_volume` warning, while targeting the image file itself is hard-blocked.
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_export_with_source<S: RecoverySessionBackend>(
     session: &S,
     source_vol: &VolumeIdentityInfo,
     target_vol: &VolumeIdentityInfo,
@@ -442,12 +569,15 @@ pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
     frns: &[u64],
     app_data_dir: Option<&Path>,
     exe_dir: Option<&Path>,
+    source_image_path: Option<&Path>,
 ) -> ExportPreflightReport {
     let mut blocking_reasons = Vec::new();
     let mut warnings = Vec::new();
     let mut fat32_oversized_items = Vec::new();
 
-    if let Err(msg) = validate_export_target_dir(target_dir, app_data_dir, exe_dir) {
+    if let Err(msg) =
+        validate_export_target_dir_with_source(target_dir, app_data_dir, exe_dir, source_image_path)
+    {
         blocking_reasons.push(msg);
     }
 
@@ -503,7 +633,7 @@ pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
     }
     if has_uncertain_frag {
         warnings.push(
-            "所选 exFAT 文件中包含多簇 FAT 链已清零的条目，已按首簇连续区间估算导出（碎片不确定）"
+            "所选文件中包含 FAT 链已清零或高 16 位簇号可能丢失的条目，已按首簇连续区间尽力估算导出（碎片不确定）"
                 .to_string(),
         );
     }
@@ -519,7 +649,13 @@ pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
         }
     }
 
-    let is_same_volume = is_same_volume_identity(source_vol, target_vol);
+    // Offline image files are read-only containers; exporting to a new folder on the same host
+    // disk does not overwrite deleted data inside the image.
+    let is_same_volume = if source_image_path.is_some() {
+        false
+    } else {
+        is_same_volume_identity(source_vol, target_vol)
+    };
     let same_volume_warning = if is_same_volume {
         if all_resident {
             Some(
@@ -552,6 +688,29 @@ pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
         blocking_reasons,
         warnings,
     }
+}
+
+/// Evaluates export safety (target directory, Volume GUID same-volume risk, FAT32 4 GiB limit,
+/// and free-space reserve including sparse logical sizes) without touching disk contents.
+pub fn preflight_export_with_identities<S: RecoverySessionBackend>(
+    session: &S,
+    source_vol: &VolumeIdentityInfo,
+    target_vol: &VolumeIdentityInfo,
+    target_dir: &str,
+    frns: &[u64],
+    app_data_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> ExportPreflightReport {
+    preflight_export_with_source(
+        session,
+        source_vol,
+        target_vol,
+        target_dir,
+        frns,
+        app_data_dir,
+        exe_dir,
+        None,
+    )
 }
 
 fn append_collision_suffix(file_name: &str, idx: usize) -> String {
@@ -726,11 +885,9 @@ fn flush_with_transient_retry<W: Write>(
     }
 }
 
-/// Executes a batch streaming export using the supplied `VolumeReader`.
-/// Enforces preflight checks, explicit `allow_same_volume`, `create_new` collision handling,
-/// per-item error isolation, bad-sector partial retention, and throttled progress callbacks.
+/// Executes a batch streaming export with optional offline `source_image_path` protection.
 #[allow(clippy::too_many_arguments)]
-pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExportProgress)>(
+pub fn run_export_with_source<S: RecoverySessionBackend, F: FnMut(RecoveryExportProgress)>(
     session: &S,
     reader: &mut dyn VolumeReader,
     source_vol: &VolumeIdentityInfo,
@@ -740,9 +897,10 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
     cancel_flag: &AtomicBool,
     app_data_dir: Option<&Path>,
     exe_dir: Option<&Path>,
+    source_image_path: Option<&Path>,
     mut on_progress: F,
 ) -> ExportFilesResult {
-    let preflight = preflight_export_with_identities(
+    let preflight = preflight_export_with_source(
         session,
         source_vol,
         target_vol,
@@ -750,6 +908,7 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
         &req.frns,
         app_data_dir,
         exe_dir,
+        source_image_path,
     );
 
     if !preflight.can_proceed {
@@ -812,7 +971,12 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
         };
     }
 
-    let target_root = match validate_export_target_dir(&req.target_dir, app_data_dir, exe_dir) {
+    let target_root = match validate_export_target_dir_with_source(
+        &req.target_dir,
+        app_data_dir,
+        exe_dir,
+        source_image_path,
+    ) {
         Ok(p) => p,
         Err(reason) => {
             return ExportFilesResult {
@@ -832,6 +996,7 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
         }
     };
 
+    let source_img_keys = source_image_path.map(path_keys_resolving_ancestors);
     let selected = select_entries_by_frn(session, &req.frns);
     let total_files = selected.len();
     let total_bytes = preflight.total_logical_bytes;
@@ -877,6 +1042,20 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
                 continue;
             }
         };
+
+        if let Some(ref img_keys) = source_img_keys {
+            let dest_keys = path_keys_resolving_ancestors(&dest_path);
+            if any_key_is_same_or_descendant(&dest_keys, img_keys) {
+                drop(file);
+                let _ = fs::remove_file(to_fs_path(&dest_path));
+                failed_items.push(ExportItemFailure {
+                    frn: entry.frn,
+                    name: entry.name.clone(),
+                    reason: "导出目标与离线源镜像文件冲突，已拦截".to_string(),
+                });
+                continue;
+            }
+        }
 
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         let base_written = total_bytes_written;
@@ -998,6 +1177,37 @@ pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExport
     });
 
     final_result
+}
+
+/// Executes a batch streaming export using the supplied `VolumeReader`.
+/// Enforces preflight checks, explicit `allow_same_volume`, `create_new` collision handling,
+/// per-item error isolation, bad-sector partial retention, and throttled progress callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_export_with_reader<S: RecoverySessionBackend, F: FnMut(RecoveryExportProgress)>(
+    session: &S,
+    reader: &mut dyn VolumeReader,
+    source_vol: &VolumeIdentityInfo,
+    target_vol: &VolumeIdentityInfo,
+    req: &ExportFilesRequest,
+    op_id: u64,
+    cancel_flag: &AtomicBool,
+    app_data_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    on_progress: F,
+) -> ExportFilesResult {
+    run_export_with_source(
+        session,
+        reader,
+        source_vol,
+        target_vol,
+        req,
+        op_id,
+        cancel_flag,
+        app_data_dir,
+        exe_dir,
+        None,
+        on_progress,
+    )
 }
 
 /// Strictly bounded whitelist preview reader.

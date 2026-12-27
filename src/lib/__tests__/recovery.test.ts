@@ -5,16 +5,23 @@ import { DataRecoveryView } from '../../components/DataRecoveryView';
 import {
   RECOVERY_CATEGORIES,
   base64ToUint8Array,
+  buildImagePartitionHints,
   buildRecoveryQuery,
   buildVolumeHints,
   calcScanProgressPercent,
   canConfirmRecoveryExport,
   formatHexDump,
+  formatImageFormatLabel,
   formatRecoveryTimestamp,
   getDataEncodingMeta,
   getFileHealthMeta,
+  isDeepScanAvailable,
+  resolveEffectiveImageScanMode,
+  resolveEffectiveScanMode,
+  shouldMarkWorkerConnectedAfterOp,
   summarizeExportPreflight,
   type ExportPreflightReport,
+  type RecoveryImageInfo,
   type RecoveryPage,
   type RecoveryVolumeInfo,
   type RecoveryVolumeListResponse,
@@ -66,9 +73,45 @@ const sampleFat32Usb: RecoveryVolumeInfo = {
   isSystemDrive: false,
   dirtyBit: 'clean',
   dirtyNote: null,
-  supported: false,
-  unsupportedReason: '当前支持 NTFS 与 exFAT 纯只读恢复引擎，FAT32 将在后续版本开放',
+  supported: true,
+  unsupportedReason: null,
   volumeGuid: '\\\\?\\Volume{CCCC}\\',
+};
+
+const sampleRefsVolume: RecoveryVolumeInfo = {
+  driveLetter: 'G:',
+  volumeRoot: 'G:\\',
+  label: 'REFS_DATA',
+  filesystem: 'ReFS',
+  totalBytes: 128 * 1024 * 1024 * 1024,
+  freeBytes: 64 * 1024 * 1024 * 1024,
+  mediaKind: 'hdd',
+  isRemovable: false,
+  isSystemDrive: false,
+  dirtyBit: 'clean',
+  dirtyNote: null,
+  supported: false,
+  deepScanSupported: false,
+  unsupportedReason: '当前支持 NTFS、exFAT 与 FAT32 纯只读恢复引擎，暂不支持 ReFS',
+  volumeGuid: '\\\\?\\Volume{DDDD}\\',
+};
+
+const sampleRawUsb: RecoveryVolumeInfo = {
+  driveLetter: 'H:',
+  volumeRoot: 'H:\\',
+  label: null,
+  filesystem: null,
+  totalBytes: 32 * 1024 * 1024 * 1024,
+  freeBytes: 0,
+  mediaKind: 'unknown',
+  isRemovable: true,
+  isSystemDrive: false,
+  dirtyBit: 'unknown',
+  dirtyNote: null,
+  supported: false,
+  deepScanSupported: true,
+  unsupportedReason: '无法识别文件系统类型（可能为 RAW 或未解锁 BitLocker）',
+  volumeGuid: '\\\\?\\Volume{EEEE}\\',
 };
 
 describe('recovery pure helpers', () => {
@@ -100,7 +143,30 @@ describe('recovery pure helpers', () => {
     );
 
     const fatHints = buildVolumeHints(sampleFat32Usb);
-    expect(fatHints.some((h) => h.title.includes('暂未开放') && h.message.includes('FAT32'))).toBe(true);
+    expect(fatHints.some((h) => h.title.includes('暂未开放'))).toBe(false);
+
+    const fatSsdHints = buildVolumeHints({ ...sampleFat32Usb, mediaKind: 'ssd_sata' });
+    expect(fatSsdHints.some((h) => h.title.includes('SSD TRIM') && h.message.includes('FAT32'))).toBe(
+      true,
+    );
+
+    const refsHints = buildVolumeHints(sampleRefsVolume);
+    expect(refsHints.some((h) => h.title.includes('暂未开放') && h.message.includes('ReFS'))).toBe(
+      true,
+    );
+
+    expect(isDeepScanAvailable(sampleRawUsb)).toBe(true);
+    expect(resolveEffectiveScanMode(sampleRawUsb, 'quick')).toBe('deep');
+    expect(resolveEffectiveScanMode(sampleNtfsSsd, 'quick')).toBe('quick');
+    expect(resolveEffectiveScanMode(sampleNtfsSsd, 'deep')).toBe('deep');
+    const rawHints = buildVolumeHints(sampleRawUsb, 'quick');
+    expect(rawHints.some((h) => h.title.includes('RAW') && h.message.includes('深度签名扫描'))).toBe(
+      true,
+    );
+    const deepHints = buildVolumeHints(sampleNtfsSsd, 'deep');
+    expect(
+      deepHints.some((h) => h.title.includes('深度签名扫描') && h.message.includes('无原文件名')),
+    ).toBe(true);
   });
 
   it('distinguishes same-volume resident vs non-resident risk and enforces export gates', () => {
@@ -196,7 +262,7 @@ describe('recovery pure helpers', () => {
 describe('DataRecoveryView rendering & XSS hygiene', () => {
   it('shows clear Chinese elevation banner and renders volumes and entries safely', () => {
     const volumeList: RecoveryVolumeListResponse = {
-      volumes: [sampleNtfsSsd, sampleExfatUsb],
+      volumes: [sampleNtfsSsd, sampleExfatUsb, sampleFat32Usb],
       isElevated: false,
       platformSupported: true,
       workerConnected: false,
@@ -271,6 +337,9 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
     expect(html).toContain('驻留');
     expect(html).toContain('完好');
     expect(html).toContain('NTFS 压缩（自动解压）');
+    expect(html).toContain('FAT32');
+    expect(html).toContain('快速扫描');
+    expect(html).toContain('深度签名扫描');
     expect(html).toContain('连续估算 / 碎片不确定');
     expect(html).not.toContain('<iframe');
     expect(html).not.toContain('<object');
@@ -298,7 +367,27 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
     expect(html).not.toContain('首次扫描将请求一次 UAC 只读授权');
   });
 
-  it('renders graceful unsupported state on macOS', () => {
+  it('unlocks deep scan for RAW volumes without disabling the scan button', () => {
+    const volumeList: RecoveryVolumeListResponse = {
+      volumes: [sampleRawUsb],
+      isElevated: false,
+      platformSupported: true,
+      workerConnected: false,
+    };
+    const html = renderToStaticMarkup(
+      createElement(DataRecoveryView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialVolumeList: volumeList,
+      }),
+    );
+    expect(html).toContain('RAW');
+    expect(html).toContain('深度签名扫描');
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>[^<]*<svg[\s\S]{0,400}开始只读扫描/);
+  });
+
+  it('renders offline disk image workspace on macOS without locking out the page', () => {
     const html = renderToStaticMarkup(
       createElement(DataRecoveryView, {
         active: true,
@@ -306,6 +395,95 @@ describe('DataRecoveryView rendering & XSS hygiene', () => {
         onNotify: () => {},
       }),
     );
-    expect(html).toContain('当前平台暂不支持');
+    expect(html).not.toContain('当前平台暂不支持');
+    expect(html).not.toContain('首次扫描将请求一次 UAC 只读授权');
+    expect(html).toContain('离线磁盘镜像');
+    expect(html).toContain('.img / .vhd / .vhdx');
+    expect(html).toContain('选择镜像文件');
+    expect(html).toContain('本地裸逻辑卷扫描仅支持 Windows');
+  });
+
+  it('prevents workerConnected false alarm for offline disk images', () => {
+    const disconnectedList: RecoveryVolumeListResponse = {
+      volumes: [sampleNtfsSsd],
+      isElevated: false,
+      platformSupported: true,
+      workerConnected: false,
+    };
+    expect(shouldMarkWorkerConnectedAfterOp('disk_image', disconnectedList)).toBe(false);
+    expect(shouldMarkWorkerConnectedAfterOp('live_volume', disconnectedList)).toBe(true);
+    expect(
+      shouldMarkWorkerConnectedAfterOp('live_volume', { ...disconnectedList, isElevated: true }),
+    ).toBe(false);
+    expect(
+      shouldMarkWorkerConnectedAfterOp('live_volume', {
+        ...disconnectedList,
+        workerConnected: true,
+      }),
+    ).toBe(false);
+  });
+
+  it('renders offline image partitions and auto-switches RAW partitions to deep scan', () => {
+    const sampleImage: RecoveryImageInfo = {
+      imagePath: '/tmp/backup.vhdx',
+      format: 'vhdx',
+      fileSizeBytes: 64 * 1024 * 1024,
+      virtualDiskSize: 256 * 1024 * 1024,
+      sectorSize: 512,
+      partitions: [
+        {
+          index: 0,
+          startOffset: 1024 * 1024,
+          length: 128 * 1024 * 1024,
+          filesystem: 'NTFS',
+          label: 'Data',
+          partitionScheme: 'GPT',
+          quickScanSupported: true,
+          deepScanSupported: true,
+        },
+        {
+          index: 1,
+          startOffset: 129 * 1024 * 1024,
+          length: 64 * 1024 * 1024,
+          filesystem: 'RAW',
+          label: 'Unformatted',
+          partitionScheme: 'GPT',
+          quickScanSupported: false,
+          deepScanSupported: true,
+        },
+      ],
+    };
+
+    expect(formatImageFormatLabel('vhdx')).toBe('VHDX');
+    expect(formatImageFormatLabel('vhd')).toBe('VHD');
+    expect(formatImageFormatLabel('raw')).toBe('RAW / IMG');
+    expect(resolveEffectiveImageScanMode(sampleImage.partitions[0], 'quick')).toBe('quick');
+    expect(resolveEffectiveImageScanMode(sampleImage.partitions[1], 'quick')).toBe('deep');
+    expect(
+      buildImagePartitionHints(sampleImage, sampleImage.partitions[1], 'quick').some((h) =>
+        h.title.includes('RAW'),
+      ),
+    ).toBe(true);
+
+    const html = renderToStaticMarkup(
+      createElement(DataRecoveryView, {
+        active: true,
+        os: 'windows',
+        onNotify: () => {},
+        initialSourceKind: 'disk_image',
+        initialImageInfo: sampleImage,
+      }),
+    );
+    expect(html).toContain('VHDX');
+    expect(html).toContain('/tmp/backup.vhdx');
+    expect(html).toContain('分区 #1');
+    expect(html).toContain('分区 #2');
+    expect(html).toContain('Data');
+    expect(html).toContain('RAW');
+    expect(html).toContain('本地逻辑卷');
+    expect(html).toContain('离线磁盘镜像');
+    expect(html).not.toContain('只读提权助手已就绪');
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>[^<]*<svg[\s\S]{0,400}开始只读扫描/);
+    expect(html).not.toContain('dangerouslySetInnerHTML');
   });
 });

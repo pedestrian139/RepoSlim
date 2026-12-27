@@ -71,6 +71,20 @@ pub trait VolumeReader {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault>;
 }
 
+impl VolumeReader for Box<dyn VolumeReader> {
+    fn volume_size(&self) -> u64 {
+        (**self).volume_size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        (**self).sector_size()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+        (**self).read_at(offset, buf)
+    }
+}
+
 const UNALIGNED_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 
 /// Reads an arbitrary byte range `[offset, offset + out.len())` from a sector-aligned
@@ -152,7 +166,9 @@ pub fn read_exact_unaligned(
         let chunk_len = usize::try_from(remaining_aligned.min(staging.len() as u64))
             .unwrap_or(staging.len());
         let read_n = reader.read_at(cursor, &mut staging.as_mut_slice()[..chunk_len])?;
-        if read_n < chunk_len {
+        let expected_min = usize::try_from(volume_size.saturating_sub(cursor).min(chunk_len as u64))
+            .unwrap_or(chunk_len);
+        if read_n < expected_min {
             return Err(ReadFault::OutOfBounds {
                 offset: cursor,
                 len: chunk_len,
@@ -228,32 +244,54 @@ impl VolumeReader for SliceVolumeReader<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
+        let vol_size = self.volume_size();
+        let aligned_vol_end = if vol_size.is_multiple_of(sector) {
+            vol_size
+        } else {
+            vol_size
+                .checked_add(sector - (vol_size % sector))
+                .ok_or(ReadFault::OutOfBounds {
+                    offset,
+                    len: buf.len(),
+                    volume_size: vol_size,
+                })?
+        };
         let end = offset.checked_add(len_u64).ok_or(ReadFault::OutOfBounds {
             offset,
             len: buf.len(),
-            volume_size: self.volume_size(),
+            volume_size: vol_size,
         })?;
-        if end > self.volume_size() {
+        if offset >= vol_size || end > aligned_vol_end {
             return Err(ReadFault::OutOfBounds {
                 offset,
                 len: buf.len(),
-                volume_size: self.volume_size(),
+                volume_size: vol_size,
             });
         }
         let start_usize = usize::try_from(offset).map_err(|_| ReadFault::OutOfBounds {
             offset,
             len: buf.len(),
-            volume_size: self.volume_size(),
+            volume_size: vol_size,
+        })?;
+        let avail = usize::try_from((vol_size - offset).min(len_u64)).map_err(|_| {
+            ReadFault::OutOfBounds {
+                offset,
+                len: buf.len(),
+                volume_size: vol_size,
+            }
         })?;
         let end_usize = start_usize
-            .checked_add(buf.len())
+            .checked_add(avail)
             .ok_or(ReadFault::OutOfBounds {
                 offset,
                 len: buf.len(),
-                volume_size: self.volume_size(),
+                volume_size: vol_size,
             })?;
-        buf.copy_from_slice(&self.data[start_usize..end_usize]);
-        Ok(buf.len())
+        buf[..avail].copy_from_slice(&self.data[start_usize..end_usize]);
+        if avail < buf.len() {
+            buf[avail..].fill(0);
+        }
+        Ok(avail)
     }
 }
 

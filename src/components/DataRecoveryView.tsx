@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   Eye,
+  FileArchive,
   FolderOpen,
   HardDrive,
   LoaderCircle,
@@ -21,14 +22,20 @@ import {
   RECOVERY_CATEGORIES,
   RECOVERY_PAGE_SIZE,
   base64ToUint8Array,
+  buildImagePartitionHints,
   buildRecoveryQuery,
   buildVolumeHints,
   calcScanProgressPercent,
   canConfirmRecoveryExport,
   formatHexDump,
+  formatImageFormatLabel,
   formatRecoveryTimestamp,
   getDataEncodingMeta,
   getFileHealthMeta,
+  isDeepScanAvailable,
+  resolveEffectiveImageScanMode,
+  resolveEffectiveScanMode,
+  shouldMarkWorkerConnectedAfterOp,
   summarizeExportPreflight,
   type DeletedFileEntry,
   type ExportFilesResult,
@@ -38,11 +45,14 @@ import {
   type PreviewMode,
   type RecoveryCategoryKey,
   type RecoveryExportProgress,
+  type RecoveryImageInfo,
   type RecoveryPage,
   type RecoveryPreviewResponse,
+  type RecoveryScanMode,
   type RecoveryScanProgress,
   type RecoverySortField,
   type RecoverySortOrder,
+  type RecoverySourceKind,
   type RecoveryVolumeListResponse,
 } from '../lib/recovery';
 import { getMediaKindMeta } from '../lib/shredder';
@@ -50,6 +60,7 @@ import {
   cancelRecoveryScan,
   clearRecoverySession,
   exportRecoveryFiles,
+  inspectRecoveryImage,
   isUserCancelledUacError,
   listRecoveryVolumes,
   onRecoveryExportProgress,
@@ -57,6 +68,7 @@ import {
   onWindowCloseRequested,
   openInFileManager,
   pickDirectory,
+  pickRecoveryImageFile,
   preflightRecoveryExport,
   previewRecoveryFile,
   queryRecoveryEntries,
@@ -74,6 +86,8 @@ type Props = {
   os: RuntimeOS;
   onNotify: (input: ToastInput) => void;
   initialVolumeList?: RecoveryVolumeListResponse | null;
+  initialImageInfo?: RecoveryImageInfo | null;
+  initialSourceKind?: RecoverySourceKind;
   initialPage?: RecoveryPage | null;
 };
 
@@ -96,14 +110,34 @@ const PATH_MODE_OPTIONS: { value: ExportPathMode; label: string }[] = [
   { value: 'flatten', label: '扁平导出' },
 ];
 
+const SCAN_MODE_OPTIONS: { value: RecoveryScanMode; label: string }[] = [
+  { value: 'quick', label: '快速扫描' },
+  { value: 'deep', label: '深度签名扫描' },
+];
+
+const SOURCE_KIND_OPTIONS: { value: RecoverySourceKind; label: string }[] = [
+  { value: 'live_volume', label: '本地逻辑卷' },
+  { value: 'disk_image', label: '离线磁盘镜像' },
+];
+
 export function DataRecoveryView({
   active,
   os,
   onNotify,
   initialVolumeList = null,
+  initialImageInfo = null,
+  initialSourceKind,
   initialPage = null,
 }: Props) {
   const isWindows = os === 'windows';
+
+  // Source mode state (Windows defaults to live_volume; macOS/Linux directly use disk_image)
+  const [sourceKind, setSourceKind] = useState<RecoverySourceKind>(() =>
+    isWindows ? (initialSourceKind ?? 'live_volume') : 'disk_image',
+  );
+  const [activeSessionSourceKind, setActiveSessionSourceKind] = useState<RecoverySourceKind>(() =>
+    isWindows ? (initialSourceKind ?? 'live_volume') : 'disk_image',
+  );
 
   // Volume discovery state
   const [volumeList, setVolumeList] = useState<RecoveryVolumeListResponse | null>(
@@ -113,10 +147,24 @@ export function DataRecoveryView({
   const [releasingWorker, setReleasingWorker] = useState(false);
   const [selectedDrive, setSelectedDrive] = useState<string | null>(
     () =>
-      initialVolumeList?.volumes.find((v) => v.supported)?.driveLetter ??
+      initialVolumeList?.volumes.find((v) => v.supported || v.deepScanSupported)?.driveLetter ??
       initialVolumeList?.volumes[0]?.driveLetter ??
       null,
   );
+
+  // Offline disk image state
+  const [imageInfo, setImageInfo] = useState<RecoveryImageInfo | null>(initialImageInfo);
+  const [loadingImage, setLoadingImage] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [selectedPartitionIndex, setSelectedPartitionIndex] = useState<number | null>(
+    () =>
+      initialImageInfo?.partitions.find((p) => p.quickScanSupported || p.deepScanSupported)
+        ?.index ??
+      initialImageInfo?.partitions[0]?.index ??
+      null,
+  );
+
+  const [scanMode, setScanMode] = useState<RecoveryScanMode>('quick');
 
   // Scan lifecycle state
   const [scanning, setScanning] = useState(false);
@@ -171,8 +219,37 @@ export function DataRecoveryView({
     () => volumeList?.volumes.find((v) => v.driveLetter === selectedDrive) ?? null,
     [volumeList, selectedDrive],
   );
+  const selectedPartition = useMemo(
+    () => imageInfo?.partitions.find((p) => p.index === selectedPartitionIndex) ?? null,
+    [imageInfo, selectedPartitionIndex],
+  );
+  const effectiveScanMode = useMemo(
+    () =>
+      sourceKind === 'live_volume'
+        ? resolveEffectiveScanMode(selectedVolume, scanMode)
+        : resolveEffectiveImageScanMode(selectedPartition, scanMode),
+    [sourceKind, selectedVolume, selectedPartition, scanMode],
+  );
+  const canScanSelected = useMemo(() => {
+    if (sourceKind === 'live_volume') {
+      return Boolean(
+        selectedVolume && (selectedVolume.supported || isDeepScanAvailable(selectedVolume)),
+      );
+    }
+    return Boolean(
+      imageInfo &&
+        selectedPartition &&
+        (selectedPartition.quickScanSupported || selectedPartition.deepScanSupported),
+    );
+  }, [sourceKind, selectedVolume, imageInfo, selectedPartition]);
 
-  const volumeHints = useMemo(() => buildVolumeHints(selectedVolume), [selectedVolume]);
+  const volumeHints = useMemo(
+    () =>
+      sourceKind === 'live_volume'
+        ? buildVolumeHints(selectedVolume, effectiveScanMode)
+        : buildImagePartitionHints(imageInfo, selectedPartition, effectiveScanMode),
+    [sourceKind, selectedVolume, imageInfo, selectedPartition, effectiveScanMode],
+  );
 
   const selectedEntries = useMemo(() => Object.values(selectedMap), [selectedMap]);
   const selectedTotalBytes = useMemo(
@@ -319,10 +396,16 @@ export function DataRecoveryView({
   );
 
   useEffect(() => {
-    if (!active || !isWindows || initialLoadedRef.current) return;
+    if (!isWindows && sourceKind !== 'disk_image') {
+      setSourceKind('disk_image');
+    }
+  }, [isWindows, sourceKind]);
+
+  useEffect(() => {
+    if (!active || !isWindows || sourceKind !== 'live_volume' || initialLoadedRef.current) return;
     initialLoadedRef.current = true;
     void loadVolumes(false);
-  }, [active, isWindows, loadVolumes]);
+  }, [active, isWindows, sourceKind, loadVolumes]);
 
   // Clear preview & selection helper on drive switch / rescan / session clear.
   const resetSelectionAndPreview = useCallback(() => {
@@ -388,21 +471,85 @@ export function DataRecoveryView({
     (driveLetter: string) => {
       if (scanning || exporting || driveLetter === selectedDrive) return;
       setSelectedDrive(driveLetter);
+      const nextVol = volumeList?.volumes.find((v) => v.driveLetter === driveLetter) ?? null;
+      if (nextVol && !nextVol.supported && nextVol.deepScanSupported) {
+        setScanMode('deep');
+      }
       setScanError(null);
     },
-    [scanning, exporting, selectedDrive],
+    [scanning, exporting, selectedDrive, volumeList],
   );
 
-  const handleStartScan = useCallback(async () => {
-    if (!selectedVolume || scanningRef.current || exportingRef.current) return;
-    if (!selectedVolume.supported) {
+  const handleSelectPartition = useCallback(
+    (partitionIndex: number) => {
+      if (scanning || exporting || partitionIndex === selectedPartitionIndex) return;
+      setSelectedPartitionIndex(partitionIndex);
+      const nextPart = imageInfo?.partitions.find((p) => p.index === partitionIndex) ?? null;
+      if (nextPart && !nextPart.quickScanSupported && nextPart.deepScanSupported) {
+        setScanMode('deep');
+      }
+      setScanError(null);
+    },
+    [scanning, exporting, selectedPartitionIndex, imageInfo],
+  );
+
+  const handlePickImage = useCallback(async () => {
+    if (scanning || exporting || loadingImage) return;
+    try {
+      const picked = await pickRecoveryImageFile();
+      if (!picked) return;
+      setLoadingImage(true);
+      setImageError(null);
+      setScanError(null);
+      const info = await inspectRecoveryImage(picked);
+      setImageInfo(info);
+      const firstPart =
+        info.partitions.find((p) => p.quickScanSupported || p.deepScanSupported) ??
+        info.partitions[0] ??
+        null;
+      setSelectedPartitionIndex(firstPart?.index ?? null);
+      if (firstPart && !firstPart.quickScanSupported && firstPart.deepScanSupported) {
+        setScanMode('deep');
+      }
       onNotify({
-        type: 'warning',
-        message:
-          selectedVolume.unsupportedReason ?? '支持 NTFS 与 exFAT；FAT32 将在后续版本开放',
+        type: 'info',
+        message: `已加载 ${formatImageFormatLabel(info.format)} 镜像，识别到 ${info.partitions.length} 个分区`,
       });
+    } catch (e) {
+      const msg = toErrorMessage(e);
+      setImageInfo(null);
+      setSelectedPartitionIndex(null);
+      setImageError(msg);
+      onNotify({ type: 'error', message: `加载镜像失败：${msg}` });
+    } finally {
+      setLoadingImage(false);
+    }
+  }, [scanning, exporting, loadingImage, onNotify]);
+
+  const handleStartScan = useCallback(async () => {
+    if (scanningRef.current || exportingRef.current) return;
+    const opSourceKind = sourceKind;
+
+    if (opSourceKind === 'live_volume') {
+      if (!selectedVolume) return;
+      if (!selectedVolume.supported && !isDeepScanAvailable(selectedVolume)) {
+        onNotify({
+          type: 'warning',
+          message:
+            selectedVolume.unsupportedReason ?? '当前支持 NTFS、exFAT 与 FAT32 纯只读恢复引擎',
+        });
+        return;
+      }
+    } else if (!imageInfo || !selectedPartition) {
+      onNotify({ type: 'warning', message: '请先选择离线磁盘镜像及待扫描分区' });
       return;
     }
+
+    const modeToRun =
+      opSourceKind === 'live_volume'
+        ? resolveEffectiveScanMode(selectedVolume, scanMode)
+        : resolveEffectiveImageScanMode(selectedPartition, scanMode);
+
     scanningRef.current = true;
     setScanning(true);
     setCancelling(false);
@@ -413,10 +560,28 @@ export function DataRecoveryView({
     setPageIndex(0);
 
     try {
-      const summary = await startRecoveryScan({ driveLetter: selectedVolume.driveLetter });
+      const summary = await startRecoveryScan(
+        opSourceKind === 'live_volume'
+          ? {
+              driveLetter: selectedVolume!.driveLetter,
+              scanMode: modeToRun,
+            }
+          : {
+              imageSource: {
+                imagePath: imageInfo!.imagePath,
+                partitionIndex: selectedPartition!.index,
+                partitionOffset: selectedPartition!.startOffset,
+                partitionLength: selectedPartition!.length,
+                sectorSize: imageInfo!.sectorSize,
+                format: imageInfo!.format,
+              },
+              scanMode: modeToRun,
+            },
+      );
+      setActiveSessionSourceKind(opSourceKind);
       setVolumeList((prev) =>
-        prev && !prev.isElevated && !prev.workerConnected
-          ? { ...prev, workerConnected: true }
+        shouldMarkWorkerConnectedAfterOp(opSourceKind, prev)
+          ? { ...prev!, workerConnected: true }
           : prev,
       );
       setScanVersion((v) => v + 1);
@@ -433,12 +598,12 @@ export function DataRecoveryView({
       }
     } catch (e) {
       const msg = toErrorMessage(e);
-      if (isUserCancelledUacError(msg)) {
+      if (opSourceKind === 'live_volume' && isUserCancelledUacError(msg)) {
         onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行任何操作' });
       } else {
         setScanError(msg);
         onNotify({ type: 'error', message: msg });
-        if (volumeList && !volumeList.isElevated) {
+        if (opSourceKind === 'live_volume' && volumeList && !volumeList.isElevated) {
           void loadVolumes(false);
         }
       }
@@ -447,7 +612,17 @@ export function DataRecoveryView({
       setScanning(false);
       setCancelling(false);
     }
-  }, [selectedVolume, volumeList, loadVolumes, onNotify, resetSelectionAndPreview]);
+  }, [
+    sourceKind,
+    selectedVolume,
+    imageInfo,
+    selectedPartition,
+    scanMode,
+    volumeList,
+    loadVolumes,
+    onNotify,
+    resetSelectionAndPreview,
+  ]);
 
   const handleCancel = useCallback(async () => {
     setCancelling(true);
@@ -500,8 +675,8 @@ export function DataRecoveryView({
         const res = await previewRecoveryFile({ frn: entry.frn, mode });
         if (reqId !== previewRequestIdRef.current) return;
         setVolumeList((prev) =>
-          prev && !prev.isElevated && !prev.workerConnected
-            ? { ...prev, workerConnected: true }
+          shouldMarkWorkerConnectedAfterOp(activeSessionSourceKind, prev)
+            ? { ...prev!, workerConnected: true }
             : prev,
         );
         setPreviewData(res);
@@ -511,11 +686,11 @@ export function DataRecoveryView({
       } catch (e) {
         if (reqId !== previewRequestIdRef.current) return;
         const msg = toErrorMessage(e);
-        if (isUserCancelledUacError(msg)) {
+        if (activeSessionSourceKind === 'live_volume' && isUserCancelledUacError(msg)) {
           onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行读取' });
         } else {
           setPreviewError(msg);
-          if (volumeList && !volumeList.isElevated) {
+          if (activeSessionSourceKind === 'live_volume' && volumeList && !volumeList.isElevated) {
             void loadVolumes(false);
           }
         }
@@ -525,7 +700,7 @@ export function DataRecoveryView({
         }
       }
     },
-    [volumeList, loadVolumes, onNotify],
+    [activeSessionSourceKind, volumeList, loadVolumes, onNotify],
   );
 
   const toggleSelectEntry = useCallback((entry: DeletedFileEntry) => {
@@ -637,8 +812,8 @@ export function DataRecoveryView({
         allowSameVolume,
       });
       setVolumeList((prev) =>
-        prev && !prev.isElevated && !prev.workerConnected
-          ? { ...prev, workerConnected: true }
+        shouldMarkWorkerConnectedAfterOp(activeSessionSourceKind, prev)
+          ? { ...prev!, workerConnected: true }
           : prev,
       );
       setExportResult(res);
@@ -662,12 +837,12 @@ export function DataRecoveryView({
       }
     } catch (e) {
       const msg = toErrorMessage(e);
-      if (isUserCancelledUacError(msg)) {
+      if (activeSessionSourceKind === 'live_volume' && isUserCancelledUacError(msg)) {
         onNotify({ type: 'info', message: '已取消 UAC 只读授权，未对磁盘执行导出' });
       } else {
         setExportError(msg);
         onNotify({ type: 'error', message: `导出失败：${msg}` });
-        if (volumeList && !volumeList.isElevated) {
+        if (activeSessionSourceKind === 'live_volume' && volumeList && !volumeList.isElevated) {
           void loadVolumes(false);
         }
       }
@@ -676,6 +851,7 @@ export function DataRecoveryView({
       setExporting(false);
     }
   }, [
+    activeSessionSourceKind,
     exportPreflight,
     allowSameVolume,
     selectedEntries,
@@ -699,31 +875,33 @@ export function DataRecoveryView({
     exporting,
   });
 
-  if (!isWindows) {
-    return (
-      <div className="rs-page flex h-full flex-col gap-4 overflow-y-auto">
-        <header>
-          <h1 className="text-lg font-semibold">数据恢复</h1>
-          <p className="mt-0.5 text-xs text-muted">纯只读逻辑卷元数据恢复。</p>
-        </header>
-        <Notice tone="info" title="当前平台暂不支持">
-          原生只读 NTFS 与 exFAT 逻辑卷恢复目前仅在 Windows 平台开放。
-        </Notice>
-      </div>
-    );
-  }
-
   return (
     <div className="rs-page flex h-full flex-col gap-3 overflow-hidden">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-semibold">数据恢复（纯只读）</h1>
+          <h1 className="text-lg font-semibold">
+            {isWindows ? '数据恢复（纯只读）' : '数据恢复 · 离线磁盘镜像（.img / .vhd / .vhdx）'}
+          </h1>
           <p className="mt-0.5 text-xs text-muted">
-            全程仅以只读方式访问逻辑卷，不写入、不锁盘，支持已删文件与清空回收站条目还原。
+            {isWindows
+              ? '全程仅以只读方式访问逻辑卷或离线镜像，不写入、不锁盘，支持已删文件与清空回收站条目还原。'
+              : '原生只读解析裸镜像与虚拟磁盘（免提权、零写入、不锁文件）；本地裸逻辑卷扫描仅支持 Windows，离线镜像恢复双端可用。'}
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {volumeList && !volumeList.isElevated && volumeList.workerConnected && (
+        <div className="flex flex-wrap items-center gap-2">
+          {isWindows && (
+            <Segmented
+              label="恢复来源"
+              options={SOURCE_KIND_OPTIONS}
+              value={sourceKind}
+              onChange={(next) => {
+                if (scanning || exporting) return;
+                setSourceKind(next);
+                setScanError(null);
+              }}
+            />
+          )}
+          {isWindows && volumeList && !volumeList.isElevated && volumeList.workerConnected && (
             <>
               <span className="rs-pill bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
                 只读提权助手已就绪
@@ -738,15 +916,17 @@ export function DataRecoveryView({
               </button>
             </>
           )}
-          <button
-            type="button"
-            className="rs-btn rs-btn-sm"
-            disabled={loadingVolumes || scanning || exporting}
-            onClick={() => void loadVolumes(true)}
-          >
-            <RefreshCw size={13} className={loadingVolumes ? 'animate-spin' : ''} />
-            刷新卷列表
-          </button>
+          {isWindows && sourceKind === 'live_volume' && (
+            <button
+              type="button"
+              className="rs-btn rs-btn-sm"
+              disabled={loadingVolumes || scanning || exporting}
+              onClick={() => void loadVolumes(true)}
+            >
+              <RefreshCw size={13} className={loadingVolumes ? 'animate-spin' : ''} />
+              刷新卷列表
+            </button>
+          )}
           <button
             type="button"
             className="rs-btn rs-btn-sm"
@@ -759,67 +939,180 @@ export function DataRecoveryView({
         </div>
       </header>
 
-      {volumeList && !volumeList.isElevated && !volumeList.workerConnected && (
-        <Notice tone="info" title="按需免重启 UAC 只读授权">
-          首次扫描将请求一次 UAC 只读授权，无需重启 RepoSlim；扫描与导出结束后自动释放卷锁。
-        </Notice>
-      )}
+      {isWindows &&
+        sourceKind === 'live_volume' &&
+        volumeList &&
+        !volumeList.isElevated &&
+        !volumeList.workerConnected && (
+          <Notice tone="info" title="按需免重启 UAC 只读授权">
+            首次扫描将请求一次 UAC 只读授权，无需重启 RepoSlim；扫描与导出结束后自动释放卷锁。
+          </Notice>
+        )}
 
-      {/* Top Volume Selector */}
+      {/* Top Volume or Offline Image Selector */}
       <section className="rs-card flex flex-col gap-2.5 p-3">
         <div className="flex flex-wrap items-center gap-2">
-          {volumeList && volumeList.volumes.length > 0 ? (
-            volumeList.volumes.map((vol) => {
-              const selected = vol.driveLetter === selectedDrive;
-              const media = getMediaKindMeta(vol.mediaKind);
-              return (
+          {sourceKind === 'live_volume' && isWindows ? (
+            volumeList && volumeList.volumes.length > 0 ? (
+              volumeList.volumes.map((vol) => {
+                const selected = vol.driveLetter === selectedDrive;
+                const media = getMediaKindMeta(vol.mediaKind);
+                return (
+                  <button
+                    key={vol.driveLetter}
+                    type="button"
+                    disabled={scanning || exporting}
+                    onClick={() => handleSelectDrive(vol.driveLetter)}
+                    className={`flex min-w-[168px] flex-col items-start rounded-card border px-3 py-2 text-left text-xs transition ${
+                      selected
+                        ? 'border-accent bg-accent/8'
+                        : 'border-line bg-transparent hover:bg-hover'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 font-semibold text-fg">
+                        <HardDrive size={13} />
+                        {vol.driveLetter} {vol.label ? `(${vol.label})` : ''}
+                      </span>
+                      <span
+                        className={`rs-pill ${
+                          vol.supported
+                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : vol.deepScanSupported
+                              ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                              : 'bg-hover text-muted'
+                        }`}
+                      >
+                        {vol.filesystem ?? (vol.deepScanSupported ? 'RAW' : '未知')}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                      <span>{formatBytes(vol.totalBytes)}</span>
+                      <span>·</span>
+                      <span>{media.label}</span>
+                      {vol.isRemovable && <span className="rs-pill bg-hover text-muted">可移动</span>}
+                      {vol.dirtyBit === 'dirty' && (
+                        <span className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                          脏卷
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="py-1 text-xs text-muted">
+                {loadingVolumes ? '正在枚举本地逻辑卷与可移动介质…' : '暂未检测到可用逻辑卷'}
+              </div>
+            )
+          ) : (
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  key={vol.driveLetter}
                   type="button"
-                  disabled={scanning || exporting}
-                  onClick={() => handleSelectDrive(vol.driveLetter)}
-                  className={`flex min-w-[168px] flex-col items-start rounded-card border px-3 py-2 text-left text-xs transition ${
-                    selected
-                      ? 'border-accent bg-accent/8'
-                      : 'border-line bg-transparent hover:bg-hover'
-                  }`}
+                  className="rs-btn rs-btn-sm"
+                  disabled={loadingImage || scanning || exporting}
+                  onClick={() => void handlePickImage()}
                 >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 font-semibold text-fg">
-                      <HardDrive size={13} />
-                      {vol.driveLetter} {vol.label ? `(${vol.label})` : ''}
+                  {loadingImage ? (
+                    <LoaderCircle size={13} className="animate-spin" />
+                  ) : (
+                    <FileArchive size={13} />
+                  )}
+                  {imageInfo ? '更换镜像文件' : '选择镜像文件'}
+                </button>
+                {imageInfo ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted">
+                    <span className="rs-pill bg-accent/12 text-accent">
+                      {formatImageFormatLabel(imageInfo.format)}
                     </span>
                     <span
-                      className={`rs-pill ${
-                        vol.supported
-                          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-hover text-muted'
-                      }`}
+                      className="max-w-[340px] truncate font-mono text-fg"
+                      title={imageInfo.imagePath}
                     >
-                      {vol.filesystem ?? '未知'}
+                      {imageInfo.imagePath}
                     </span>
+                    <span>· 虚拟容量 {formatBytes(imageInfo.virtualDiskSize)}</span>
+                    <span>· 扇区 {imageInfo.sectorSize} B</span>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
-                    <span>{formatBytes(vol.totalBytes)}</span>
-                    <span>·</span>
-                    <span>{media.label}</span>
-                    {vol.isRemovable && <span className="rs-pill bg-hover text-muted">可移动</span>}
-                    {vol.dirtyBit === 'dirty' && (
-                      <span className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300">
-                        脏卷
-                      </span>
-                    )}
-                  </div>
-                </button>
-              );
-            })
-          ) : (
-            <div className="py-1 text-xs text-muted">
-              {loadingVolumes ? '正在枚举本地逻辑卷与可移动介质…' : '暂未检测到可用逻辑卷'}
+                ) : (
+                  <span className="text-xs text-muted">
+                    支持 .img / .raw / .dd / .vhd / .vhdx（免提权、严格只读、不跟随差异盘父路径）
+                  </span>
+                )}
+              </div>
+              {imageInfo && imageInfo.partitions.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {imageInfo.partitions.map((part) => {
+                    const selected = part.index === selectedPartitionIndex;
+                    return (
+                      <button
+                        key={part.index}
+                        type="button"
+                        disabled={scanning || exporting}
+                        onClick={() => handleSelectPartition(part.index)}
+                        className={`flex min-w-[180px] flex-col items-start rounded-card border px-3 py-2 text-left text-xs transition ${
+                          selected
+                            ? 'border-accent bg-accent/8'
+                            : 'border-line bg-transparent hover:bg-hover'
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="font-semibold text-fg">
+                            分区 #{part.index + 1}
+                            {part.label ? ` · ${part.label}` : ''}
+                          </span>
+                          <span
+                            className={`rs-pill ${
+                              part.quickScanSupported
+                                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {part.filesystem}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                          <span>{formatBytes(part.length)}</span>
+                          <span>·</span>
+                          <span>偏移 {part.startOffset}</span>
+                          <span>·</span>
+                          <span>{part.partitionScheme}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Segmented
+              label="扫描模式"
+              options={SCAN_MODE_OPTIONS}
+              value={effectiveScanMode}
+              onChange={(next) => {
+                if (scanning || exporting) return;
+                if (
+                  sourceKind === 'live_volume' &&
+                  selectedVolume &&
+                  !selectedVolume.supported &&
+                  next === 'quick'
+                ) {
+                  return;
+                }
+                if (
+                  sourceKind === 'disk_image' &&
+                  selectedPartition &&
+                  !selectedPartition.quickScanSupported &&
+                  next === 'quick'
+                ) {
+                  return;
+                }
+                setScanMode(next);
+              }}
+            />
             {scanning ? (
               <button
                 type="button"
@@ -834,7 +1127,7 @@ export function DataRecoveryView({
               <button
                 type="button"
                 className="rs-btn rs-btn-primary rs-btn-sm"
-                disabled={!selectedVolume || exporting || !selectedVolume.supported}
+                disabled={!canScanSelected || exporting}
                 onClick={() => void handleStartScan()}
               >
                 <RotateCcw size={13} />
@@ -843,6 +1136,12 @@ export function DataRecoveryView({
             )}
           </div>
         </div>
+
+        {sourceKind === 'disk_image' && imageError && (
+          <Notice tone="danger" title="无法读取离线镜像">
+            {imageError}
+          </Notice>
+        )}
 
         {volumeHints.map((hint, idx) => (
           <Notice key={idx} tone={hint.tone} title={hint.title}>
@@ -860,7 +1159,12 @@ export function DataRecoveryView({
           <div className="flex flex-col gap-1.5 pt-1 text-xs">
             <div className="flex items-center justify-between text-muted">
               <span>
-                {scanning ? '正在只读扫描 MFT…' : '扫描状态'} · 已扫描{' '}
+                {scanning
+                  ? effectiveScanMode === 'deep'
+                    ? '正在深度签名扫描扇区…'
+                    : '正在只读扫描卷元数据…'
+                  : '扫描状态'}{' '}
+                · 已扫描{' '}
                 {scanProgress?.scannedRecords ?? 0} / {scanProgress?.totalRecords ?? 0} 条记录
                 {scanProgress && scanProgress.skippedBadChunks > 0
                   ? ` · 跳过坏块 ${scanProgress.skippedBadChunks}`
@@ -1002,7 +1306,9 @@ export function DataRecoveryView({
               <div className="flex h-44 flex-col items-center justify-center gap-1 text-xs text-muted">
                 <span>
                   {scanVersion === 0
-                    ? '请选择 NTFS 或 exFAT 逻辑卷并点击「开始只读扫描」'
+                    ? sourceKind === 'disk_image'
+                      ? '请选择 .img / .vhd / .vhdx 镜像文件与分区，并点击「开始只读扫描」'
+                      : '请选择 NTFS、exFAT 或 FAT32 逻辑卷并点击「开始只读扫描」'
                     : '当前筛选条件下没有匹配的已删文件'}
                 </span>
               </div>
@@ -1069,7 +1375,7 @@ export function DataRecoveryView({
                             {entry.fragmentationUncertain && (
                               <span
                                 className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                title="exFAT 多簇文件 FAT 链已清零，已按首簇连续区间估算"
+                                title="多簇 FAT 链已清零或高位簇号可能丢失，已按首簇连续区间估算"
                               >
                                 连续估算 / 碎片不确定
                               </span>
@@ -1226,7 +1532,7 @@ export function DataRecoveryView({
                 </div>
                 {activeEntry.fragmentationUncertain && (
                   <Notice tone="warn" title="碎片不确定（连续估算）">
-                    该 exFAT 多簇文件的 FAT 链已清零，当前预览和导出按首簇起连续区间估算，大文件若曾发生碎片化，后段内容可能不连续。
+                    该文件的多簇 FAT 链已清零或高位簇号可能丢失，当前预览和导出按首簇起连续区间估算，大文件若曾发生碎片化，后段内容可能不连续。
                   </Notice>
                 )}
 
@@ -1343,8 +1649,8 @@ export function DataRecoveryView({
               )}
 
               {selectedUncertainFragCount > 0 && (
-                <Notice tone="warn" title="包含碎片不确定的 exFAT 条目">
-                  当前选中项中有 {selectedUncertainFragCount} 个 exFAT 多簇文件的 FAT 链已清零，导出时将按首簇连续区间尽力抢救，请导出后校验文件内容完整性。
+                <Notice tone="warn" title="包含碎片不确定的条目">
+                  当前选中项中有 {selectedUncertainFragCount} 个条目的 FAT 链已清零或高位簇号可能丢失，导出时将按首簇连续区间尽力抢救，请导出后校验文件内容完整性。
                 </Notice>
               )}
 

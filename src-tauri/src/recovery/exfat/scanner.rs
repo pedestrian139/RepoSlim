@@ -172,7 +172,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 
 /// Converts civil date (Gregorian calendar) to days since Unix epoch (1970-01-01).
 /// Howard Hinnant's branch-free pure integer formula.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let m = i64::from(month);
     let y = year - if m <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);

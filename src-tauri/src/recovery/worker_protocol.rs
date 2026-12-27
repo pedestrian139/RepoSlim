@@ -404,9 +404,10 @@ pub fn decode_request_frame(buf: &[u8]) -> Result<(u32, WorkerRequest), Protocol
 }
 
 /// Decodes a response `(header, payload)` into a typed [`WorkerResponse`].
+/// Takes ownership of `payload` so `ReadData` / `BitmapChunk` transfer with zero extra copy.
 pub fn decode_response(
     header: &FrameHeader,
-    payload: &[u8],
+    payload: Vec<u8>,
 ) -> Result<WorkerResponse, ProtocolError> {
     match header.opcode {
         OP_RESP_OK => {
@@ -422,9 +423,9 @@ pub fn decode_response(
                 ));
             }
             Ok(WorkerResponse::VolumeOpened(OpenedVolumeMeta {
-                volume_size: read_u64_le(payload, 0)?,
-                sector_size: read_u32_le(payload, 8)?,
-                buffer_align_bytes: read_u32_le(payload, 12)?,
+                volume_size: read_u64_le(&payload, 0)?,
+                sector_size: read_u32_le(&payload, 8)?,
+                buffer_align_bytes: read_u32_le(&payload, 12)?,
             }))
         }
         OP_RESP_READ_DATA => {
@@ -434,7 +435,7 @@ pub fn decode_response(
                     max: MAX_READ_AT_BYTES,
                 });
             }
-            Ok(WorkerResponse::ReadData(payload.to_vec()))
+            Ok(WorkerResponse::ReadData(payload))
         }
         OP_RESP_BITMAP_NONE => {
             if !payload.is_empty() {
@@ -446,8 +447,8 @@ pub fn decode_response(
             if payload.len() != 16 {
                 return Err(ProtocolError::MalformedPayload("BitmapMeta 载荷必须为 16 字节"));
             }
-            let total_clusters = read_u64_le(payload, 0)?;
-            let total_bytes = read_u64_le(payload, 8)?;
+            let total_clusters = read_u64_le(&payload, 0)?;
+            let total_bytes = read_u64_le(&payload, 8)?;
             if total_bytes > MAX_BITMAP_BYTES as u64 {
                 return Err(ProtocolError::FrameTooLarge {
                     len: usize::try_from(total_bytes).unwrap_or(usize::MAX),
@@ -466,7 +467,7 @@ pub fn decode_response(
                     max: BITMAP_CHUNK_BYTES,
                 });
             }
-            Ok(WorkerResponse::BitmapChunk(payload.to_vec()))
+            Ok(WorkerResponse::BitmapChunk(payload))
         }
         OP_RESP_BITMAP_END => {
             if !payload.is_empty() {
@@ -480,9 +481,9 @@ pub fn decode_response(
             };
             match tag {
                 FAULT_MEDIA_ERROR => {
-                    let offset = read_u64_le(payload, 1)?;
-                    let len = read_u32_le(payload, 9)? as usize;
-                    let message = read_bounded_utf8(payload, 13)?;
+                    let offset = read_u64_le(&payload, 1)?;
+                    let len = read_u32_le(&payload, 9)? as usize;
+                    let message = read_bounded_utf8(&payload, 13)?;
                     Ok(WorkerResponse::ReadFault(ReadFault::MediaError {
                         offset,
                         len,
@@ -490,7 +491,7 @@ pub fn decode_response(
                     }))
                 }
                 FAULT_DISCONNECTED => {
-                    let message = read_bounded_utf8(payload, 1)?;
+                    let message = read_bounded_utf8(&payload, 1)?;
                     Ok(WorkerResponse::ReadFault(ReadFault::Disconnected { message }))
                 }
                 FAULT_CANCELLED => {
@@ -508,9 +509,9 @@ pub fn decode_response(
                         ));
                     }
                     Ok(WorkerResponse::ReadFault(ReadFault::OutOfBounds {
-                        offset: read_u64_le(payload, 1)?,
-                        len: read_u32_le(payload, 9)? as usize,
-                        volume_size: read_u64_le(payload, 13)?,
+                        offset: read_u64_le(&payload, 1)?,
+                        len: read_u32_le(&payload, 9)? as usize,
+                        volume_size: read_u64_le(&payload, 13)?,
                     }))
                 }
                 FAULT_INVALID_ALIGNMENT => {
@@ -520,9 +521,9 @@ pub fn decode_response(
                         ));
                     }
                     Ok(WorkerResponse::ReadFault(ReadFault::InvalidAlignment {
-                        offset: read_u64_le(payload, 1)?,
-                        len: read_u32_le(payload, 9)? as usize,
-                        sector_size: read_u32_le(payload, 13)?,
+                        offset: read_u64_le(&payload, 1)?,
+                        len: read_u32_le(&payload, 9)? as usize,
+                        sector_size: read_u32_le(&payload, 13)?,
                     }))
                 }
                 _ => Err(ProtocolError::MalformedPayload("未知 ReadFault 类型")),
@@ -539,7 +540,7 @@ pub fn decode_response(
                 ERR_IO => WorkerErrorKind::IoError,
                 _ => return Err(ProtocolError::MalformedPayload("未知 Worker 错误类别")),
             };
-            let message = read_bounded_utf8(payload, 1)?;
+            let message = read_bounded_utf8(&payload, 1)?;
             Ok(WorkerResponse::Error { kind, message })
         }
         other => Err(ProtocolError::UnknownOpcode(other)),
@@ -555,7 +556,7 @@ pub fn decode_response_frame(buf: &[u8]) -> Result<(u32, WorkerResponse), Protoc
     if expected_end != buf.len() {
         return Err(ProtocolError::MalformedPayload("帧实际长度与帧头不一致"));
     }
-    let resp = decode_response(&header, &buf[FRAME_HEADER_LEN..expected_end])?;
+    let resp = decode_response(&header, buf[FRAME_HEADER_LEN..expected_end].to_vec())?;
     Ok((header.req_id, resp))
 }
 
@@ -832,7 +833,7 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
             };
             return Err(self.map_transport_err(err));
         }
-        match decode_response(&header, &resp_payload) {
+        match decode_response(&header, resp_payload) {
             Ok(resp) => Ok((req_id, resp)),
             Err(err) => Err(self.map_transport_err(err)),
         }
@@ -989,7 +990,7 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
             };
             return Err(self.map_transport_err(err));
         }
-        match decode_response(&header, &payload) {
+        match decode_response(&header, payload) {
             Ok(resp) => Ok(resp),
             Err(err) => Err(self.map_transport_err(err)),
         }

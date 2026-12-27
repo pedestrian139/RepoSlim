@@ -32,6 +32,7 @@ import {
   type ExportPreflightRequest,
   type PreviewRecoveryFileRequest,
   type RecoveryExportProgress,
+  type RecoveryImageInfo,
   type RecoveryPage,
   type RecoveryPreviewResponse,
   type RecoveryQuery,
@@ -1235,6 +1236,31 @@ export const listRecoveryVolumes = () =>
   tauriOr<RecoveryVolumeListResponse>(
     { volumes: [], isElevated: false, platformSupported: false, workerConnected: false },
     'list_recovery_volumes',
+  );
+
+export async function pickRecoveryImageFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error('当前为浏览器预览模式，无法打开系统文件选择器');
+  }
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: '选择离线磁盘镜像或虚拟磁盘（只读）',
+    filters: [
+      {
+        name: '磁盘镜像与虚拟磁盘',
+        extensions: ['img', 'raw', 'dd', 'vhd', 'vhdx'],
+      },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export const inspectRecoveryImage = (imagePath: string) =>
+  tauriStrict<RecoveryImageInfo>(
+    '当前为浏览器预览模式，无法读取离线磁盘镜像',
+    'inspect_recovery_image',
+    { imagePath },
   );
 
 export const releaseRecoveryWorker = () =>

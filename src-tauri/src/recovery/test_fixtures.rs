@@ -3740,3 +3740,2269 @@ fn recovery_query_cache_paginates_consistently_and_invalidates_on_filter_change(
         vec![40, 30]
     );
 }
+
+// =========================================================================
+// Phase 2 / Batch 1: FAT32 Pure Read-Only Recovery Engine Fixtures & Tests
+// =========================================================================
+
+#[derive(Clone)]
+struct SparseVolumeReader {
+    sector_size: u32,
+    volume_size: u64,
+    sectors: std::sync::Arc<std::collections::BTreeMap<u64, Vec<u8>>>,
+}
+
+impl SparseVolumeReader {
+    fn from_map(
+        sector_size: u32,
+        volume_size: u64,
+        sectors: std::collections::BTreeMap<u64, Vec<u8>>,
+    ) -> Self {
+        Self {
+            sector_size,
+            volume_size,
+            sectors: std::sync::Arc::new(sectors),
+        }
+    }
+}
+
+impl crate::recovery::reader::VolumeReader for SparseVolumeReader {
+    fn volume_size(&self) -> u64 {
+        self.volume_size
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, crate::recovery::reader::ReadFault> {
+        use crate::recovery::reader::ReadFault;
+        let sec = u64::from(self.sector_size);
+        if !offset.is_multiple_of(sec) || !(buf.len() as u64).is_multiple_of(sec) {
+            return Err(ReadFault::InvalidAlignment {
+                offset,
+                len: buf.len(),
+                sector_size: self.sector_size,
+            });
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(ReadFault::OutOfBounds {
+                offset,
+                len: buf.len(),
+                volume_size: self.volume_size,
+            })?;
+        if end > self.volume_size {
+            return Err(ReadFault::OutOfBounds {
+                offset,
+                len: buf.len(),
+                volume_size: self.volume_size,
+            });
+        }
+        buf.fill(0);
+        let start_sec = offset / sec;
+        let count = buf.len() / (self.sector_size as usize);
+        let sec_len = self.sector_size as usize;
+        for i in 0..count {
+            if let Some(data) = self.sectors.get(&(start_sec + i as u64)) {
+                let dst = &mut buf[i * sec_len..(i + 1) * sec_len];
+                let copy_len = data.len().min(sec_len);
+                dst[..copy_len].copy_from_slice(&data[..copy_len]);
+            }
+        }
+        Ok(buf.len())
+    }
+}
+
+struct Fat32ImageBuilder {
+    bytes_per_sector: u16,
+    bytes_per_cluster: u32,
+    reserved_sectors: u16,
+    first_data_sector: u64,
+    count_of_clusters: u32,
+    total_sectors: u64,
+    sectors: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl Fat32ImageBuilder {
+    fn new(bps: u16, spc: u8, count_of_clusters: u32, root_cluster: u32) -> Self {
+        let reserved_sectors = 2u16;
+        let num_fats = 1u8;
+        let fat_entries = count_of_clusters + 2;
+        let fat_bytes = u64::from(fat_entries) * 4;
+        let fat_sz_32 = fat_bytes.div_ceil(u64::from(bps)) as u32;
+        let first_data_sector = u64::from(reserved_sectors) + u64::from(num_fats) * u64::from(fat_sz_32);
+        let total_sectors = first_data_sector + u64::from(count_of_clusters) * u64::from(spc);
+        let mut boot = vec![0u8; bps as usize];
+        boot[11..13].copy_from_slice(&bps.to_le_bytes());
+        boot[13] = spc;
+        boot[14..16].copy_from_slice(&reserved_sectors.to_le_bytes());
+        boot[16] = num_fats;
+        boot[17..19].copy_from_slice(&0u16.to_le_bytes()); // root_ent_cnt = 0
+        boot[22..24].copy_from_slice(&0u16.to_le_bytes()); // fat_sz_16 = 0
+        boot[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes());
+        boot[36..40].copy_from_slice(&fat_sz_32.to_le_bytes());
+        boot[44..48].copy_from_slice(&root_cluster.to_le_bytes());
+        boot[67..71].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let mut sectors = std::collections::BTreeMap::new();
+        sectors.insert(0, boot);
+
+        let mut b = Self {
+            bytes_per_sector: bps,
+            bytes_per_cluster: u32::from(bps) * u32::from(spc),
+            reserved_sectors,
+            first_data_sector,
+            count_of_clusters,
+            total_sectors,
+            sectors,
+        };
+        b.set_fat_raw(0, 0x0FFF_FFF8);
+        b.set_fat_raw(1, 0x0FFF_FFFF);
+        b.set_fat_raw(root_cluster, 0x0FFF_FFFF);
+        b
+    }
+
+    fn write_bytes_at(&mut self, byte_off: u64, data: &[u8]) {
+        let bps = u64::from(self.bytes_per_sector);
+        let bps_usize = self.bytes_per_sector as usize;
+        let mut rem = data;
+        let mut cur = byte_off;
+        while !rem.is_empty() {
+            let sec_idx = cur / bps;
+            let in_sec = (cur % bps) as usize;
+            let take = (bps_usize - in_sec).min(rem.len());
+            let entry = self
+                .sectors
+                .entry(sec_idx)
+                .or_insert_with(|| vec![0u8; bps_usize]);
+            entry[in_sec..in_sec + take].copy_from_slice(&rem[..take]);
+            cur += take as u64;
+            rem = &rem[take..];
+        }
+    }
+
+    fn set_fat_raw(&mut self, cluster: u32, raw_value: u32) {
+        let off = u64::from(self.reserved_sectors) * u64::from(self.bytes_per_sector)
+            + u64::from(cluster) * 4;
+        self.write_bytes_at(off, &raw_value.to_le_bytes());
+    }
+
+    fn cluster_off(&self, cluster: u32) -> u64 {
+        assert!(cluster >= 2 && cluster <= self.count_of_clusters + 1);
+        self.first_data_sector * u64::from(self.bytes_per_sector)
+            + u64::from(cluster - 2) * u64::from(self.bytes_per_cluster)
+    }
+
+    fn write_cluster(&mut self, cluster: u32, data: &[u8]) {
+        let off = self.cluster_off(cluster);
+        self.write_bytes_at(off, data);
+    }
+
+    fn write_dir_entries(&mut self, cluster: u32, slots: &[[u8; 32]]) {
+        let mut buf = vec![0u8; self.bytes_per_cluster as usize];
+        for (i, s) in slots.iter().enumerate() {
+            let st = i * 32;
+            if st + 32 > buf.len() {
+                break;
+            }
+            buf[st..st + 32].copy_from_slice(s);
+        }
+        self.write_cluster(cluster, &buf);
+    }
+
+    fn make_83_entry(
+        raw_83: &[u8; 11],
+        attr: u8,
+        nt_res: u8,
+        first_cluster: u32,
+        file_size: u32,
+    ) -> [u8; 32] {
+        let mut slot = [0u8; 32];
+        slot[0..11].copy_from_slice(raw_83);
+        slot[11] = attr;
+        slot[12] = nt_res;
+        // DOS date: 2025-03-15, time: 10:20:30
+        let dos_date: u16 = ((2025 - 1980) << 9) | (3 << 5) | 15;
+        let dos_time: u16 = (10 << 11) | (20 << 5) | 15;
+        slot[13] = 50;
+        slot[14..16].copy_from_slice(&dos_time.to_le_bytes());
+        slot[16..18].copy_from_slice(&dos_date.to_le_bytes());
+        slot[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        slot[22..24].copy_from_slice(&dos_time.to_le_bytes());
+        slot[24..26].copy_from_slice(&dos_date.to_le_bytes());
+        slot[26..28].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
+        slot[28..32].copy_from_slice(&file_size.to_le_bytes());
+        slot
+    }
+
+    fn make_lfn_slots(name: &str, chksum: u8, deleted: bool) -> Vec<[u8; 32]> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let num_slots = units.len().div_ceil(13).max(1);
+        let mut out = Vec::with_capacity(num_slots);
+        for rev in (0..num_slots).rev() {
+            let mut slot = [0u8; 32];
+            let ord = (rev + 1) as u8;
+            slot[0] = if deleted {
+                0xE5
+            } else if rev + 1 == num_slots {
+                0x40 | ord
+            } else {
+                ord
+            };
+            slot[11] = 0x0F;
+            slot[12] = 0x00;
+            slot[13] = chksum;
+            let start = rev * 13;
+            let mut raw = [0xFFFFu16; 13];
+            for i in 0..13 {
+                if start + i < units.len() {
+                    raw[i] = units[start + i];
+                } else if start + i == units.len() {
+                    raw[i] = 0x0000;
+                }
+            }
+            let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+            for (i, &off) in offsets.iter().enumerate() {
+                slot[off..off + 2].copy_from_slice(&raw[i].to_le_bytes());
+            }
+            out.push(slot);
+        }
+        out
+    }
+
+    fn make_file_with_lfn(
+        deleted: bool,
+        long_name: &str,
+        raw_83: &[u8; 11],
+        first_cluster: u32,
+        file_size: u32,
+    ) -> Vec<[u8; 32]> {
+        let chksum = super::fat32::scanner::fat32_short_name_checksum(raw_83);
+        let mut slots = Self::make_lfn_slots(long_name, chksum, deleted);
+        let mut short_raw = *raw_83;
+        if deleted {
+            short_raw[0] = 0xE5;
+        }
+        slots.push(Self::make_83_entry(&short_raw, 0x20, 0, first_cluster, file_size));
+        slots
+    }
+
+    fn into_reader(self) -> SparseVolumeReader {
+        let vol_bytes = self.total_sectors * u64::from(self.bytes_per_sector);
+        SparseVolumeReader::from_map(self.bytes_per_sector as u32, vol_bytes, self.sectors)
+    }
+}
+
+#[test]
+fn fat32_rejects_fat16_even_with_fake_fat32_label() {
+    use super::fat32::bpb::{Fat32Bpb, Fat32ParseError};
+    use super::fat32::scanner::{extract_fat32_file_to_writer_with_options, scan_fat32_volume};
+
+    // Fake FAT32 text label with 65,524 clusters (FAT16 boundary) MUST be rejected.
+    let mut boot = [0u8; 512];
+    boot[3..11].copy_from_slice(b"MSDOS5.0");
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1; // spc
+    boot[14..16].copy_from_slice(&2u16.to_le_bytes()); // reserved
+    boot[16] = 1; // num_fats
+    boot[17..19].copy_from_slice(&0u16.to_le_bytes()); // root_ent_cnt
+    boot[22..24].copy_from_slice(&0u16.to_le_bytes()); // fat_sz_16
+    boot[36..40].copy_from_slice(&512u32.to_le_bytes()); // fat_sz_32
+    let total_fat16 = 2u32 + 512u32 + 65_524u32;
+    boot[32..36].copy_from_slice(&total_fat16.to_le_bytes());
+    boot[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster
+    assert_eq!(
+        Fat32Bpb::parse(&boot),
+        Err(Fat32ParseError::NotFat32ClusterCount(65_524))
+    );
+
+    // Valid 65,525-cluster BPB with zeroed OEM, zeroed label, zeroed jmpBoot, zeroed media,
+    // zeroed boot sig, NO 0x55AA, and non-zero BPB_FSVer / BPB_Reserved MUST succeed.
+    let total_fat32 = 2u32 + 512u32 + 65_525u32;
+    boot[3..11].fill(0);
+    boot[82..90].fill(0);
+    boot[0..3].fill(0);
+    boot[21] = 0;
+    boot[42..44].copy_from_slice(&0x0102u16.to_le_bytes()); // non-zero BPB_FSVer
+    boot[52..64].fill(0xAA); // non-zero BPB_Reserved
+    boot[66] = 0; // non-0x29 BS_BootSig
+    boot[32..36].copy_from_slice(&total_fat32.to_le_bytes());
+    let bpb = Fat32Bpb::parse(&boot).unwrap();
+    assert_eq!(bpb.count_of_clusters, 65_525);
+    assert_eq!(bpb.root_cluster, 2);
+
+    // 28-bit FAT masking: non-zero top 4 bits must not break EOC, link, or FREE detection.
+    let mut b = Fat32ImageBuilder::new(512, 1, 65_525, 2);
+    b.set_fat_raw(2, 0xA000_0000 | 0x0FFF_FFF8); // root EOC with dirty high nibble
+    b.set_fat_raw(10, 0xF000_0000 | 12); // link 10 -> 12 with high nibble 0xF
+    b.set_fat_raw(12, 0xC000_0000 | 0x0FFF_FFF9); // EOC with high nibble 0xC
+    b.set_fat_raw(20, 0x5000_0000); // FREE with dirty high nibble 0x5
+    b.write_cluster(10, &vec![b'X'; 512]);
+    b.write_cluster(12, &vec![b'Y'; 512]);
+    b.write_cluster(20, b"FREE-MASKED!");
+
+    let mut root = Vec::new();
+    root.extend(Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "masked_chain.bin",
+        b"MASKED1 TXT",
+        10,
+        1024,
+    ));
+    root.extend(Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "masked_free.txt",
+        b"MASKED2 TXT",
+        20,
+        12,
+    ));
+    b.write_dir_entries(2, &root);
+
+    let mut reader = b.into_reader();
+    let session = scan_fat32_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let e_chain = session.entries.iter().find(|e| e.name == "masked_chain.bin").unwrap();
+    let mut out = Vec::new();
+    extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_chain,
+        &mut out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(out[..512].iter().all(|&x| x == b'X'));
+    assert!(out[512..].iter().all(|&x| x == b'Y'));
+
+    let e_free = session.entries.iter().find(|e| e.name == "masked_free.txt").unwrap();
+    let mut out_free = Vec::new();
+    extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_free,
+        &mut out_free,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(&out_free, b"FREE-MASKED!");
+}
+
+#[test]
+fn fat32_lfn_deleted_reconstruction_and_0x05_escape() {
+    use super::fat32::scanner::{fat32_short_name_checksum, scan_fat32_volume};
+
+    let mut b = Fat32ImageBuilder::new(512, 1, 65_525, 2);
+    // Multi-cluster root directory: 2 -> 3 (each cluster holds 16 x 32B slots).
+    b.set_fat_raw(2, 3);
+    b.set_fat_raw(3, 0x0FFF_FFFF);
+
+    let mut root_c2 = Vec::new();
+    // 1. Deleted file preceded by mismatched-checksum orphan LFN (must NOT pollute).
+    let orphan_diff = Fat32ImageBuilder::make_lfn_slots("WRONG_ORPHAN_PREFIX", 0x11, true);
+    root_c2.push(orphan_diff[0]);
+    let good_lfn = Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "deleted_long_name_ok.txt",
+        b"GOODLFN TXT",
+        10,
+        4,
+    );
+    root_c2.extend(good_lfn);
+
+    // 2. Deleted file preceded by same-checksum NUL-terminated orphan LFN (sealed naturally).
+    let raw_sealed = *b"SEALED1 TXT";
+    let chk_sealed = fat32_short_name_checksum(&raw_sealed);
+    let mut orphan_same = Fat32ImageBuilder::make_lfn_slots("old_seal.txt", chk_sealed, true);
+    root_c2.append(&mut orphan_same);
+    root_c2.extend(Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "first13chars_second_part.txt",
+        &raw_sealed,
+        11,
+        4,
+    ));
+
+    // 3. Corrupt deleted LFN (contains control char < 0x20) -> fallback to 8.3 with leading `_`.
+    let mut bad_lfn = Fat32ImageBuilder::make_lfn_slots("bad_name.txt", 0x42, true);
+    bad_lfn[0][1..3].copy_from_slice(&0x0007u16.to_le_bytes()); // BEL control char
+    root_c2.push(bad_lfn[0]);
+    root_c2.push(Fat32ImageBuilder::make_83_entry(b"\xE5ALLBACKTXT", 0x20, 0x08 | 0x10, 12, 4));
+
+    // 4. NTRes case bits (0x08 lower base, 0x10 lower ext) + non-ASCII 8.3 escape (`_xNN`).
+    root_c2.push(Fat32ImageBuilder::make_83_entry(b"\xE5OTEBK  TXT", 0x20, 0x08 | 0x10, 13, 4));
+    root_c2.push(Fat32ImageBuilder::make_83_entry(b"\xE5\x81\x82FILE BIN", 0x20, 0x00, 14, 4));
+
+    // 5. Active `0x05` escaped file in root MUST NOT be misclassified as deleted in Phase 1.
+    let mut esc_active = *b"\x05ESC    TXT";
+    root_c2.push(Fat32ImageBuilder::make_83_entry(&esc_active, 0x20, 0x00, 15, 4));
+
+    // 6. Pad cluster 2 so a cross-cluster deleted LFN starts in last slot of cluster 2
+    //    and finishes in cluster 3.
+    let raw_cross = *b"CROSSCL TXT";
+    let cross_slots = Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "cross_cluster_boundary_long_filename.txt",
+        &raw_cross,
+        16,
+        4,
+    );
+    while root_c2.len() < 15 {
+        let mut del_dummy = [0u8; 32];
+        del_dummy[0] = 0xE5;
+        del_dummy[11] = 0x08; // volume id skipped
+        root_c2.push(del_dummy);
+    }
+    assert!(cross_slots.len() >= 2);
+    root_c2.push(cross_slots[0]);
+    b.write_dir_entries(2, &root_c2);
+
+    let mut root_c3 = Vec::new();
+    root_c3.extend_from_slice(&cross_slots[1..]);
+    // Put a deleted directory containing an active `0x05` child entry to verify `0x05 -> _xE5`.
+    esc_active[0] = 0x05;
+    let del_dir_c20 = vec![Fat32ImageBuilder::make_83_entry(&esc_active, 0x20, 0x00, 21, 4)];
+    b.write_dir_entries(20, &del_dir_c20);
+    root_c3.push(Fat32ImageBuilder::make_83_entry(b"\xE5ELDIR     ", 0x10, 0x00, 20, 0));
+    b.write_dir_entries(3, &root_c3);
+
+    for c in [10u32, 11, 12, 13, 14, 15, 16, 21] {
+        b.write_cluster(c, b"DATA");
+    }
+
+    let mut reader = b.into_reader();
+    let session = scan_fat32_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let names: Vec<&str> = session.entries.iter().map(|e| e.name.as_str()).collect();
+
+    assert!(names.contains(&"deleted_long_name_ok.txt"), "got: {names:?}");
+    assert!(names.contains(&"first13chars_second_part.txt"), "got: {names:?}");
+    assert!(names.contains(&"_allback.txt"), "got: {names:?}");
+    assert!(names.contains(&"_otebk.txt"), "got: {names:?}");
+    assert!(names.contains(&"__x81_x82FILE.BIN"), "got: {names:?}");
+    assert!(names.contains(&"cross_cluster_boundary_long_filename.txt"), "got: {names:?}");
+    // Active 0x05 in root was NOT treated as deleted.
+    assert!(!session.entries.iter().any(|e| e.full_path == r"\_xE5ESC.TXT"));
+    // Active 0x05 inside deleted subdir WAS collected with _xE5 restored.
+    assert!(
+        session.entries.iter().any(|e| e.name == "_xE5ESC.TXT" && e.full_path.contains("_ELDIR")),
+        "got: {names:?}"
+    );
+}
+
+#[test]
+fn fat32_two_phase_blocks_reused_dir_and_allocated_cluster_hijack() {
+    use super::fat32::scanner::scan_fat32_volume;
+
+    let mut b = Fat32ImageBuilder::new(512, 1, 65_525, 2);
+    // Multi-cluster root directory: 2 -> 3.
+    b.set_fat_raw(2, 3);
+    b.set_fat_raw(3, 0x0FFF_FFFF);
+
+    // Live subdirectory at cluster 10 (contains an active secret file).
+    b.set_fat_raw(10, 0x0FFF_FFFF);
+    b.write_dir_entries(10, &[Fat32ImageBuilder::make_83_entry(b"SECRET  TXT", 0x20, 0, 11, 6)]);
+    b.set_fat_raw(11, 0x0FFF_FFFF);
+    b.write_cluster(11, b"ACTIVE");
+
+    // Cluster 12 is allocated to a live file (fat != 0), containing fake 8.3-looking bytes.
+    b.set_fat_raw(12, 0x0FFF_FFFF);
+    b.write_dir_entries(12, &[Fat32ImageBuilder::make_83_entry(b"HIJACK  TXT", 0x20, 0, 13, 6)]);
+
+    // Cluster 15 is a valid deleted dir containing garbage slot + 0x00 hole + valid 0xE5 file.
+    let mut garbage = [0xFFu8; 32];
+    garbage[0] = b'X';
+    garbage[11] = 0xC0; // invalid reserved attribute bits
+    let mut zero_slot = [0u8; 32];
+    zero_slot[0] = 0x00;
+    let valid_after_zero = Fat32ImageBuilder::make_83_entry(b"\xE5AFTERZ TXT", 0x20, 0x08 | 0x10, 16, 4);
+    b.write_dir_entries(15, &[garbage, zero_slot, valid_after_zero]);
+    b.write_cluster(16, b"KEEP");
+
+    let root_c2 = vec![
+        // Guard 1: deleted dir pointing to live dir cluster 10.
+        Fat32ImageBuilder::make_83_entry(b"\xE5REUSED    ", 0x10, 0, 10, 0),
+        // Guard 2: deleted dir pointing to allocated cluster 12.
+        Fat32ImageBuilder::make_83_entry(b"\xE5ALLOCD    ", 0x10, 0, 12, 0),
+        // Live dir at cluster 10.
+        Fat32ImageBuilder::make_83_entry(b"LIVEDIR    ", 0x10, 0, 10, 0),
+        // Deleted dir at cluster 15.
+        Fat32ImageBuilder::make_83_entry(b"\xE5OLDD      ", 0x10, 0, 15, 0),
+        // Guard 3: 0x00 slot inside root followed by a valid 0xE5 deleted file!
+        [0u8; 32],
+        Fat32ImageBuilder::make_83_entry(b"\xE5INROOT TXT", 0x20, 0x08 | 0x10, 17, 4),
+    ];
+    b.write_dir_entries(2, &root_c2);
+    b.write_cluster(17, b"ROOT");
+
+    // Root cluster 3 also contains a deleted file.
+    b.write_dir_entries(3, &[Fat32ImageBuilder::make_83_entry(b"\xE5C3FILE TXT", 0x20, 0x08 | 0x10, 18, 4)]);
+    b.write_cluster(18, b"CLU3");
+
+    let mut reader = b.into_reader();
+    let session = scan_fat32_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let names: Vec<&str> = session.entries.iter().map(|e| e.name.as_str()).collect();
+
+    assert!(!names.contains(&"SECRET.TXT"), "live dir hijacked: {names:?}");
+    assert!(!names.contains(&"HIJACK.TXT"), "allocated cluster hijacked: {names:?}");
+    assert!(names.contains(&"_afterz.txt"), "0x00 stopped deleted dir scan: {names:?}");
+    assert!(names.contains(&"_inroot.txt"), "0x00 stopped root scan: {names:?}");
+    assert!(names.contains(&"_c3file.txt"), "multi-cluster root skipped c3: {names:?}");
+    assert_eq!(session.entries.len(), 3, "unexpected garbage entries: {names:?}");
+}
+
+#[test]
+fn fat32_cycle_protection_and_high_cluster_cleared_downgrade() {
+    use super::fat32::scanner::{extract_fat32_file_to_writer_with_options, scan_fat32_volume};
+
+    // > 65,535 clusters triggers DIR_FstClusHI clearing suspicion on deleted entries with hi == 0.
+    let mut b = Fat32ImageBuilder::new(512, 1, 66_000, 2);
+
+    // Self-loop file (cluster 10 -> 10) and multi-node cycle file (20 -> 21 -> 20).
+    b.set_fat_raw(10, 10);
+    b.write_cluster(10, &vec![b'S'; 512]);
+    b.set_fat_raw(20, 21);
+    b.set_fat_raw(21, 20);
+    b.write_cluster(20, &vec![b'A'; 512]);
+    b.write_cluster(21, &vec![b'B'; 512]);
+
+    // Cyclic directory (30 -> 31 -> 30) containing a deleted file.
+    b.set_fat_raw(30, 31);
+    b.set_fat_raw(31, 30);
+    b.write_dir_entries(30, &[Fat32ImageBuilder::make_83_entry(b"\xE5NCYCL  TXT", 0x20, 0x08 | 0x10, 32, 4)]);
+    b.write_cluster(32, b"CYCL");
+
+    // Deleted single-cluster file with high cluster intact (cluster 65537 = (1 << 16) | 1).
+    let high_cluster = 65_537u32;
+    b.write_cluster(high_cluster, b"HIGH-CLUSTER-OK!");
+
+    // Deleted multi-cluster file whose FAT chain is zeroed and collides with allocated cluster 41.
+    b.set_fat_raw(40, 0);
+    b.set_fat_raw(41, 0x0FFF_FFFF); // allocated to another live file!
+    b.write_cluster(40, &vec![b'P'; 512]);
+    b.write_cluster(41, &vec![b'Z'; 512]);
+
+    // Deleted single-cluster file with hi == 0 && lo == 50 (honest Partial + fragmentation_uncertain).
+    b.write_cluster(50, b"LOW-CLU-CONTENT!");
+
+    let root = vec![
+        Fat32ImageBuilder::make_83_entry(b"\xE5ELFL   BIN", 0x20, 0x08 | 0x10, 10, 2048),
+        Fat32ImageBuilder::make_83_entry(b"\xE5YCLE2  BIN", 0x20, 0x08 | 0x10, 20, 2048),
+        Fat32ImageBuilder::make_83_entry(b"CYCDIR     ", 0x10, 0, 30, 0),
+        Fat32ImageBuilder::make_83_entry(b"\xE5IGHOK  TXT", 0x20, 0x08 | 0x10, high_cluster, 16),
+        Fat32ImageBuilder::make_83_entry(b"\xE5OWHI   TXT", 0x20, 0x08 | 0x10, 50, 16),
+        Fat32ImageBuilder::make_83_entry(b"\xE5EROCL  BIN", 0x20, 0x08 | 0x10, 0, 128),
+        Fat32ImageBuilder::make_83_entry(b"\xE5MPTY   TXT", 0x20, 0x08 | 0x10, 0, 0),
+        Fat32ImageBuilder::make_83_entry(b"\xE5ITALL  BIN", 0x20, 0x08 | 0x10, 40, 1024),
+    ];
+    b.write_dir_entries(2, &root);
+
+    let mut reader = b.into_reader();
+    let session = scan_fat32_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+
+    // Cyclic dir terminated and discovered deleted child file.
+    assert!(session.entries.iter().any(|e| e.name == "_ncycl.txt"));
+
+    // High cluster intact => Good.
+    let e_high = session.entries.iter().find(|e| e.name == "_ighok.txt").unwrap();
+    assert_eq!(e_high.health, FileHealth::Good);
+    assert!(!e_high.fragmentation_uncertain);
+
+    // Deleted entry on >65535-cluster volume with fst_clus_hi == 0 => Partial + fragmentation_uncertain.
+    let e_low = session.entries.iter().find(|e| e.name == "_owhi.txt").unwrap();
+    assert_eq!(e_low.health, FileHealth::Partial);
+    assert!(e_low.fragmentation_uncertain);
+    let mut low_out = Vec::new();
+    extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_low,
+        &mut low_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(&low_out, b"LOW-CLU-CONTENT!");
+
+    // first_cluster == 0 && file_size > 0 => Overwritten + MissingDataMapping on extract.
+    let e_zero = session.entries.iter().find(|e| e.name == "_erocl.bin").unwrap();
+    assert_eq!(e_zero.health, FileHealth::Overwritten);
+    let err = extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_zero,
+        &mut Vec::new(),
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err, ExtractError::MissingDataMapping);
+
+    // Empty file => Good.
+    let e_empty = session.entries.iter().find(|e| e.name == "_mpty.txt").unwrap();
+    assert_eq!(e_empty.health, FileHealth::Good);
+
+    // Cleared-FAT multi-cluster file stops before allocated cluster 41 and counts shortfall in bad_bytes.
+    let e_hit = session.entries.iter().find(|e| e.name == "_itall.bin").unwrap();
+    assert!(e_hit.fragmentation_uncertain);
+    let mut hit_out = Vec::new();
+    let hit_rep = extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_hit,
+        &mut hit_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(hit_rep.bytes_written, 1024);
+    assert_eq!(hit_rep.bad_bytes, 512);
+    assert!(hit_out[..512].iter().all(|&x| x == b'P'));
+    assert!(hit_out[512..].iter().all(|&x| x == 0));
+
+    // Cyclic files terminate and report bad_bytes for missing tail.
+    let e_self = session.entries.iter().find(|e| e.name == "_elfl.bin").unwrap();
+    let mut self_out = Vec::new();
+    let self_rep = extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_self,
+        &mut self_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(self_rep.bytes_written, 2048);
+    assert_eq!(self_rep.bad_bytes, 1536);
+
+    let e_cyc2 = session.entries.iter().find(|e| e.name == "_ycle2.bin").unwrap();
+    let mut cyc2_out = Vec::new();
+    let cyc2_rep = extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reader,
+        e_cyc2,
+        &mut cyc2_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(cyc2_rep.bytes_written, 2048);
+    assert_eq!(cyc2_rep.bad_bytes, 1024);
+}
+
+#[test]
+fn fat32_slot_reuse_bad_sector_recycle_bin_and_remote_worker_roundtrip() {
+    use super::export::{
+        run_export_with_reader, ExportFilesRequest, ExportPathMode, RecoveryOpPhase,
+        RecoverySessionBackend,
+    };
+    use super::fat32::scanner::{extract_fat32_file_to_writer_with_options, scan_fat32_volume};
+    use super::win_volume::VolumeIdentityInfo;
+    use super::worker_protocol::{
+        serve_worker_loop, RemoteVolumeClient, RemoteVolumeReader, WorkerOpenError,
+        WorkerVolumeOpener,
+    };
+    use super::RecoveryEngineSession;
+
+    struct SparseMockOpener {
+        reader: SparseVolumeReader,
+        open_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        close_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WorkerVolumeOpener for SparseMockOpener {
+        type Volume = TrackingVolume<SparseVolumeReader>;
+
+        fn open_volume(
+            &mut self,
+            _drive_letter: char,
+            _cancel_flag: std::sync::Arc<AtomicBool>,
+        ) -> Result<Self::Volume, WorkerOpenError> {
+            self.open_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(TrackingVolume {
+                inner: self.reader.clone(),
+                live_bitmap: None,
+                close_count: std::sync::Arc::clone(&self.close_count),
+            })
+        }
+    }
+
+    let mut b = Fat32ImageBuilder::new(512, 1, 65_525, 2);
+
+    // 1. Regular deleted file for bad-sector export & slot-reuse test.
+    let payload = b"FAT32-EXPORT-AND-REMOTE-WORKER-PAYLOAD!";
+    let mut c10 = vec![0u8; 512];
+    c10[..payload.len()].copy_from_slice(payload);
+    b.write_cluster(10, &c10);
+
+    // 2. $RECYCLE.BIN with $I12345 (cluster 31) and $R12345 (cluster 32).
+    let dollar_i = build_dollar_i_v2(r"F:\Photos\sunset.txt", 11, FT_STD_MODIFIED);
+    b.set_fat_raw(30, 0x0FFF_FFFF);
+    b.set_fat_raw(31, 0x0FFF_FFFF);
+    b.write_cluster(31, &dollar_i);
+    b.write_cluster(32, b"SUNSET-DATA");
+    let mut rbin = Vec::new();
+    rbin.extend(Fat32ImageBuilder::make_file_with_lfn(
+        false,
+        "$I12345",
+        b"$I12345    ",
+        31,
+        dollar_i.len() as u32,
+    ));
+    rbin.extend(Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "$R12345",
+        b"$R12345    ",
+        32,
+        11,
+    ));
+    b.write_dir_entries(30, &rbin);
+
+    let mut root = Vec::new();
+    root.extend(Fat32ImageBuilder::make_file_with_lfn(
+        true,
+        "report_fat32.txt",
+        b"REPORT1 TXT",
+        10,
+        payload.len() as u32,
+    ));
+    let mut rb_dir = Fat32ImageBuilder::make_lfn_slots(
+        "$RECYCLE.BIN",
+        super::fat32::scanner::fat32_short_name_checksum(b"$RECYC~1   "),
+        false,
+    );
+    rb_dir.push(Fat32ImageBuilder::make_83_entry(b"$RECYC~1   ", 0x10, 0, 30, 0));
+    root.extend(rb_dir);
+    b.write_dir_entries(2, &root);
+
+    let c10_off = b.cluster_off(10);
+    let mut sectors_reused = b.sectors.clone();
+    let reader = b.into_reader();
+
+    // Scan and verify $RECYCLE.BIN restoration + hidden $I.
+    let mut scan_r = reader.clone();
+    let session = scan_fat32_volume(&mut scan_r, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let e_report = session.entries.iter().find(|e| e.name == "report_fat32.txt").unwrap();
+    let e_rb = session.entries.iter().find(|e| e.name == "sunset.txt").unwrap();
+    assert!(e_rb.from_recycle_bin);
+    assert_eq!(e_rb.full_path, r"F:\Photos\sunset.txt");
+    let page = session.query_entries(&RecoveryQuery::default());
+    assert!(!page.items.iter().any(|e| e.name == "$I12345"));
+
+    // Slot reuse guard: overwrite first byte 0xE5 -> b'R' on disk => RecordReused.
+    let slot_off = session.locators[&e_report.frn].dir_entry_disk_offset;
+    let sec_idx = slot_off / 512;
+    let in_sec = (slot_off % 512) as usize;
+    sectors_reused.get_mut(&sec_idx).unwrap()[in_sec] = b'R';
+    let mut reused_r = SparseVolumeReader::from_map(512, reader.volume_size, sectors_reused);
+    let reused_err = extract_fat32_file_to_writer_with_options(
+        &session,
+        &mut reused_r,
+        e_report,
+        &mut Vec::new(),
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(reused_err, ExtractError::RecordReused { now_in_use: true, .. }));
+
+    // Bad-sector export records partial_bad_bytes.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dest = tmp.path().join("fat32_out");
+    std::fs::create_dir_all(&dest).unwrap();
+    let src_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{FAT32_SRC}\".to_string()),
+        filesystem: Some("FAT32".to_string()),
+        ..Default::default()
+    };
+    let dst_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{FAT32_DST}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let mut faulty = FaultInjectingReader::new(reader.clone());
+    faulty.inject_media_fault(c10_off..c10_off + 512);
+    let exp_bad = run_export_with_reader(
+        &session,
+        &mut faulty,
+        &src_vol,
+        &dst_vol,
+        &ExportFilesRequest {
+            target_dir: dest.to_string_lossy().into_owned(),
+            frns: vec![e_report.frn],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        1,
+        &AtomicBool::new(false),
+        None,
+        None,
+        |_| {},
+    );
+    assert_eq!(exp_bad.phase, RecoveryOpPhase::Completed);
+    assert_eq!(exp_bad.partial_count, 1);
+    assert_eq!(exp_bad.total_bad_bytes, payload.len() as u64);
+
+    // RemoteVolumeClient <-> Worker loop end-to-end roundtrip.
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (client_stream, server_stream) = memory_duplex_pair();
+    let srv_cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut opener = SparseMockOpener {
+        reader,
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let server = std::thread::spawn(move || {
+        let mut s = server_stream;
+        serve_worker_loop(&mut s, &mut opener, srv_cancel)
+    });
+
+    let mut client = RemoteVolumeClient::new(client_stream);
+    let remote_session = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'F', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let s = scan_fat32_volume(&mut remote, &NtfsScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+        RecoveryEngineSession::Fat32(s)
+    };
+    let remote_entry = remote_session
+        .entries()
+        .iter()
+        .find(|e| e.name == "sunset.txt")
+        .cloned()
+        .unwrap();
+    let dest2 = tmp.path().join("fat32_remote");
+    std::fs::create_dir_all(&dest2).unwrap();
+    {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'F', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let res = run_export_with_reader(
+            &remote_session,
+            &mut remote,
+            &src_vol,
+            &dst_vol,
+            &ExportFilesRequest {
+                target_dir: dest2.to_string_lossy().into_owned(),
+                frns: vec![remote_entry.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            2,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        );
+        assert_eq!(res.phase, RecoveryOpPhase::Completed);
+        assert_eq!(res.succeeded_count, 1);
+        assert_eq!(res.total_bad_bytes, 0);
+        assert_eq!(
+            std::fs::read(&res.exported_items[0].saved_path).unwrap(),
+            b"SUNSET-DATA"
+        );
+    }
+    drop(client);
+    let _ = server.join();
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+// =========================================================================
+// Phase 2 / Batch 2: File Signature Carving (Deep Scan) Fixtures & Tests
+// =========================================================================
+
+fn make_synth_jpeg(with_exif_thumb: bool, entropy_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    if with_exif_thumb {
+        // APP1 segment containing an embedded EXIF thumbnail with its own FF D8 .. FF D9!
+        let mut app1_body = b"Exif\0\0THUMB".to_vec();
+        app1_body.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xD9]);
+        app1_body.extend_from_slice(b"TAIL");
+        let seg_len = (app1_body.len() + 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&app1_body);
+    }
+    // Non-standard APP13 segment (anti-over-defense check)
+    out.extend_from_slice(&[0xFF, 0xED, 0x00, 0x06, b'A', b'P', b'P', b'X']);
+    // SOS header
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+    // Entropy data with byte stuffing (FF 00) and RST0 (FF D0)
+    out.extend_from_slice(&[0xFF, 0x00, 0x12, 0xFF, 0xD0, 0x34]);
+    out.extend_from_slice(entropy_bytes);
+    // Real EOI
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+fn make_synth_png(extra_payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    // IHDR (len 13)
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+    // IDAT
+    out.extend_from_slice(&(extra_payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(extra_payload);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    // IEND (len 0)
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out
+}
+
+fn make_synth_gif() -> Vec<u8> {
+    let mut out = b"GIF89a".to_vec();
+    out.extend_from_slice(&2u16.to_le_bytes()); // width = 2
+    out.extend_from_slice(&2u16.to_le_bytes()); // height = 2
+    out.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag + size 0 => 6 bytes GCT
+    out.extend_from_slice(&[0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00]);
+    // Graphic Control Extension
+    out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    // Image Descriptor + LZW min code size 2 + subblock + terminator
+    out.push(0x2C);
+    out.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0, 0]);
+    out.extend_from_slice(&[2, 3, 0xAA, 0xBB, 0xCC, 0]);
+    // Trailer
+    out.push(0x3B);
+    out
+}
+
+fn make_synth_webp(payload: &[u8]) -> Vec<u8> {
+    let mut body = b"WEBP".to_vec();
+    body.extend_from_slice(b"VP8L");
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(payload);
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn make_synth_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let lfh_off = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // ver
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u32.to_le_bytes()); // time/date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+        cd.extend_from_slice(&0u16.to_le_bytes()); // iattr
+        cd.extend_from_slice(&0u32.to_le_bytes()); // eattr
+        cd.extend_from_slice(&lfh_off.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend(cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // comment len = 2
+    out.extend_from_slice(b"OK");
+    out
+}
+
+fn make_synth_7z(payload_len: usize, next_hdr_len: usize) -> Vec<u8> {
+    let mut out = vec![0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04];
+    out.extend_from_slice(&0u32.to_le_bytes()); // start header crc
+    out.extend_from_slice(&(payload_len as u64).to_le_bytes());
+    out.extend_from_slice(&(next_hdr_len as u64).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // next header crc
+    out.resize(32 + payload_len + next_hdr_len, 0x5A);
+    out
+}
+
+fn make_synth_isobmff(brand: &[u8; 4], mdat_payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // ftyp box (20 bytes)
+    out.extend_from_slice(&20u32.to_be_bytes());
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(brand);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(brand);
+    // wide/free box (8 bytes) - anti-over-defense check
+    out.extend_from_slice(&8u32.to_be_bytes());
+    out.extend_from_slice(b"wide");
+    // mdat box
+    out.extend_from_slice(&((8 + mdat_payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(mdat_payload);
+    // moov box (16 bytes)
+    out.extend_from_slice(&16u32.to_be_bytes());
+    out.extend_from_slice(b"moov");
+    out.extend_from_slice(b"MOOVDATA");
+    out
+}
+
+fn make_synth_sqlite(page_size: u16, page_count: u32) -> Vec<u8> {
+    let actual_ps = if page_size == 1 {
+        65_536usize
+    } else {
+        usize::from(page_size)
+    };
+    let mut out = vec![0u8; actual_ps * (page_count as usize)];
+    out[0..16].copy_from_slice(b"SQLite format 3\0");
+    out[16..18].copy_from_slice(&page_size.to_be_bytes());
+    out[28..32].copy_from_slice(&page_count.to_be_bytes());
+    out
+}
+
+fn write_at_sparse(
+    sectors: &mut std::collections::BTreeMap<u64, Vec<u8>>,
+    bps: usize,
+    abs_off: u64,
+    data: &[u8],
+) {
+    let bps_u64 = bps as u64;
+    let mut rem = data;
+    let mut cur = abs_off;
+    while !rem.is_empty() {
+        let sec = cur / bps_u64;
+        let in_sec = (cur % bps_u64) as usize;
+        let take = (bps - in_sec).min(rem.len());
+        let buf = sectors.entry(sec).or_insert_with(|| vec![0u8; bps]);
+        buf[in_sec..in_sec + take].copy_from_slice(&rem[..take]);
+        cur += take as u64;
+        rem = &rem[take..];
+    }
+}
+
+#[test]
+fn carving_jpeg_skips_embedded_exif_thumbnail_and_crosses_4mib_boundary() {
+    use super::carving::scanner::{
+        extract_carved_file_to_writer_with_options, scan_carving_volume, CarvingScanOptions,
+    };
+
+    const MIB4: u64 = 4 * 1024 * 1024;
+    let jpeg = make_synth_jpeg(true, &vec![0xAB; 1200]);
+    let png = make_synth_png(&vec![0xCD; 1200]);
+    let mp4 = make_synth_isobmff(b"isom", &vec![0xEF; 1200]);
+    let zip = make_synth_zip(&[("notes.txt", &vec![b'Z'; 1200])]);
+
+    let mut sectors = std::collections::BTreeMap::new();
+    let j_off = MIB4 - 512;
+    let p_off = MIB4 * 2 - 512;
+    let m_off = MIB4 * 3 - 512;
+    let z_off = MIB4 * 4 - 512;
+    write_at_sparse(&mut sectors, 512, j_off, &jpeg);
+    write_at_sparse(&mut sectors, 512, p_off, &png);
+    write_at_sparse(&mut sectors, 512, m_off, &mp4);
+    write_at_sparse(&mut sectors, 512, z_off, &zip);
+
+    let mut reader = SparseVolumeReader::from_map(512, MIB4 * 4 + 64 * 1024, sectors);
+    let session = scan_carving_volume(
+        &mut reader,
+        &CarvingScanOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!session.stats.bitmap_used);
+    assert_eq!(session.entries.len(), 4);
+
+    for (ext, expected) in [
+        ("jpg", &jpeg),
+        ("png", &png),
+        ("mp4", &mp4),
+        ("zip", &zip),
+    ] {
+        let entry = session.entries.iter().find(|e| e.extension == ext).unwrap();
+        assert_eq!(entry.health, FileHealth::Partial);
+        assert!(entry.fragmentation_uncertain);
+        assert_eq!(entry.file_size, expected.len() as u64);
+        let mut out = Vec::new();
+        extract_carved_file_to_writer_with_options(
+            &session,
+            &mut reader,
+            entry,
+            &mut out,
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(&out, expected, "byte mismatch for {ext}");
+    }
+}
+
+#[test]
+fn carving_office_zip_pdf_mp4_7z_webp_gif_sqlite_exact_boundaries() {
+    use super::carving::scanner::{
+        extract_carved_file_to_writer_with_options, scan_carving_volume, CarvingScanOptions,
+    };
+
+    let embedded_png = make_synth_png(b"INSIDE-DOCX");
+    let docx = make_synth_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", b"<w:document/>"),
+        ("word/media/img.png", &embedded_png),
+    ]);
+    let xlsx = make_synth_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("xl/workbook.xml", b"<workbook/>"),
+    ]);
+    let pptx = make_synth_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("ppt/presentation.xml", b"<p:presentation/>"),
+    ]);
+    let zip1 = make_synth_zip(&[("one.txt", b"FIRST-ZIP-DATA")]);
+    let zip2 = make_synth_zip(&[("two.txt", b"SECOND-ZIP-DATA")]);
+
+    let pdf1 = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n2 0 obj<<>>endobj\n%%EOF\n".to_vec();
+    let pdf2 = b"%PDF-2.0\n1 0 obj<<>>endobj\n%%EOF\n".to_vec();
+    let mp4 = make_synth_isobmff(b"mp42", b"MP4-STREAM");
+    let mov = make_synth_isobmff(b"qt  ", b"MOV-STREAM");
+    let webp = make_synth_webp(b"WEBP-IMAGE-DATA!");
+    let sevenz = make_synth_7z(128, 32);
+    let gif = make_synth_gif();
+    let sqlite = make_synth_sqlite(512, 3);
+
+    let mut disk = Vec::new();
+    let mut push_aligned = |blob: &[u8]| {
+        disk.extend_from_slice(blob);
+        let pad = (512 - (disk.len() % 512)) % 512;
+        disk.resize(disk.len() + pad, 0);
+    };
+    push_aligned(&docx);
+    push_aligned(&xlsx);
+    push_aligned(&pptx);
+    push_aligned(&zip1);
+    push_aligned(&zip2);
+    push_aligned(&pdf1);
+    push_aligned(&pdf2);
+    push_aligned(&mp4);
+    push_aligned(&mov);
+    push_aligned(&webp);
+    push_aligned(&sevenz);
+    push_aligned(&gif);
+    push_aligned(&sqlite);
+
+    let mut reader = SliceVolumeReader::new(&disk, 512).unwrap();
+    let session = scan_carving_volume(
+        &mut reader,
+        &CarvingScanOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+
+    // Ensure embedded PNG inside DOCX was NOT double-carved.
+    assert!(!session.entries.iter().any(|e| e.extension == "png"));
+
+    let mut check = |ext: &str, expected: &[u8], nth: usize| {
+        let matches: Vec<_> = session.entries.iter().filter(|e| e.extension == ext).collect();
+        let entry = matches[nth];
+        assert_eq!(entry.file_size, expected.len() as u64, "len mismatch for {ext}[{nth}]");
+        let mut out = Vec::new();
+        extract_carved_file_to_writer_with_options(
+            &session,
+            &mut reader,
+            entry,
+            &mut out,
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out.as_slice(), expected, "bytes mismatch for {ext}[{nth}]");
+    };
+
+    check("docx", &docx, 0);
+    check("xlsx", &xlsx, 0);
+    check("pptx", &pptx, 0);
+    check("zip", &zip1, 0);
+    check("zip", &zip2, 1);
+    check("pdf", &pdf1, 0);
+    check("pdf", &pdf2, 1);
+    check("mp4", &mp4, 0);
+    check("mov", &mov, 0);
+    check("webp", &webp, 0);
+    check("7z", &sevenz, 0);
+    check("gif", &gif, 0);
+    check("sqlite", &sqlite, 0);
+    assert_eq!(session.entries.len(), 13);
+}
+
+#[test]
+fn carving_free_space_filter_skips_live_clusters_across_ntfs_exfat_fat32() {
+    use super::carving::scanner::{scan_carving_volume, CarvingScanOptions};
+
+    let live_jpg = make_synth_jpeg(false, b"LIVE");
+    let free_jpg = make_synth_jpeg(false, b"FREE");
+
+    // 1. NTFS: cluster 20 live (bitmap bit 20 = 1), cluster 22 free (bit 22 = 0).
+    let mut ntfs = NtfsImageBuilder::new(
+        512,
+        1,
+        32,
+        vec![DataRun {
+            lcn: Some(1),
+            cluster_count: 16,
+        }],
+    );
+    ntfs.write_cluster(20, &live_jpg);
+    ntfs.write_cluster(22, &free_jpg);
+    let mut bm_bytes = vec![0u8; 8];
+    bm_bytes[20 / 8] |= 1 << (20 % 8);
+    let bm = VolumeBitmapView::from_bytes(bm_bytes, 64).unwrap();
+    let mut ntfs_r = SliceVolumeReader::new(&ntfs.volume, 512).unwrap();
+    let ntfs_opts = CarvingScanOptions {
+        base: NtfsScanOptions {
+            external_bitmap: Some(bm),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ntfs_s = scan_carving_volume(&mut ntfs_r, &ntfs_opts, &AtomicBool::new(false)).unwrap();
+    assert!(ntfs_s.stats.bitmap_used);
+    assert_eq!(ntfs_s.source_fs_hint, "NTFS");
+    assert_eq!(ntfs_s.entries.len(), 1);
+    assert_eq!(ntfs_s.locators[&1].byte_offset, 22 * 512);
+
+    // 2. exFAT: cluster 5 live (allocated in bitmap), cluster 8 free.
+    let mut exfat = ExfatImageBuilder::new(9, 0, 20);
+    exfat.write_bitmap_cluster(3, &[2, 3, 5]);
+    exfat.write_dir_entries(2, &[ExfatImageBuilder::make_bitmap_entry(3, 3)]);
+    exfat.write_cluster(5, &live_jpg);
+    exfat.write_cluster(8, &free_jpg);
+    let mut exfat_r = SliceVolumeReader::new(&exfat.volume, 512).unwrap();
+    let exfat_s =
+        scan_carving_volume(&mut exfat_r, &CarvingScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+    assert!(exfat_s.stats.bitmap_used);
+    assert_eq!(exfat_s.source_fs_hint, "exFAT");
+    assert_eq!(exfat_s.entries.len(), 1);
+    assert_eq!(exfat_s.locators[&1].byte_offset, exfat.cluster_off(8) as u64);
+
+    // 3. FAT32: cluster 10 live (fat != 0), cluster 12 free (fat == 0).
+    let mut fat32 = Fat32ImageBuilder::new(512, 1, 65_525, 2);
+    fat32.set_fat_raw(10, 0x0FFF_FFFF);
+    fat32.write_cluster(10, &live_jpg);
+    fat32.write_cluster(12, &free_jpg);
+    let free_off = fat32.cluster_off(12);
+    let mut fat32_r = fat32.into_reader();
+    let fat32_s =
+        scan_carving_volume(&mut fat32_r, &CarvingScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+    assert!(fat32_s.stats.bitmap_used);
+    assert_eq!(fat32_s.source_fs_hint, "FAT32");
+    assert_eq!(fat32_s.entries.len(), 1);
+    assert_eq!(fat32_s.locators[&1].byte_offset, free_off);
+
+    // 4. RAW fallback: no valid BPB => bitmap_used == false, carves both!
+    let mut raw = vec![0u8; 4096];
+    raw[512..512 + live_jpg.len()].copy_from_slice(&live_jpg);
+    raw[2048..2048 + free_jpg.len()].copy_from_slice(&free_jpg);
+    let mut raw_r = SliceVolumeReader::new(&raw, 512).unwrap();
+    let raw_s =
+        scan_carving_volume(&mut raw_r, &CarvingScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+    assert!(!raw_s.stats.bitmap_used);
+    assert_eq!(raw_s.source_fs_hint, "RAW");
+    assert_eq!(raw_s.entries.len(), 2);
+}
+
+#[test]
+fn carving_noise_zero_false_positives_cap_preview_cancel_and_remote_worker() {
+    use super::carving::scanner::{
+        extract_carved_file_to_writer_with_options, scan_carving_volume, CarvingScanOptions,
+    };
+    use super::export::{
+        run_export_with_reader, run_preview_with_reader, ExportFilesRequest, ExportPathMode,
+        PreviewPayloadDto, RecoveryOpPhase, RecoverySessionBackend,
+    };
+    use super::export_policy::PreviewMode;
+    use super::win_volume::VolumeIdentityInfo;
+    use super::worker_protocol::{
+        serve_worker_loop, RemoteVolumeClient, RemoteVolumeReader,
+    };
+    use super::RecoveryEngineSession;
+
+    // 1. 16 MiB deterministic pseudo-random noise => 0 false positives.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut noise = vec![0u8; 16 * 1024 * 1024];
+    for chunk in noise.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    let mut noise_r = SliceVolumeReader::new(&noise, 512).unwrap();
+    let noise_s =
+        scan_carving_volume(&mut noise_r, &CarvingScanOptions::default(), &AtomicBool::new(false))
+            .unwrap();
+    assert_eq!(noise_s.entries.len(), 0);
+
+    // 2. Cap enforcement, blocked PDF 0-read preview, slot reuse, bad sector, cancel, and remote worker.
+    let pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n".to_vec();
+    let jpg = make_synth_jpeg(false, &vec![b'R'; 700]);
+    let png = make_synth_png(b"PNG-CAP");
+    let mut disk = vec![0u8; 16 * 512];
+    disk[0..pdf.len()].copy_from_slice(&pdf);
+    disk[2 * 512..2 * 512 + jpg.len()].copy_from_slice(&jpg);
+    disk[4 * 512..4 * 512 + png.len()].copy_from_slice(&png);
+    disk[6 * 512..6 * 512 + png.len()].copy_from_slice(&png);
+    disk[8 * 512..8 * 512 + jpg.len()].copy_from_slice(&jpg);
+
+    let mut cap_r = SliceVolumeReader::new(&disk, 512).unwrap();
+    let cap_opts = CarvingScanOptions {
+        max_entries: 3,
+        ..Default::default()
+    };
+    let cap_s = scan_carving_volume(&mut cap_r, &cap_opts, &AtomicBool::new(false)).unwrap();
+    assert_eq!(cap_s.entries.len(), 3);
+    assert!(cap_s.truncated_by_cap);
+
+    // Preview carved PDF => Blocked with 0 disk reads.
+    let pdf_entry = cap_s.entries.iter().find(|e| e.extension == "pdf").unwrap();
+    let mut counting_r = CountingVolumeReader::new(SliceVolumeReader::new(&disk, 512).unwrap());
+    let prev = run_preview_with_reader(
+        &cap_s,
+        &mut counting_r,
+        pdf_entry,
+        PreviewMode::Auto,
+        false,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(matches!(prev.payload, PreviewPayloadDto::Blocked { .. }));
+    assert_eq!(counting_r.bytes_read, 0);
+
+    // Header overwrite => RecordReused.
+    let jpg_entry = cap_s.entries.iter().find(|e| e.extension == "jpg").unwrap();
+    let mut mutated = disk.clone();
+    mutated[2 * 512] = 0x00;
+    let mut mut_r = SliceVolumeReader::new(&mutated, 512).unwrap();
+    let err = extract_carved_file_to_writer_with_options(
+        &cap_s,
+        &mut mut_r,
+        jpg_entry,
+        &mut Vec::new(),
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExtractError::RecordReused { now_in_use: true, .. }));
+
+    // Bad sector on 2nd sector of multi-sector JPEG => zero-filled + counted in bad_bytes.
+    let mut faulty = FaultInjectingReader::new(SliceVolumeReader::new(&disk, 512).unwrap());
+    faulty.inject_media_fault(3 * 512..4 * 512);
+    let mut bad_out = Vec::new();
+    let bad_rep = extract_carved_file_to_writer_with_options(
+        &cap_s,
+        &mut faulty,
+        jpg_entry,
+        &mut bad_out,
+        &AtomicBool::new(false),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(bad_rep.bad_bytes, (jpg.len() as u64) - 512);
+    assert!(bad_out[512..].iter().all(|&b| b == 0));
+
+    // Immediate cancel.
+    let cancel = AtomicBool::new(true);
+    let mut cancel_r = SliceVolumeReader::new(&disk, 512).unwrap();
+    let cancel_s = scan_carving_volume(&mut cancel_r, &CarvingScanOptions::default(), &cancel).unwrap();
+    assert!(cancel_s.stats.cancelled);
+    assert!(cancel_s.entries.is_empty());
+
+    // RemoteVolumeClient <-> Worker loop end-to-end roundtrip.
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (client_stream, server_stream) = memory_duplex_pair();
+    let srv_cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut opener = ImageMockOpener {
+        data: std::sync::Arc::new(disk),
+        sector_size: 512,
+        live_bitmap: None,
+        media_faults: Vec::new(),
+        disconnect_at: None,
+        access_denied: false,
+        open_count: std::sync::Arc::clone(&opens),
+        close_count: std::sync::Arc::clone(&closes),
+    };
+    let server = std::thread::spawn(move || {
+        let mut s = server_stream;
+        serve_worker_loop(&mut s, &mut opener, srv_cancel)
+    });
+
+    let mut client = RemoteVolumeClient::new(client_stream);
+    let remote_session = {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'H', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let s = scan_carving_volume(
+            &mut remote,
+            &CarvingScanOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        RecoveryEngineSession::Carving(s)
+    };
+    let remote_jpg = remote_session
+        .entries()
+        .iter()
+        .find(|e| e.extension == "jpg")
+        .cloned()
+        .unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{CARVE_SRC}\".to_string()),
+        ..Default::default()
+    };
+    let dst_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{CARVE_DST}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    {
+        let mut remote =
+            RemoteVolumeReader::open(&mut client, 'H', std::sync::Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        let res = run_export_with_reader(
+            &remote_session,
+            &mut remote,
+            &src_vol,
+            &dst_vol,
+            &ExportFilesRequest {
+                target_dir: tmp.path().to_string_lossy().into_owned(),
+                frns: vec![remote_jpg.frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            |_| {},
+        );
+        assert_eq!(res.phase, RecoveryOpPhase::Completed);
+        assert_eq!(res.succeeded_count, 1);
+        assert_eq!(std::fs::read(&res.exported_items[0].saved_path).unwrap(), jpg);
+    }
+    drop(client);
+    let _ = server.join();
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        closes.load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+// ===========================================================================
+// Batch 3: Offline Disk Image & Virtual Disk (.img / .vhd / .vhdx) Tests
+// ===========================================================================
+
+fn build_synth_ntfs_volume(deleted_name: &str, payload: &[u8]) -> Vec<u8> {
+    let mft_runs = vec![DataRun {
+        lcn: Some(4),
+        cluster_count: 16,
+    }];
+    let mut b = NtfsImageBuilder::new(512, 8, 64, mft_runs);
+    let bpc = b.bytes_per_cluster as usize;
+    let payload_clusters = payload.len().div_ceil(bpc).max(1) as u64;
+    let mut padded = payload.to_vec();
+    padded.resize(payload_clusters as usize * bpc, 0);
+    b.write_cluster(30, &padded);
+
+    let rec = build_mft_record(
+        1024,
+        2,
+        0, // deleted (not in use)
+        0,
+        0,
+        &[
+            build_std_info(0, 0, 0),
+            build_file_name(5, 1, deleted_name, 3, 0, 0, payload.len() as u64),
+            build_non_resident_attr(
+                ATTR_DATA,
+                "",
+                0,
+                0,
+                payload_clusters - 1,
+                payload_clusters * bpc as u64,
+                payload.len() as u64,
+                payload.len() as u64,
+                &[DataRun {
+                    lcn: Some(30),
+                    cluster_count: payload_clusters,
+                }],
+            ),
+        ],
+        false,
+    );
+    b.write_mft_record(24, &rec);
+    b.volume
+}
+
+fn build_synth_exfat_volume(deleted_name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut b = ExfatImageBuilder::new(9, 1, 64); // 512B sector, 1024B cluster
+    b.write_bitmap_cluster(3, &[2, 3, 4, 5]); // clusters 2,3,4,5 allocated; 6+ free
+    let bpc = b.bytes_per_cluster as usize;
+    let mut padded = payload.to_vec();
+    let clusters_needed = payload.len().div_ceil(bpc).max(1) as u32;
+    padded.resize(clusters_needed as usize * bpc, 0);
+    b.write_cluster(10, &padded);
+
+    let mut slots = vec![ExfatImageBuilder::make_bitmap_entry(3, 8)];
+    slots.extend(ExfatImageBuilder::make_entry_set(
+        true,
+        deleted_name,
+        0x20,
+        true,
+        10,
+        payload.len() as u64,
+        payload.len() as u64,
+        0,
+    ));
+    b.write_dir_entries(2, &slots);
+    b.volume
+}
+
+fn build_synth_vhd_footer(current_size: u64, disk_type: u32, data_offset: u64) -> [u8; 512] {
+    let mut f = [0u8; 512];
+    f[0..8].copy_from_slice(b"conectix");
+    f[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    f[16..24].copy_from_slice(&data_offset.to_be_bytes());
+    f[40..48].copy_from_slice(&current_size.to_be_bytes());
+    f[48..56].copy_from_slice(&current_size.to_be_bytes());
+    f[60..64].copy_from_slice(&disk_type.to_be_bytes());
+    let crc = super::image::vhd::vhd_checksum(&f, 64..68);
+    f[64..68].copy_from_slice(&crc.to_be_bytes());
+    f
+}
+
+fn build_synth_vhd_fixed(raw_payload: &[u8]) -> Vec<u8> {
+    let mut out = raw_payload.to_vec();
+    let footer = build_synth_vhd_footer(raw_payload.len() as u64, 2, u64::MAX);
+    out.extend_from_slice(&footer);
+    out
+}
+
+fn build_synth_vhd_dynamic(
+    virtual_size: u64,
+    block_size: u32,
+    allocated_blocks: &[(usize, &[u8], &[u8])],
+) -> Vec<u8> {
+    let max_table_entries = virtual_size.div_ceil(u64::from(block_size)) as u32;
+    let footer = build_synth_vhd_footer(virtual_size, 3, 512);
+    let bat_offset = 512u64 + 1024u64;
+    let bat_bytes = (max_table_entries as usize * 4).div_ceil(512) * 512;
+
+    let mut dyn_hdr = [0u8; 1024];
+    dyn_hdr[0..8].copy_from_slice(b"cxsparse");
+    dyn_hdr[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+    dyn_hdr[16..24].copy_from_slice(&bat_offset.to_be_bytes());
+    dyn_hdr[28..32].copy_from_slice(&max_table_entries.to_be_bytes());
+    dyn_hdr[32..36].copy_from_slice(&block_size.to_be_bytes());
+    let dyn_crc = super::image::vhd::vhd_checksum(&dyn_hdr, 36..40);
+    dyn_hdr[36..40].copy_from_slice(&dyn_crc.to_be_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&footer); // header copy
+    out.extend_from_slice(&dyn_hdr);
+    let bat_pos = out.len();
+    out.resize(out.len() + bat_bytes, 0xFF); // unused BAT entries = 0xFFFFFFFF
+
+    let sectors_per_block = block_size / 512;
+    let bitmap_size = (sectors_per_block.div_ceil(8)).div_ceil(512) * 512;
+
+    for &(blk_idx, bitmap, data) in allocated_blocks {
+        let block_start = out.len();
+        assert_eq!(block_start % 512, 0);
+        let bat_sector = (block_start / 512) as u32;
+        let entry_pos = bat_pos + blk_idx * 4;
+        out[entry_pos..entry_pos + 4].copy_from_slice(&bat_sector.to_be_bytes());
+
+        let mut bm = vec![0u8; bitmap_size as usize];
+        let copy_bm = bitmap.len().min(bm.len());
+        bm[..copy_bm].copy_from_slice(&bitmap[..copy_bm]);
+        out.extend_from_slice(&bm);
+
+        let mut blk_data = vec![0u8; block_size as usize];
+        let copy_d = data.len().min(blk_data.len());
+        blk_data[..copy_d].copy_from_slice(&data[..copy_d]);
+        out.extend_from_slice(&blk_data);
+    }
+
+    out.extend_from_slice(&footer);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synth_vhdx(
+    virtual_size: u64,
+    block_size: u32,
+    logical_sector_size: u32,
+    has_parent: bool,
+    corrupt_hdr1: bool,
+    dirty_log: bool,
+    allocated_blocks: &[(u64, &[u8])],
+) -> Vec<u8> {
+    use super::image::vhdx::{
+        crc32c_zeroing, vhdx_bat_index_for_payload_block, vhdx_chunk_ratio, BAT_REGION_GUID,
+        FILE_PARAMETERS_GUID, LOGICAL_SECTOR_SIZE_GUID, METADATA_REGION_GUID,
+        VIRTUAL_DISK_SIZE_GUID,
+    };
+    let one_mib = 1024 * 1024usize;
+    let bat_offset = one_mib; // 1 MiB
+    let meta_offset = 2 * one_mib; // 2 MiB
+    let log_offset = 3 * one_mib; // 3 MiB
+    let data_start = 4 * one_mib; // 4 MiB
+
+    let chunk_ratio = vhdx_chunk_ratio(logical_sector_size, block_size).unwrap();
+    let total_pb = virtual_size.div_ceil(u64::from(block_size));
+    let mut max_bat_idx = 0u64;
+    for pb in 0..total_pb {
+        max_bat_idx = max_bat_idx.max(vhdx_bat_index_for_payload_block(pb, chunk_ratio).unwrap());
+    }
+    let bat_len = ((max_bat_idx as usize + 1) * 8).div_ceil(one_mib) * one_mib;
+    assert!(bat_len <= one_mib);
+
+    let total_len = data_start + allocated_blocks.len() * (block_size as usize);
+    let mut out = vec![0u8; total_len];
+
+    // File identifier
+    out[0..8].copy_from_slice(b"vhdxfile");
+
+    let log_guid = [0x11u8; 16];
+    let make_header = |seq: u64| -> [u8; 4096] {
+        let mut h = [0u8; 4096];
+        h[0..4].copy_from_slice(b"head");
+        h[8..16].copy_from_slice(&seq.to_le_bytes());
+        h[48..64].copy_from_slice(&log_guid);
+        h[66..68].copy_from_slice(&1u16.to_le_bytes()); // version = 1
+        h[68..72].copy_from_slice(&(one_mib as u32).to_le_bytes()); // log_length
+        h[72..80].copy_from_slice(&(log_offset as u64).to_le_bytes());
+        let crc = crc32c_zeroing(&h, 4..8);
+        h[4..8].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+
+    let mut hdr1 = make_header(1);
+    if corrupt_hdr1 {
+        hdr1[12] ^= 0xFF; // break CRC32C on Header 1
+    }
+    let hdr2 = make_header(2);
+    out[0x1_0000..0x1_1000].copy_from_slice(&hdr1);
+    out[0x2_0000..0x2_1000].copy_from_slice(&hdr2);
+
+    // Region Table 1
+    let mut rt = vec![0u8; 0x1_0000];
+    rt[0..4].copy_from_slice(b"regi");
+    rt[8..12].copy_from_slice(&2u32.to_le_bytes()); // 2 entries
+    // Entry 0: BAT
+    rt[16..32].copy_from_slice(&BAT_REGION_GUID);
+    rt[32..40].copy_from_slice(&(bat_offset as u64).to_le_bytes());
+    rt[40..44].copy_from_slice(&(bat_len as u32).to_le_bytes());
+    // Entry 1: Metadata
+    rt[48..64].copy_from_slice(&METADATA_REGION_GUID);
+    rt[64..72].copy_from_slice(&(meta_offset as u64).to_le_bytes());
+    rt[72..76].copy_from_slice(&(one_mib as u32).to_le_bytes());
+    let rt_crc = crc32c_zeroing(&rt, 4..8);
+    rt[4..8].copy_from_slice(&rt_crc.to_le_bytes());
+    out[0x3_0000..0x4_0000].copy_from_slice(&rt);
+
+    // Metadata Table
+    let meta = &mut out[meta_offset..meta_offset + one_mib];
+    meta[0..8].copy_from_slice(b"metadata");
+    meta[10..12].copy_from_slice(&3u16.to_le_bytes());
+    // Item 0: File Parameters (offset 0x1_0000, len 8)
+    meta[32..48].copy_from_slice(&FILE_PARAMETERS_GUID);
+    meta[48..52].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    meta[52..56].copy_from_slice(&8u32.to_le_bytes());
+    meta[0x1_0000..0x1_0004].copy_from_slice(&block_size.to_le_bytes());
+    let fp_flags: u32 = if has_parent { 0x02 } else { 0x00 };
+    meta[0x1_0004..0x1_0008].copy_from_slice(&fp_flags.to_le_bytes());
+    // Item 1: Virtual Disk Size (offset 0x1_0008, len 8)
+    meta[64..80].copy_from_slice(&VIRTUAL_DISK_SIZE_GUID);
+    meta[80..84].copy_from_slice(&0x1_0008u32.to_le_bytes());
+    meta[84..88].copy_from_slice(&8u32.to_le_bytes());
+    meta[0x1_0008..0x1_0010].copy_from_slice(&virtual_size.to_le_bytes());
+    // Item 2: Logical Sector Size (offset 0x1_0010, len 4)
+    meta[96..112].copy_from_slice(&LOGICAL_SECTOR_SIZE_GUID);
+    meta[112..116].copy_from_slice(&0x1_0010u32.to_le_bytes());
+    meta[116..120].copy_from_slice(&4u32.to_le_bytes());
+    meta[0x1_0010..0x1_0014].copy_from_slice(&logical_sector_size.to_le_bytes());
+
+    // Optional valid dirty "loge" record
+    if dirty_log {
+        let mut entry = [0u8; 4096];
+        entry[0..4].copy_from_slice(b"loge");
+        entry[8..12].copy_from_slice(&4096u32.to_le_bytes()); // entry_length
+        entry[16..24].copy_from_slice(&7u64.to_le_bytes()); // sequence_number > 0
+        entry[32..48].copy_from_slice(&log_guid);
+        let crc = crc32c_zeroing(&entry, 4..8);
+        entry[4..8].copy_from_slice(&crc.to_le_bytes());
+        out[log_offset..log_offset + 4096].copy_from_slice(&entry);
+    }
+
+    // Payload blocks + BAT entries
+    for (i, &(pb_idx, data)) in allocated_blocks.iter().enumerate() {
+        let phys_off = data_start + i * (block_size as usize);
+        let copy_len = data.len().min(block_size as usize);
+        out[phys_off..phys_off + copy_len].copy_from_slice(&data[..copy_len]);
+        let bat_idx = vhdx_bat_index_for_payload_block(pb_idx, chunk_ratio).unwrap() as usize;
+        let file_offset_mb = (phys_off / one_mib) as u64;
+        let bat_val = (file_offset_mb << 20) | 6u64; // FullyPresent
+        let pos = bat_offset + bat_idx * 8;
+        out[pos..pos + 8].copy_from_slice(&bat_val.to_le_bytes());
+    }
+
+    out
+}
+
+fn write_mbr_entry(buf: &mut [u8], off: usize, part_type: u8, start_lba: u32, num_sectors: u32) {
+    buf[off + 4] = part_type;
+    buf[off + 8..off + 12].copy_from_slice(&start_lba.to_le_bytes());
+    buf[off + 12..off + 16].copy_from_slice(&num_sectors.to_le_bytes());
+}
+
+fn build_synth_gpt_disk(lba_size: usize, part_fs_pairs: &[(&str, &[u8])]) -> Vec<u8> {
+    use super::image::partition::crc32_ieee;
+    let total_lbas = 256usize;
+    let mut disk = vec![0u8; total_lbas * lba_size];
+
+    // Protective MBR at LBA 0
+    write_mbr_entry(&mut disk, 446, 0xEE, 1, (total_lbas - 1) as u32);
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    let entry_lba = 2u64;
+    let num_entries = 128u32;
+    let entry_size = 128u32;
+    let array_off = (entry_lba as usize) * lba_size;
+    let array_len = (num_entries as usize) * (entry_size as usize);
+
+    let mut next_lba = 64u64;
+    for (i, (label, data)) in part_fs_pairs.iter().enumerate() {
+        let len_lbas = (data.len() as u64).div_ceil(lba_size as u64).max(1);
+        let first_lba = next_lba;
+        let last_lba = first_lba + len_lbas - 1;
+        let dst = (first_lba as usize) * lba_size;
+        disk[dst..dst + data.len()].copy_from_slice(data);
+
+        let e_off = array_off + i * (entry_size as usize);
+        // Basic Data GUID
+        disk[e_off..e_off + 16].copy_from_slice(&[
+            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26,
+            0x99, 0xC7,
+        ]);
+        disk[e_off + 32..e_off + 40].copy_from_slice(&first_lba.to_le_bytes());
+        disk[e_off + 40..e_off + 48].copy_from_slice(&last_lba.to_le_bytes());
+        let name_u16: Vec<u16> = label.encode_utf16().collect();
+        for (k, ch) in name_u16.iter().take(35).enumerate() {
+            disk[e_off + 56 + k * 2..e_off + 56 + k * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        next_lba = last_lba + 8;
+    }
+
+    let array_crc = crc32_ieee(&disk[array_off..array_off + array_len]);
+    let hdr_off = lba_size; // LBA 1
+    disk[hdr_off..hdr_off + 8].copy_from_slice(b"EFI PART");
+    disk[hdr_off + 12..hdr_off + 16].copy_from_slice(&92u32.to_le_bytes());
+    disk[hdr_off + 24..hdr_off + 32].copy_from_slice(&1u64.to_le_bytes()); // current_lba
+    disk[hdr_off + 32..hdr_off + 40].copy_from_slice(&((total_lbas - 1) as u64).to_le_bytes());
+    disk[hdr_off + 72..hdr_off + 80].copy_from_slice(&entry_lba.to_le_bytes());
+    disk[hdr_off + 80..hdr_off + 84].copy_from_slice(&num_entries.to_le_bytes());
+    disk[hdr_off + 84..hdr_off + 88].copy_from_slice(&entry_size.to_le_bytes());
+    disk[hdr_off + 88..hdr_off + 92].copy_from_slice(&array_crc.to_le_bytes());
+    let hdr_crc = crc32_ieee(&disk[hdr_off..hdr_off + 92]);
+    disk[hdr_off + 16..hdr_off + 20].copy_from_slice(&hdr_crc.to_le_bytes());
+    disk
+}
+
+#[test]
+fn image_partition_enumeration_raw_mbr_ebr_cycle_and_gpt_512_4kn() {
+    use super::image::{
+        inspect_disk_image, open_image_partition_reader_at, ImageFormat, PartitionSliceReader,
+    };
+    use super::reader::{ReadFault, VolumeReader};
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Bare NTFS volume `.img`
+    let ntfs_vol = build_synth_ntfs_volume("secret.txt", b"hello-bare-img");
+    let bare_path = tmp.path().join("bare.img");
+    std::fs::write(&bare_path, &ntfs_vol).unwrap();
+    let bare_info = inspect_disk_image(&bare_path).unwrap();
+    assert_eq!(bare_info.format, ImageFormat::Raw);
+    assert_eq!(bare_info.partitions.len(), 1);
+    assert_eq!(bare_info.partitions[0].partition_scheme, "RAW_VOLUME");
+    assert_eq!(bare_info.partitions[0].filesystem, "NTFS");
+    assert!(bare_info.partitions[0].quick_scan_supported);
+
+    // 2. MBR with 1 primary NTFS + Extended partition EBR chain with a malicious self-cycle
+    let mut mbr_disk = vec![0u8; 512 * 512];
+    write_mbr_entry(&mut mbr_disk, 446, 0x07, 16, 256); // primary NTFS at LBA 16
+    let p_off = 16 * 512;
+    mbr_disk[p_off..p_off + ntfs_vol.len().min(256 * 512)].copy_from_slice(&ntfs_vol[..ntfs_vol.len().min(256 * 512)]);
+    write_mbr_entry(&mut mbr_disk, 462, 0x0F, 300, 200); // extended at LBA 300
+    mbr_disk[510] = 0x55;
+    mbr_disk[511] = 0xAA;
+
+    // EBR #1 at LBA 300: logical partition at +1 (LBA 301), next EBR at ext_base + 50 (LBA 350)
+    let ebr1 = 300 * 512;
+    write_mbr_entry(&mut mbr_disk, ebr1 + 446, 0x07, 1, 20);
+    write_mbr_entry(&mut mbr_disk, ebr1 + 462, 0x05, 50, 50);
+    mbr_disk[ebr1 + 510] = 0x55;
+    mbr_disk[ebr1 + 511] = 0xAA;
+    // Put marker inside logical partition so slice boundary check can prove isolation.
+    mbr_disk[301 * 512..301 * 512 + 8].copy_from_slice(b"ADJACENT");
+
+    // EBR #2 at LBA 350: malicious cycle back to ext_base + 0 (LBA 300)
+    let ebr2 = 350 * 512;
+    write_mbr_entry(&mut mbr_disk, ebr2 + 446, 0x07, 1, 20);
+    write_mbr_entry(&mut mbr_disk, ebr2 + 462, 0x05, 0, 50); // points back to LBA 300
+    mbr_disk[ebr2 + 510] = 0x55;
+    mbr_disk[ebr2 + 511] = 0xAA;
+
+    let mbr_path = tmp.path().join("mbr_cycle.img");
+    std::fs::write(&mbr_path, &mbr_disk).unwrap();
+    let mbr_info = inspect_disk_image(&mbr_path).unwrap();
+    assert_eq!(mbr_info.partitions.len(), 3); // 1 primary + 2 logical (cycle broken cleanly)
+    assert_eq!(mbr_info.partitions[0].partition_scheme, "MBR");
+    assert_eq!(mbr_info.partitions[0].filesystem, "NTFS");
+
+    // Verify PartitionSliceReader blocks reading into adjacent partition
+    let mut slice_reader = open_image_partition_reader_at(
+        &mbr_path,
+        ImageFormat::Raw,
+        mbr_info.partitions[0].start_offset,
+        mbr_info.partitions[0].length,
+        512,
+        None,
+    )
+    .unwrap();
+    let mut oob = [0u8; 512];
+    let err = slice_reader
+        .read_at(mbr_info.partitions[0].length, &mut oob)
+        .unwrap_err();
+    assert!(matches!(err, ReadFault::OutOfBounds { .. }));
+    drop(slice_reader);
+
+    // 3. GPT 512B + GPT 4Kn + corrupted GPT CRC32 rejection
+    let exfat_vol = build_synth_exfat_volume("gpt.txt", b"gpt-exfat-data");
+    let gpt512 = build_synth_gpt_disk(512, &[("Data512", &exfat_vol)]);
+    let gpt512_path = tmp.path().join("gpt512.img");
+    std::fs::write(&gpt512_path, &gpt512).unwrap();
+    let gpt512_info = inspect_disk_image(&gpt512_path).unwrap();
+    assert_eq!(gpt512_info.sector_size, 512);
+    assert_eq!(gpt512_info.partitions.len(), 1);
+    assert_eq!(gpt512_info.partitions[0].partition_scheme, "GPT");
+    assert_eq!(gpt512_info.partitions[0].filesystem, "exFAT");
+    assert_eq!(gpt512_info.partitions[0].label.as_deref(), Some("Data512"));
+
+    let gpt4k = build_synth_gpt_disk(4096, &[("Data4Kn", &exfat_vol)]);
+    let gpt4k_path = tmp.path().join("gpt4k.img");
+    std::fs::write(&gpt4k_path, &gpt4k).unwrap();
+    let gpt4k_info = inspect_disk_image(&gpt4k_path).unwrap();
+    assert_eq!(gpt4k_info.sector_size, 4096);
+    assert_eq!(gpt4k_info.partitions.len(), 1);
+    assert_eq!(gpt4k_info.partitions[0].partition_scheme, "GPT");
+    assert_eq!(gpt4k_info.partitions[0].filesystem, "exFAT");
+    assert_eq!(gpt4k_info.partitions[0].label.as_deref(), Some("Data4Kn"));
+
+    // Corrupt GPT Header CRC32 -> falls back to RAW_DISK (protective MBR 0xEE is skipped)
+    let mut bad_gpt = gpt512.clone();
+    bad_gpt[512 + 16] ^= 0xFF;
+    let bad_gpt_path = tmp.path().join("bad_gpt.img");
+    std::fs::write(&bad_gpt_path, &bad_gpt).unwrap();
+    let bad_gpt_info = inspect_disk_image(&bad_gpt_path).unwrap();
+    assert_eq!(bad_gpt_info.partitions.len(), 1);
+    assert_eq!(bad_gpt_info.partitions[0].partition_scheme, "RAW_DISK");
+    assert_eq!(bad_gpt_info.partitions[0].filesystem, "RAW");
+    assert!(!bad_gpt_info.partitions[0].quick_scan_supported);
+    assert!(bad_gpt_info.partitions[0].deep_scan_supported);
+
+    // Ensure raw PartitionSliceReader validates non-overflowing bounds
+    let base_reader = SliceVolumeReader::new(&mbr_disk, 512).unwrap();
+    assert!(PartitionSliceReader::new(base_reader, u64::MAX - 10, 100, 512).is_err());
+}
+
+#[test]
+fn image_vhd_fixed_dynamic_end_to_end_and_rejects_differencing() {
+    use super::export::{run_export_with_source, ExportFilesRequest, ExportPathMode, RecoveryOpPhase};
+    use super::image::{inspect_disk_image, open_image_partition_reader_at, vhd::VhdReader, ImageFormat};
+    use super::ntfs::scanner::scan_ntfs_volume;
+    use super::reader::VolumeReader;
+    use super::win_volume::VolumeIdentityInfo;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let payload = b"VHD-NTFS-END-TO-END-PAYLOAD-1234567890!";
+    let ntfs_vol = build_synth_ntfs_volume("vhd_doc.txt", payload);
+
+    // 1. Fixed VHD end-to-end
+    let fixed_bytes = build_synth_vhd_fixed(&ntfs_vol);
+    let fixed_path = tmp.path().join("fixed.vhd");
+    std::fs::write(&fixed_path, &fixed_bytes).unwrap();
+    let fixed_info = inspect_disk_image(&fixed_path).unwrap();
+    assert_eq!(fixed_info.format, ImageFormat::Vhd);
+    assert_eq!(fixed_info.partitions[0].filesystem, "NTFS");
+
+    let mut fixed_reader = open_image_partition_reader_at(
+        &fixed_path,
+        fixed_info.format,
+        fixed_info.partitions[0].start_offset,
+        fixed_info.partitions[0].length,
+        fixed_info.sector_size,
+        None,
+    )
+    .unwrap();
+    let fixed_session = scan_ntfs_volume(&mut fixed_reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let fixed_entry = fixed_session.entries.iter().find(|e| e.name == "vhd_doc.txt").unwrap();
+    let out_fixed = tmp.path().join("out_fixed");
+    let exp_fixed = run_export_with_source(
+        &fixed_session,
+        &mut fixed_reader,
+        &VolumeIdentityInfo::default(),
+        &VolumeIdentityInfo::default(),
+        &ExportFilesRequest {
+            target_dir: out_fixed.to_string_lossy().into_owned(),
+            frns: vec![fixed_entry.frn],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        1,
+        &AtomicBool::new(false),
+        None,
+        None,
+        Some(&fixed_path),
+        |_| {},
+    );
+    assert_eq!(exp_fixed.phase, RecoveryOpPhase::Completed);
+    assert_eq!(std::fs::read(&exp_fixed.exported_items[0].saved_path).unwrap(), payload);
+
+    // 2. Dynamic VHD with sparse unallocated block #1 AND zeroed sectors in block #0 bitmap
+    let block_size = 512 * 1024u32; // 512 KiB = 1024 sectors
+    let mut bitmap0 = vec![0u8; 128];
+    // Mark only sectors present in ntfs_vol (leaving trailing sectors in block 0 unallocated = 0)
+    let alloc_secs = ntfs_vol.len().div_ceil(512);
+    for s in 0..alloc_secs {
+        bitmap0[s / 8] |= 0x80u8 >> (s % 8);
+    }
+    let dyn_virtual_size = u64::from(block_size) * 2; // block 1 intentionally unallocated (0xFFFFFFFF)
+    let dyn_bytes = build_synth_vhd_dynamic(dyn_virtual_size, block_size, &[(0, &bitmap0, &ntfs_vol)]);
+    let dyn_path = tmp.path().join("dynamic.vhd");
+    std::fs::write(&dyn_path, &dyn_bytes).unwrap();
+
+    let dyn_info = inspect_disk_image(&dyn_path).unwrap();
+    assert_eq!(dyn_info.format, ImageFormat::Vhd);
+    assert_eq!(dyn_info.partitions[0].filesystem, "NTFS");
+    let mut dyn_reader = open_image_partition_reader_at(
+        &dyn_path,
+        dyn_info.format,
+        dyn_info.partitions[0].start_offset,
+        dyn_info.partitions[0].length,
+        dyn_info.sector_size,
+        None,
+    )
+    .unwrap();
+    // Unallocated block #1 must read back as all zeros
+    let mut zero_chk = [0xAAu8; 512];
+    dyn_reader.read_at(u64::from(block_size), &mut zero_chk).unwrap();
+    assert!(zero_chk.iter().all(|&b| b == 0));
+
+    let dyn_session = scan_ntfs_volume(&mut dyn_reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let dyn_entry = dyn_session.entries.iter().find(|e| e.name == "vhd_doc.txt").unwrap();
+    let out_dyn = tmp.path().join("out_dyn");
+    let exp_dyn = run_export_with_source(
+        &dyn_session,
+        &mut dyn_reader,
+        &VolumeIdentityInfo::default(),
+        &VolumeIdentityInfo::default(),
+        &ExportFilesRequest {
+            target_dir: out_dyn.to_string_lossy().into_owned(),
+            frns: vec![dyn_entry.frn],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        2,
+        &AtomicBool::new(false),
+        None,
+        None,
+        Some(&dyn_path),
+        |_| {},
+    );
+    assert_eq!(exp_dyn.phase, RecoveryOpPhase::Completed);
+    assert_eq!(std::fs::read(&exp_dyn.exported_items[0].saved_path).unwrap(), payload);
+
+    // 3. Differencing VHD (disk_type = 4) must be hard-rejected
+    let diff_footer = build_synth_vhd_footer(1024 * 1024, 4, 512);
+    let mut diff_bytes = vec![0u8; 1024];
+    diff_bytes.extend_from_slice(&diff_footer);
+    let err_diff = VhdReader::from_reader(
+        std::io::Cursor::new(&diff_bytes),
+        diff_bytes.len() as u64,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err_diff.contains("差异虚拟磁盘"));
+
+    // 4. Oversized BAT (> 64 MiB) must be rejected without OOM
+    let mut bad_bat_img = vec![0u8; 512 + 1024];
+    bad_bat_img[0..8].copy_from_slice(b"cxsparse");
+    bad_bat_img[16..24].copy_from_slice(&1536u64.to_be_bytes());
+    bad_bat_img[28..32].copy_from_slice(&(20_000_000u32).to_be_bytes()); // 80 MiB BAT
+    bad_bat_img[32..36].copy_from_slice(&(2 * 1024 * 1024u32).to_be_bytes());
+    let dcrc = super::image::vhd::vhd_checksum(&bad_bat_img[0..1024], 36..40);
+    bad_bat_img[36..40].copy_from_slice(&dcrc.to_be_bytes());
+    let f = build_synth_vhd_footer(1024 * 1024 * 1024, 3, 0);
+    bad_bat_img.extend_from_slice(&f);
+    let err_bat = VhdReader::from_reader(
+        std::io::Cursor::new(&bad_bat_img),
+        bad_bat_img.len() as u64,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err_bat.contains("BAT"));
+}
+
+#[test]
+fn image_vhdx_fixed_dynamic_dual_header_dirty_log_and_end_to_end() {
+    use super::exfat::scanner::scan_exfat_volume;
+    use super::export::{run_export_with_source, ExportFilesRequest, ExportPathMode, RecoveryOpPhase};
+    use super::image::vhdx::{vhdx_bat_index_for_payload_block, vhdx_chunk_ratio, VhdxReader};
+    use super::image::{inspect_disk_image, open_image_partition_reader_at, ImageFormat};
+    use super::win_volume::VolumeIdentityInfo;
+
+    // Interleaved BAT index check (sector 512B, block 1 MiB -> chunk_ratio = 4096)
+    let ratio = vhdx_chunk_ratio(512, 1024 * 1024).unwrap();
+    assert_eq!(ratio, 4096);
+    assert_eq!(vhdx_bat_index_for_payload_block(0, ratio), Some(0));
+    assert_eq!(vhdx_bat_index_for_payload_block(4095, ratio), Some(4095));
+    assert_eq!(vhdx_bat_index_for_payload_block(4096, ratio), Some(4097)); // skips sector bitmap entry 4096
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let payload = b"VHDX-EXFAT-DUAL-HEADER-OK!";
+    let exfat_vol = build_synth_exfat_volume("vhdx_ok.txt", payload);
+
+    // 1. Dynamic VHDX with corrupted Header 1 (auto-falls back to Header 2 seq=2) & empty log area
+    let vhdx_bytes = build_synth_vhdx(
+        4 * 1024 * 1024,
+        1024 * 1024,
+        512,
+        false,
+        true,
+        false,
+        &[(0, &exfat_vol)],
+    );
+    let vhdx_path = tmp.path().join("clean_dual.vhdx");
+    std::fs::write(&vhdx_path, &vhdx_bytes).unwrap();
+
+    let info = inspect_disk_image(&vhdx_path).unwrap();
+    assert_eq!(info.format, ImageFormat::Vhdx);
+    assert_eq!(info.partitions[0].filesystem, "exFAT");
+
+    let mut reader = open_image_partition_reader_at(
+        &vhdx_path,
+        info.format,
+        info.partitions[0].start_offset,
+        info.partitions[0].length,
+        info.sector_size,
+        None,
+    )
+    .unwrap();
+    let session = scan_exfat_volume(&mut reader, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+    let entry = session.entries.iter().find(|e| e.name == "vhdx_ok.txt").unwrap();
+    let out_dir = tmp.path().join("out_vhdx");
+    let exp = run_export_with_source(
+        &session,
+        &mut reader,
+        &VolumeIdentityInfo::default(),
+        &VolumeIdentityInfo::default(),
+        &ExportFilesRequest {
+            target_dir: out_dir.to_string_lossy().into_owned(),
+            frns: vec![entry.frn],
+            path_mode: ExportPathMode::Flatten,
+            allow_same_volume: false,
+        },
+        1,
+        &AtomicBool::new(false),
+        None,
+        None,
+        Some(&vhdx_path),
+        |_| {},
+    );
+    assert_eq!(exp.phase, RecoveryOpPhase::Completed);
+    assert_eq!(std::fs::read(&exp.exported_items[0].saved_path).unwrap(), payload);
+
+    // 2. HasParent = 1 must be hard-rejected
+    let diff_vhdx = build_synth_vhdx(4 * 1024 * 1024, 1024 * 1024, 512, true, false, false, &[]);
+    let err_parent = VhdxReader::from_reader(
+        std::io::Cursor::new(&diff_vhdx),
+        diff_vhdx.len() as u64,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err_parent.contains("差异虚拟磁盘"));
+
+    // 3. Valid "loge" dirty log matching LogGuid must be rejected
+    let dirty_vhdx = build_synth_vhdx(4 * 1024 * 1024, 1024 * 1024, 512, false, false, true, &[]);
+    let err_dirty = VhdxReader::from_reader(
+        std::io::Cursor::new(&dirty_vhdx),
+        dirty_vhdx.len() as u64,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err_dirty.contains("脏日志"));
+}
+
+#[test]
+fn image_recovery_no_file_lock_no_same_volume_false_alarm_and_blocks_self_overwrite() {
+    use super::export::{
+        preflight_export_with_source, run_export_with_source, ExportFilesRequest, ExportPathMode,
+        RecoveryOpPhase,
+    };
+    use super::image::{inspect_disk_image, open_image_partition_reader_at};
+    use super::ntfs::scanner::scan_ntfs_volume;
+    use super::win_volume::VolumeIdentityInfo;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    // Create a non-512-aligned raw image size (volume_size + 123 trailing bytes)
+    let mut raw = build_synth_ntfs_volume("lockfree.txt", b"no-lock-and-tail-ok");
+    raw.extend_from_slice(&[0x5Au8; 123]);
+    let img_path = tmp.path().join("unaligned.img");
+    std::fs::write(&img_path, &raw).unwrap();
+
+    // Verify read_exact_unaligned on non-sector-aligned tail does NOT return OutOfBounds
+    let mut mem_reader = SliceVolumeReader::new(&raw, 512).unwrap();
+    let mut tail_buf = [0u8; 10];
+    super::reader::read_exact_unaligned(&mut mem_reader, (raw.len() - 10) as u64, &mut tail_buf)
+        .unwrap();
+    assert_eq!(tail_buf, [0x5Au8; 10]);
+
+    let info = inspect_disk_image(&img_path).unwrap();
+    let same_host_vol = VolumeIdentityInfo {
+        volume_guid: Some(r"\\?\Volume{SAME_HOST_DISK}\".to_string()),
+        filesystem: Some("NTFS".to_string()),
+        free_bytes: Some(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let out_subdir = tmp.path().join("recovered_subdir");
+
+    let (session, entry_frn) = {
+        let mut r = open_image_partition_reader_at(
+            &img_path,
+            info.format,
+            info.partitions[0].start_offset,
+            info.partitions[0].length,
+            info.sector_size,
+            None,
+        )
+        .unwrap();
+        let s = scan_ntfs_volume(&mut r, &NtfsScanOptions::default(), &AtomicBool::new(false)).unwrap();
+        let frn = s.entries.iter().find(|e| e.name == "lockfree.txt").unwrap().frn;
+
+        // Same host disk subdirectory must NOT trigger is_same_volume false alarm for offline images
+        let pre_ok = preflight_export_with_source(
+            &s,
+            &same_host_vol,
+            &same_host_vol,
+            &out_subdir.to_string_lossy(),
+            &[frn],
+            None,
+            None,
+            Some(&img_path),
+        );
+        assert!(pre_ok.can_proceed);
+        assert!(!pre_ok.is_same_volume);
+        assert!(!pre_ok.requires_same_volume_confirm);
+
+        // Targeting the image file itself MUST be hard-blocked
+        let pre_self = preflight_export_with_source(
+            &s,
+            &same_host_vol,
+            &same_host_vol,
+            &img_path.to_string_lossy(),
+            &[frn],
+            None,
+            None,
+            Some(&img_path),
+        );
+        assert!(!pre_self.can_proceed);
+        assert!(pre_self.blocking_reasons.iter().any(|m| m.contains("镜像文件自身")));
+
+        let exp = run_export_with_source(
+            &s,
+            &mut r,
+            &same_host_vol,
+            &same_host_vol,
+            &ExportFilesRequest {
+                target_dir: out_subdir.to_string_lossy().into_owned(),
+                frns: vec![frn],
+                path_mode: ExportPathMode::Flatten,
+                allow_same_volume: false,
+            },
+            1,
+            &AtomicBool::new(false),
+            None,
+            None,
+            Some(&img_path),
+            |_| {},
+        );
+        assert_eq!(exp.phase, RecoveryOpPhase::Completed);
+        (s, frn)
+    };
+    let _ = (session, entry_frn);
+
+    // Zero file handle lock: image must be immediately renameable and removable
+    let moved_path = tmp.path().join("renamed.img");
+    std::fs::rename(&img_path, &moved_path).unwrap();
+    std::fs::remove_file(&moved_path).unwrap();
+}

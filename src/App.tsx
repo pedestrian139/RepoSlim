@@ -269,17 +269,17 @@ export default function App() {
       setDuplicatesMounted(true);
     } else if (view === 'shredder' && !shredderMounted) {
       setShredderMounted(true);
+    } else if (view === 'recovery' && !recoveryMounted) {
+      setRecoveryMounted(true);
     } else if (
       !isWindows &&
-      (view === 'migrator' || view === 'memory' || view === 'diskSmart' || view === 'recovery')
+      (view === 'migrator' || view === 'memory' || view === 'diskSmart')
     ) {
       setView('cleanup');
     } else if (isWindows && view === 'migrator' && !migratorMounted) {
       setMigratorMounted(true);
     } else if (isWindows && view === 'diskSmart' && !diskSmartMounted) {
       setDiskSmartMounted(true);
-    } else if (isWindows && view === 'recovery' && !recoveryMounted) {
-      setRecoveryMounted(true);
     } else if (isWindows && view === 'memory' && !memoryMounted) {
       setMemoryMounted(true);
     }
@@ -407,7 +407,7 @@ export default function App() {
         showMemoryRelease={isWindows}
         showMigrator={isWindows}
         showDiskSmart={isWindows}
-        showDataRecovery={isWindows}
+        showDataRecovery={true}
         onNavigate={setView}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -447,7 +447,7 @@ export default function App() {
               <DiskSmartView active={view === 'diskSmart'} os={os} onNotify={notify} />
             </div>
           )}
-          {isWindows && recoveryMounted && (
+          {recoveryMounted && (
             <div className="h-full" hidden={view !== 'recovery'}>
               <DataRecoveryView active={view === 'recovery'} os={os} onNotify={notify} />
             </div>

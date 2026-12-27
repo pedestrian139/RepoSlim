@@ -1,10 +1,13 @@
 //! Pure cross-platform read-only data recovery core engine, Windows logical volume driver,
 //! safe streaming exporter, XSS-hardened previewer, and Tauri IPC command layer.
 
+pub mod carving;
 pub mod elevated_worker;
 pub mod exfat;
 pub mod export;
 pub mod export_policy;
+pub mod fat32;
+pub mod image;
 pub mod ntfs;
 pub mod reader;
 pub mod recycle_bin;
@@ -21,15 +24,22 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
+use carving::scanner::{scan_carving_volume_with_progress, CarvingScanOptions, CarvingScanSession};
 use elevated_worker::ElevatedWorkerManager;
 use exfat::bpb::EXFAT_OEM_ID;
 use exfat::scanner::{scan_exfat_volume_with_progress, ExfatScanSession};
 use export::{
-    preflight_export_with_identities, run_export_with_reader, run_preview_with_reader,
+    preflight_export_with_source, run_export_with_source, run_preview_with_reader,
     ExportFilesRequest, ExportFilesResult, ExportPreflightReport, ExportPreflightRequest,
     RecoveryExportProgress, RecoveryOpPhase, RecoveryPreviewResponse, RecoverySessionBackend,
 };
 use export_policy::PreviewMode;
+use fat32::bpb::Fat32Bpb;
+use fat32::scanner::{scan_fat32_volume_with_progress, Fat32ScanSession};
+use image::{
+    detect_image_format, inspect_disk_image, open_image_partition_reader_at, ImageFormat,
+    ImageScanSource, RecoveryImageInfo,
+};
 use ntfs::bpb::NTFS_OEM_ID;
 use ntfs::scanner::{
     scan_ntfs_volume_with_progress, DeletedFileEntry, ExtractError, ExtractReport, NtfsScanOptions,
@@ -46,10 +56,21 @@ use crate::shredder::DiskMediaKind;
 pub const RECOVERY_SCAN_PROGRESS_EVENT: &str = "recovery-scan-progress";
 pub const RECOVERY_EXPORT_PROGRESS_EVENT: &str = "recovery-export-progress";
 
-/// Unified recovery session backend supporting both NTFS and exFAT volumes.
+/// Scan mode selecting metadata recovery (`Quick`) vs signature carving (`Deep`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryScanMode {
+    #[default]
+    Quick,
+    Deep,
+}
+
+/// Unified recovery session backend supporting NTFS, exFAT, FAT32, and carving sessions.
 pub enum RecoveryEngineSession {
     Ntfs(NtfsScanSession),
     Exfat(ExfatScanSession),
+    Fat32(Fat32ScanSession),
+    Carving(CarvingScanSession),
 }
 
 impl RecoveryEngineSession {
@@ -57,6 +78,8 @@ impl RecoveryEngineSession {
         match self {
             Self::Ntfs(_) => "NTFS",
             Self::Exfat(_) => "exFAT",
+            Self::Fat32(_) => "FAT32",
+            Self::Carving(s) => s.source_fs_hint,
         }
     }
 
@@ -64,6 +87,8 @@ impl RecoveryEngineSession {
         match self {
             Self::Ntfs(s) => &s.stats,
             Self::Exfat(s) => &s.stats,
+            Self::Fat32(s) => &s.stats,
+            Self::Carving(s) => &s.stats,
         }
     }
 
@@ -71,6 +96,8 @@ impl RecoveryEngineSession {
         match self {
             Self::Ntfs(s) => s.query_entries(query),
             Self::Exfat(s) => s.query_entries(query),
+            Self::Fat32(s) => s.query_entries(query),
+            Self::Carving(s) => s.query_entries(query),
         }
     }
 
@@ -94,6 +121,8 @@ impl RecoveryEngineSession {
                 })
             }
             Self::Exfat(s) => Self::Exfat(s.clone_minimal_for_frns(frns)),
+            Self::Fat32(s) => Self::Fat32(s.clone_minimal_for_frns(frns)),
+            Self::Carving(s) => Self::Carving(s.clone_minimal_for_frns(frns)),
         }
     }
 }
@@ -103,6 +132,8 @@ impl RecoverySessionBackend for RecoveryEngineSession {
         match self {
             Self::Ntfs(s) => &s.entries,
             Self::Exfat(s) => &s.entries,
+            Self::Fat32(s) => &s.entries,
+            Self::Carving(s) => &s.entries,
         }
     }
 
@@ -132,6 +163,22 @@ impl RecoverySessionBackend for RecoveryEngineSession {
                 max_bytes,
                 on_bytes_written,
             ),
+            Self::Fat32(s) => s.extract_entry_with_options(
+                reader,
+                entry,
+                writer,
+                cancel_flag,
+                max_bytes,
+                on_bytes_written,
+            ),
+            Self::Carving(s) => s.extract_entry_with_options(
+                reader,
+                entry,
+                writer,
+                cancel_flag,
+                max_bytes,
+                on_bytes_written,
+            ),
         }
     }
 
@@ -143,6 +190,31 @@ impl RecoverySessionBackend for RecoveryEngineSession {
         match self {
             Self::Ntfs(s) => s.probe_entry_trim(reader, entry),
             Self::Exfat(s) => s.probe_entry_trim(reader, entry),
+            Self::Fat32(s) => s.probe_entry_trim(reader, entry),
+            Self::Carving(s) => s.probe_entry_trim(reader, entry),
+        }
+    }
+}
+
+/// Active data recovery source backing a [`RecoverySession`].
+#[derive(Debug, Clone)]
+pub enum RecoverySource {
+    LiveVolume(char),
+    ImagePartition {
+        image_path: PathBuf,
+        partition_index: usize,
+        partition_offset: u64,
+        partition_length: u64,
+        sector_size: u32,
+        format: ImageFormat,
+    },
+}
+
+impl RecoverySource {
+    pub fn source_image_path(&self) -> Option<&Path> {
+        match self {
+            Self::LiveVolume(_) => None,
+            Self::ImagePartition { image_path, .. } => Some(image_path.as_path()),
         }
     }
 }
@@ -151,9 +223,9 @@ impl RecoverySessionBackend for RecoveryEngineSession {
 ///
 /// Invariants:
 /// - Holds NO `$Bitmap` / Allocation Bitmap buffer (ephemeral bitmap is dropped inside scanners).
-/// - Holds NO open OS volume handle (handles are strictly short-lived per operation).
+/// - Holds NO open OS volume or image handle (handles are strictly short-lived per operation).
 pub struct RecoverySession {
-    pub source_drive: char,
+    pub source: RecoverySource,
     pub source_identity: VolumeIdentityInfo,
     pub media_kind: DiskMediaKind,
     pub engine: RecoveryEngineSession,
@@ -231,12 +303,18 @@ pub struct RecoveryScanSummary {
 }
 
 /// Request payload for `start_recovery_scan`.
+/// Specify either `drive_letter` (Windows live volume) OR `image_source` (offline disk image).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRecoveryScanRequest {
-    pub drive_letter: String,
+    #[serde(default)]
+    pub drive_letter: Option<String>,
+    #[serde(default)]
+    pub image_source: Option<ImageScanSource>,
     #[serde(default)]
     pub probe_ssd_trim: Option<bool>,
+    #[serde(default)]
+    pub scan_mode: RecoveryScanMode,
 }
 
 /// Request payload for `preview_recovery_file`.
@@ -288,9 +366,98 @@ where
     }
 }
 
+fn with_source_for_scan<T, F>(
+    worker: &ElevatedWorkerManager,
+    source: &RecoverySource,
+    cancel_flag: Arc<AtomicBool>,
+    query_live_bitmap: bool,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut dyn VolumeReader, Option<VolumeBitmapView>) -> Result<T, String>,
+{
+    match source {
+        RecoverySource::LiveVolume(drive_letter) => {
+            with_volume_for_scan(worker, *drive_letter, cancel_flag, query_live_bitmap, f)
+        }
+        RecoverySource::ImagePartition {
+            image_path,
+            partition_offset,
+            partition_length,
+            sector_size,
+            format,
+            ..
+        } => {
+            // Strictly bypass ElevatedWorkerManager for offline disk images.
+            let mut reader = open_image_partition_reader_at(
+                image_path,
+                *format,
+                *partition_offset,
+                *partition_length,
+                *sector_size,
+                Some(cancel_flag),
+            )?;
+            let res = f(&mut reader, None);
+            drop(reader);
+            res
+        }
+    }
+}
+
+fn with_source_for_io<T, F>(
+    worker: &ElevatedWorkerManager,
+    source: &RecoverySource,
+    cancel_flag: Arc<AtomicBool>,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut dyn VolumeReader) -> Result<T, String>,
+{
+    match source {
+        RecoverySource::LiveVolume(drive_letter) => {
+            with_volume_for_io(worker, *drive_letter, cancel_flag, f)
+        }
+        RecoverySource::ImagePartition {
+            image_path,
+            partition_offset,
+            partition_length,
+            sector_size,
+            format,
+            ..
+        } => {
+            // Strictly bypass ElevatedWorkerManager for offline disk images.
+            let mut reader = open_image_partition_reader_at(
+                image_path,
+                *format,
+                *partition_offset,
+                *partition_length,
+                *sector_size,
+                Some(cancel_flag),
+            )?;
+            let res = f(&mut reader);
+            drop(reader);
+            res
+        }
+    }
+}
+
 #[tauri::command]
 pub fn list_recovery_volumes(state: tauri::State<'_, RecoveryState>) -> RecoveryVolumeListResponse {
     list_recovery_volumes_impl(state.worker.is_connected())
+}
+
+#[tauri::command]
+pub async fn inspect_recovery_image(image_path: String) -> Result<RecoveryImageInfo, String> {
+    let trimmed = image_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("镜像文件路径不能为空".to_string());
+    }
+    let join_res =
+        tauri::async_runtime::spawn_blocking(move || inspect_disk_image(Path::new(&trimmed))).await;
+    match join_res {
+        Ok(res) => res,
+        Err(join_err) => Err(format!("读取镜像分区表任务异常终止：{join_err}")),
+    }
 }
 
 #[tauri::command]
@@ -299,9 +466,59 @@ pub async fn start_recovery_scan(
     app: tauri::AppHandle,
     state: tauri::State<'_, RecoveryState>,
 ) -> Result<RecoveryScanSummary, String> {
-    let drive_char = normalize_drive_letter_input(&request.drive_letter)?;
-    let drive_label = format!("{drive_char}:");
-    let drive_root = format!(r"{drive_char}:\");
+    let has_drive = request
+        .drive_letter
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let (source, drive_label, live_root, expect_ntfs) = match (has_drive, request.image_source) {
+        (true, Some(_)) => {
+            return Err("请仅选择一种恢复源（本地逻辑卷或离线磁盘镜像）".to_string());
+        }
+        (true, None) => {
+            let raw = request.drive_letter.as_deref().unwrap_or_default();
+            let drive_char = normalize_drive_letter_input(raw)?;
+            let label = format!("{drive_char}:");
+            let root = format!(r"{drive_char}:\");
+            (RecoverySource::LiveVolume(drive_char), label, Some(root), true)
+        }
+        (false, Some(img)) => {
+            let trimmed = img.image_path.trim();
+            if trimmed.is_empty() {
+                return Err("镜像文件路径不能为空".to_string());
+            }
+            let path = PathBuf::from(trimmed);
+            let format = match img.format {
+                Some(f) => f,
+                None => detect_image_format(&path)?.0,
+            };
+            let sector_size = img.sector_size.unwrap_or(512);
+            if !sector_size.is_power_of_two() || !(512..=4096).contains(&sector_size) {
+                return Err(format!("无效的镜像扇区大小：{sector_size}"));
+            }
+            let file_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("镜像")
+                .to_string();
+            let label = format!("{file_label} #{}", img.partition_index + 1);
+            (
+                RecoverySource::ImagePartition {
+                    image_path: path,
+                    partition_index: img.partition_index,
+                    partition_offset: img.partition_offset,
+                    partition_length: img.partition_length,
+                    sector_size,
+                    format,
+                },
+                label,
+                None,
+                false,
+            )
+        }
+        (false, None) => {
+            return Err("请先选择本地逻辑卷或离线磁盘镜像分区".to_string());
+        }
+    };
 
     if state
         .running
@@ -344,25 +561,74 @@ pub async fn start_recovery_scan(
             );
         });
 
-        let source_identity = inspect_path_volume_identity(Path::new(&drive_root));
-        let media_kind = crate::shredder::platform::detect_volume_media_kind(&drive_root);
-        let is_ssd = matches!(media_kind, DiskMediaKind::SsdNvme | DiskMediaKind::SsdSata);
-        let probe_ssd_trim = request.probe_ssd_trim.unwrap_or(is_ssd);
+        let (source_identity, media_kind, probe_ssd_trim, query_live_bitmap) = match &live_root {
+            Some(drive_root) => {
+                let id = inspect_path_volume_identity(Path::new(drive_root));
+                let mk = crate::shredder::platform::detect_volume_media_kind(drive_root);
+                let is_ssd = matches!(mk, DiskMediaKind::SsdNvme | DiskMediaKind::SsdSata);
+                let probe = request.probe_ssd_trim.unwrap_or(is_ssd);
+                let q_bm = expect_ntfs
+                    && id
+                        .filesystem
+                        .as_deref()
+                        .is_none_or(|fs| fs.eq_ignore_ascii_case("NTFS"));
+                (id, mk, probe, q_bm)
+            }
+            None => (
+                VolumeIdentityInfo::default(),
+                DiskMediaKind::Unknown,
+                request.probe_ssd_trim.unwrap_or(false),
+                false,
+            ),
+        };
 
-        let expect_ntfs = source_identity
-            .filesystem
-            .as_deref()
-            .is_none_or(|fs| fs.eq_ignore_ascii_case("NTFS"));
+        let scan_mode = request.scan_mode;
         let scan_cancel = Arc::clone(&cancel_flag);
         let prog_emitter = emitter.clone();
         let prog_drive = drive_label.clone();
 
-        let scan_res = with_volume_for_scan(
+        let scan_res = with_source_for_scan(
             &worker,
-            drive_char,
+            &source,
             cancel_flag,
-            expect_ntfs,
+            query_live_bitmap,
             |reader, live_bitmap| {
+                if scan_mode == RecoveryScanMode::Deep {
+                    let opts = CarvingScanOptions {
+                        base: NtfsScanOptions {
+                            external_bitmap: live_bitmap,
+                            probe_ssd_trim,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    return scan_carving_volume_with_progress(
+                        reader,
+                        &opts,
+                        &scan_cancel,
+                        |update| {
+                            let _ = prog_emitter.emit(
+                                RECOVERY_SCAN_PROGRESS_EVENT,
+                                RecoveryScanProgress {
+                                    op_id,
+                                    drive_letter: prog_drive.clone(),
+                                    phase: RecoveryOpPhase::Running,
+                                    total_records: update.total_records,
+                                    scanned_records: update.scanned_records,
+                                    deleted_files: update.deleted_files,
+                                    skipped_bad_chunks: update.skipped_bad_chunks,
+                                    message: Some("深度签名扫描（按文件头尾签名识别）".to_string()),
+                                },
+                            );
+                        },
+                    )
+                    .map(RecoveryEngineSession::Carving)
+                    .map_err(|err| match err {
+                        ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
+                        other => other.to_string(),
+                    });
+                }
+
                 let mut boot = [0u8; 512];
                 match read_exact_unaligned(reader, 0, &mut boot) {
                     Ok(()) => {}
@@ -451,9 +717,36 @@ pub async fn start_recovery_scan(
                         ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
                         other => other.to_string(),
                     })
+                } else if Fat32Bpb::parse(&boot).is_ok() {
+                    drop(live_bitmap);
+                    let opts = NtfsScanOptions {
+                        external_bitmap: None,
+                        probe_ssd_trim,
+                        ..Default::default()
+                    };
+                    scan_fat32_volume_with_progress(reader, &opts, &scan_cancel, |update| {
+                        let _ = prog_emitter.emit(
+                            RECOVERY_SCAN_PROGRESS_EVENT,
+                            RecoveryScanProgress {
+                                op_id,
+                                drive_letter: prog_drive.clone(),
+                                phase: RecoveryOpPhase::Running,
+                                total_records: update.total_records,
+                                scanned_records: update.scanned_records,
+                                deleted_files: update.deleted_files,
+                                skipped_bad_chunks: update.skipped_bad_chunks,
+                                message: None,
+                            },
+                        );
+                    })
+                    .map(RecoveryEngineSession::Fat32)
+                    .map_err(|err| match err {
+                        ScanError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
+                        other => other.to_string(),
+                    })
                 } else {
                     drop(live_bitmap);
-                    Err("当前支持 NTFS 与 exFAT 纯只读恢复引擎，该卷文件系统暂不支持".to_string())
+                    Err("当前支持 NTFS、exFAT 与 FAT32 纯只读恢复引擎，该卷文件系统暂不支持".to_string())
                 }
             },
         );
@@ -469,13 +762,25 @@ pub async fn start_recovery_scan(
                 };
                 let message = if stats.cancelled {
                     Some("已按用户请求取消扫描（保留已发现记录）".to_string())
+                } else if let RecoveryEngineSession::Carving(ref s) = engine_session {
+                    let filter_desc = if s.stats.bitmap_used {
+                        format!("已启用 {} 空闲区过滤", s.source_fs_hint)
+                    } else {
+                        "全盘盲扫（未启用空闲区过滤）".to_string()
+                    };
+                    let cap_desc = if s.truncated_by_cap {
+                        "；已触及 100,000 条安全上限"
+                    } else {
+                        ""
+                    };
+                    Some(format!("深度签名扫描完成：{filter_desc}{cap_desc}"))
                 } else {
                     None
                 };
 
                 if let Ok(mut slot) = session_slot.lock() {
                     *slot = Some(RecoverySession {
-                        source_drive: drive_char,
+                        source,
                         source_identity,
                         media_kind,
                         engine: engine_session,
@@ -592,13 +897,13 @@ pub async fn preview_recovery_file(
     request: PreviewRecoveryFileRequest,
     state: tauri::State<'_, RecoveryState>,
 ) -> Result<RecoveryPreviewResponse, String> {
-    let (source_drive, is_ssd, entry, mini_session) = {
+    let (source, is_ssd, entry, mini_session) = {
         let slot = state
             .session
             .lock()
             .map_err(|_| "恢复会话状态锁异常".to_string())?;
         let Some(ref session) = *slot else {
-            return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
+            return Err("当前没有有效的扫描会话，请先扫描目标卷或离线镜像".to_string());
         };
         let Some(entry) = session
             .engine
@@ -615,13 +920,13 @@ pub async fn preview_recovery_file(
             session.media_kind,
             DiskMediaKind::SsdNvme | DiskMediaKind::SsdSata
         );
-        (session.source_drive, is_ssd, entry, mini)
+        (session.source.clone(), is_ssd, entry, mini)
     };
 
     let worker = Arc::clone(&state.worker);
     let join_res = tauri::async_runtime::spawn_blocking(move || {
         let preview_cancel = Arc::new(AtomicBool::new(false));
-        with_volume_for_io(&worker, source_drive, Arc::clone(&preview_cancel), |reader| {
+        with_source_for_io(&worker, &source, Arc::clone(&preview_cancel), |reader| {
             run_preview_with_reader(
                 &mini_session,
                 reader,
@@ -648,21 +953,21 @@ pub async fn preflight_recovery_export(
     state: tauri::State<'_, RecoveryState>,
 ) -> Result<ExportPreflightReport, String> {
     let (app_data_dir, exe_dir) = resolve_app_dirs(&app);
-    let (source_identity, mini_session) = {
+    let (source, source_identity, mini_session) = {
         let slot = state
             .session
             .lock()
             .map_err(|_| "恢复会话状态锁异常".to_string())?;
         let Some(ref session) = *slot else {
-            return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
+            return Err("当前没有有效的扫描会话，请先扫描目标卷或离线镜像".to_string());
         };
         let mini = session.engine.clone_minimal_for_frns(&request.frns);
-        (session.source_identity.clone(), mini)
+        (session.source.clone(), session.source_identity.clone(), mini)
     };
 
     let join_res = tauri::async_runtime::spawn_blocking(move || {
         let target_vol = inspect_path_volume_identity(Path::new(request.target_dir.trim()));
-        preflight_export_with_identities(
+        preflight_export_with_source(
             &mini_session,
             &source_identity,
             &target_vol,
@@ -670,6 +975,7 @@ pub async fn preflight_recovery_export(
             &request.frns,
             app_data_dir.as_deref(),
             exe_dir.as_deref(),
+            source.source_image_path(),
         )
     })
     .await;
@@ -698,7 +1004,7 @@ pub async fn export_recovery_files(
     let op_id = state.next_op_id.fetch_add(1, Ordering::SeqCst).saturating_add(1);
     let (app_data_dir, exe_dir) = resolve_app_dirs(&app);
 
-    let (source_drive, source_identity, mini_session) = {
+    let (source, source_identity, mini_session) = {
         let slot = match state.session.lock() {
             Ok(s) => s,
             Err(_) => {
@@ -708,10 +1014,10 @@ pub async fn export_recovery_files(
         };
         let Some(ref session) = *slot else {
             state.running.store(false, Ordering::SeqCst);
-            return Err("当前没有有效的扫描会话，请先扫描目标卷".to_string());
+            return Err("当前没有有效的扫描会话，请先扫描目标卷或离线镜像".to_string());
         };
         let mini = session.engine.clone_minimal_for_frns(&request.frns);
-        (session.source_drive, session.source_identity.clone(), mini)
+        (session.source.clone(), session.source_identity.clone(), mini)
     };
 
     let running = Arc::clone(&state.running);
@@ -743,8 +1049,8 @@ pub async fn export_recovery_files(
         let io_cancel = Arc::clone(&cancel_flag);
         let prog_emitter = emitter.clone();
 
-        let res = with_volume_for_io(&worker, source_drive, cancel_flag, |reader| {
-            Ok(run_export_with_reader(
+        let res = with_source_for_io(&worker, &source, cancel_flag, |reader| {
+            Ok(run_export_with_source(
                 &mini_session,
                 reader,
                 &source_identity,
@@ -754,6 +1060,7 @@ pub async fn export_recovery_files(
                 &io_cancel,
                 app_data_dir.as_deref(),
                 exe_dir.as_deref(),
+                source.source_image_path(),
                 |progress| {
                     let _ = prog_emitter.emit(RECOVERY_EXPORT_PROGRESS_EVENT, progress);
                 },

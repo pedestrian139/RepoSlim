@@ -27,6 +27,8 @@ pub struct RecoveryVolumeInfo {
     pub dirty_bit: DirtyBitStatus,
     pub dirty_note: Option<String>,
     pub supported: bool,
+    #[serde(default)]
+    pub deep_scan_supported: bool,
     pub unsupported_reason: Option<String>,
     pub volume_guid: Option<String>,
 }
@@ -191,7 +193,7 @@ mod imp {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const BITMAP_IOCTL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-    const READER_BUF_BYTES: usize = 1024 * 1024;
+    const READER_BUF_BYTES: usize = 4 * 1024 * 1024;
 
     #[repr(C)]
     struct StartingLcnInput {
@@ -998,13 +1000,17 @@ mod imp {
             let volume_guid = query_volume_guid_for_mount_point(&root);
 
             let (supported, unsupported_reason) = match filesystem.as_deref() {
-                Some(fs) if fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("EXFAT") => {
+                Some(fs)
+                    if fs.eq_ignore_ascii_case("NTFS")
+                        || fs.eq_ignore_ascii_case("EXFAT")
+                        || fs.eq_ignore_ascii_case("FAT32") =>
+                {
                     (true, None)
                 }
                 Some(fs) => (
                     false,
                     Some(format!(
-                        "当前支持 NTFS 与 exFAT 纯只读恢复引擎，{fs} 将在后续版本开放"
+                        "当前支持 NTFS、exFAT 与 FAT32 纯只读恢复引擎，暂不支持 {fs}"
                     )),
                 ),
                 None => (
@@ -1012,6 +1018,9 @@ mod imp {
                     Some("无法识别文件系统类型（可能为 RAW 或未解锁 BitLocker）".to_string()),
                 ),
             };
+
+            let deep_scan_supported =
+                supported || (filesystem.is_none() && total_bytes > 0);
 
             volumes.push(RecoveryVolumeInfo {
                 drive_letter: format!("{letter}:"),
@@ -1026,6 +1035,7 @@ mod imp {
                 dirty_bit,
                 dirty_note,
                 supported,
+                deep_scan_supported,
                 unsupported_reason,
                 volume_guid,
             });
@@ -1141,6 +1151,53 @@ mod imp {
         }
     }
 
+    #[cfg(unix)]
+    pub fn inspect_path_volume_identity(path: &Path) -> VolumeIdentityInfo {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            if let Some(parent) = probe.parent() {
+                if parent == probe || parent.as_os_str().is_empty() {
+                    break;
+                }
+                probe = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+        if probe.as_os_str().is_empty() {
+            probe = Path::new("/").to_path_buf();
+        }
+        let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+            return VolumeIdentityInfo::default();
+        };
+        // SAFETY: `libc::statvfs` is a C struct safely zero-initialized before syscall.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated; `st` points to valid writable storage.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return VolumeIdentityInfo::default();
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize
+        } else {
+            st.f_bsize
+        } as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let total = (st.f_blocks as u64).saturating_mul(unit);
+        #[allow(clippy::unnecessary_cast)]
+        let free = (st.f_bavail as u64).saturating_mul(unit);
+        VolumeIdentityInfo {
+            free_bytes: if total > 0 { Some(free) } else { None },
+            total_bytes: if total > 0 { Some(total) } else { None },
+            ..VolumeIdentityInfo::default()
+        }
+    }
+
+    #[cfg(not(unix))]
     pub fn inspect_path_volume_identity(_path: &Path) -> VolumeIdentityInfo {
         VolumeIdentityInfo::default()
     }
@@ -1154,7 +1211,7 @@ mod imp {
     where
         F: FnOnce(&mut dyn VolumeReader, Option<VolumeBitmapView>) -> Result<T, String>,
     {
-        Err("当前平台暂不支持原生只读 NTFS / exFAT 逻辑卷扫描".to_string())
+        Err("当前平台暂不支持原生只读 NTFS / exFAT / FAT32 逻辑卷扫描".to_string())
     }
 
     pub fn with_open_volume_for_io<T, F>(
@@ -1165,6 +1222,6 @@ mod imp {
     where
         F: FnOnce(&mut dyn VolumeReader) -> Result<T, String>,
     {
-        Err("当前平台暂不支持原生只读 NTFS / exFAT 逻辑卷读取".to_string())
+        Err("当前平台暂不支持原生只读 NTFS / exFAT / FAT32 逻辑卷读取".to_string())
     }
 }

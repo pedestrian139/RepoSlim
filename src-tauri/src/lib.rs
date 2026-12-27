@@ -123,6 +123,7 @@ pub fn run() {
             disk_smart::surface_scan::start_disk_surface_scan,
             disk_smart::surface_scan::cancel_disk_surface_scan,
             recovery::list_recovery_volumes,
+            recovery::inspect_recovery_image,
             recovery::start_recovery_scan,
             recovery::cancel_recovery_scan,
             recovery::clear_recovery_session,

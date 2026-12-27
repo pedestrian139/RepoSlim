@@ -18,6 +18,38 @@ export type RecoverySortField = 'name' | 'size' | 'modified' | 'health';
 export type RecoverySortOrder = 'asc' | 'desc';
 export type PreviewMode = 'auto' | 'text' | 'hex' | 'image';
 export type ExportPathMode = 'preserve_structure' | 'flatten';
+export type RecoveryScanMode = 'quick' | 'deep';
+export type RecoverySourceKind = 'live_volume' | 'disk_image';
+export type ImageFormat = 'raw' | 'vhd' | 'vhdx';
+
+export interface ImagePartitionInfo {
+  index: number;
+  startOffset: number;
+  length: number;
+  filesystem: string;
+  label: string | null;
+  partitionScheme: string;
+  quickScanSupported: boolean;
+  deepScanSupported: boolean;
+}
+
+export interface RecoveryImageInfo {
+  imagePath: string;
+  format: ImageFormat;
+  fileSizeBytes: number;
+  virtualDiskSize: number;
+  sectorSize: number;
+  partitions: ImagePartitionInfo[];
+}
+
+export interface ImageScanSource {
+  imagePath: string;
+  partitionIndex: number;
+  partitionOffset: number;
+  partitionLength: number;
+  sectorSize?: number;
+  format?: ImageFormat;
+}
 
 export type RecoveryCategoryKey =
   | 'all'
@@ -41,6 +73,7 @@ export interface RecoveryVolumeInfo {
   dirtyBit: DirtyBitStatus;
   dirtyNote: string | null;
   supported: boolean;
+  deepScanSupported?: boolean;
   unsupportedReason: string | null;
   volumeGuid: string | null;
 }
@@ -53,8 +86,10 @@ export interface RecoveryVolumeListResponse {
 }
 
 export interface StartRecoveryScanRequest {
-  driveLetter: string;
+  driveLetter?: string;
+  imageSource?: ImageScanSource;
   probeSsdTrim?: boolean | null;
+  scanMode?: RecoveryScanMode;
 }
 
 export interface RecoveryScanProgress {
@@ -355,27 +390,115 @@ export interface VolumeHint {
   message: string;
 }
 
-export function buildVolumeHints(volume: RecoveryVolumeInfo | null): VolumeHint[] {
+export function isDeepScanAvailable(volume: RecoveryVolumeInfo | null): boolean {
+  if (!volume) return false;
+  return Boolean(volume.deepScanSupported || volume.supported);
+}
+
+export function resolveEffectiveScanMode(
+  volume: RecoveryVolumeInfo | null,
+  requested: RecoveryScanMode,
+): RecoveryScanMode {
+  if (!volume) return requested;
+  if (!volume.supported && volume.deepScanSupported) return 'deep';
+  return requested;
+}
+
+export function formatImageFormatLabel(format: ImageFormat): string {
+  switch (format) {
+    case 'raw':
+      return 'RAW / IMG';
+    case 'vhd':
+      return 'VHD';
+    case 'vhdx':
+      return 'VHDX';
+  }
+}
+
+export function resolveEffectiveImageScanMode(
+  partition: ImagePartitionInfo | null,
+  requested: RecoveryScanMode,
+): RecoveryScanMode {
+  if (!partition) return requested;
+  if (!partition.quickScanSupported && partition.deepScanSupported) return 'deep';
+  return requested;
+}
+
+export function shouldMarkWorkerConnectedAfterOp(
+  sourceKind: RecoverySourceKind,
+  volumeList: RecoveryVolumeListResponse | null,
+): boolean {
+  if (sourceKind !== 'live_volume' || !volumeList) return false;
+  return !volumeList.isElevated && !volumeList.workerConnected;
+}
+
+export function buildImagePartitionHints(
+  image: RecoveryImageInfo | null,
+  partition: ImagePartitionInfo | null,
+  scanMode: RecoveryScanMode = 'quick',
+): VolumeHint[] {
+  if (!image || !partition) return [];
+  const hints: VolumeHint[] = [];
+  const effectiveMode = resolveEffectiveImageScanMode(partition, scanMode);
+
+  if (!partition.quickScanSupported && partition.deepScanSupported) {
+    hints.push({
+      tone: 'warn',
+      title: 'RAW / 未识别文件系统分区',
+      message:
+        '该分区未识别出标准文件系统，已自动切换为「深度签名扫描（按文件头尾签名盲扫，无原文件名）」。',
+    });
+  } else if (effectiveMode === 'deep') {
+    hints.push({
+      tone: 'info',
+      title: '深度签名扫描模式',
+      message:
+        '按文件头尾签名盲扫（支持 JPG/PNG/GIF/WebP/PDF/ZIP/Office/7z/MP4/MOV/SQLite），无原文件名与目录结构；NTFS/exFAT/FAT32 自动跳过活文件簇。',
+    });
+  }
+  return hints;
+}
+
+export function buildVolumeHints(
+  volume: RecoveryVolumeInfo | null,
+  scanMode: RecoveryScanMode = 'quick',
+): VolumeHint[] {
   if (!volume) return [];
   const hints: VolumeHint[] = [];
+  const effectiveMode = resolveEffectiveScanMode(volume, scanMode);
 
-  if (!volume.supported) {
+  if (!volume.supported && volume.deepScanSupported) {
+    hints.push({
+      tone: 'warn',
+      title: 'RAW / 未识别文件系统',
+      message:
+        '该卷未识别出标准文件系统，已自动切换为「深度签名扫描（适用于格式化/RAW 卷，无原文件名）」。',
+    });
+  } else if (!volume.supported) {
     hints.push({
       tone: 'warn',
       title: '当前文件系统暂未开放',
       message:
         volume.unsupportedReason ??
-        '当前支持 NTFS 与 exFAT 纯只读恢复引擎，FAT32 将在后续版本开放。',
+        '当前支持 NTFS、exFAT 与 FAT32 纯只读恢复引擎，该卷文件系统暂不支持。',
+    });
+  } else if (effectiveMode === 'deep') {
+    hints.push({
+      tone: 'info',
+      title: '深度签名扫描模式',
+      message:
+        '按文件头尾签名盲扫（支持 JPG/PNG/GIF/WebP/PDF/ZIP/Office/7z/MP4/MOV/SQLite），无原文件名与目录结构，速度较慢且随时可取消；支持 NTFS/exFAT/FAT32 自动跳过活文件簇。',
     });
   }
 
   if (volume.mediaKind === 'ssd_nvme' || volume.mediaKind === 'ssd_sata') {
-    const isExfat = volume.filesystem?.toUpperCase() === 'EXFAT';
+    const fsUpper = volume.filesystem?.toUpperCase();
+    const isNonResidentFs = fsUpper === 'EXFAT' || fsUpper === 'FAT32';
     hints.push({
       tone: 'info',
       title: 'SSD TRIM 说明',
-      message: isExfat
-        ? '固态硬盘删除文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；exFAT 无 MFT 驻留小文件机制。'
+      message: isNonResidentFs
+        ? `固态硬盘删除文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；${volume.filesystem} 无 MFT 驻留小文件机制。`
         : '固态硬盘删除非驻留文件后若已触发 TRIM / Deallocate，对应数据簇会被主控清零且无法通过纯软件恢复；但小于约 700 B 的 MFT 驻留小文件（如 .env、密钥或短配置）通常不受 TRIM 影响。',
     });
   }

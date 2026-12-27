@@ -57,8 +57,15 @@ use reposlim_lib::migrator::{
     run_preflight, MigrationOptions, MigrationRequest, PreflightErrorCode, BACKUP_DIR_SUFFIX,
     RESTORE_DIR_SUFFIX, STAGING_DIR_SUFFIX,
 };
+use reposlim_lib::recovery::carving::scanner::{scan_carving_volume, CarvingScanOptions};
+use reposlim_lib::recovery::carving::signatures::probe_signature_slice;
 use reposlim_lib::recovery::exfat::bpb::ExfatBpb;
 use reposlim_lib::recovery::exfat::scanner::parse_exfat_dir_entries;
+use reposlim_lib::recovery::fat32::bpb::Fat32Bpb;
+use reposlim_lib::recovery::fat32::scanner::{parse_fat32_dir_entries, scan_fat32_volume};
+use reposlim_lib::recovery::image::partition::enumerate_partitions;
+use reposlim_lib::recovery::image::vhd::VhdReader;
+use reposlim_lib::recovery::image::vhdx::VhdxReader;
 use reposlim_lib::recovery::export::{create_unique_export_file, ExportPathMode};
 use reposlim_lib::recovery::export_policy::{
     build_safe_preview, is_windows_reserved_device_name, sanitize_filename_segment,
@@ -1960,5 +1967,111 @@ proptest! {
         };
         let encoded = encode_frame_header(hdr);
         prop_assert_eq!(decode_frame_header(&encoded), Ok(hdr));
+    }
+
+    #[test]
+    fn p30_fat32_bpb_and_scanner_zero_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=4096),
+        strict in any::<bool>(),
+        cluster_count in 65_525u32..=100_000u32,
+    ) {
+        let _ = Fat32Bpb::parse(&bytes);
+        let _ = parse_fat32_dir_entries(&bytes, 70_000, strict);
+
+        // Construct a geometrically valid FAT32 BPB with fuzzed FAT + root/data clusters.
+        // Out-of-range clusters gracefully fail with OutOfBounds inside VolumeReader.
+        let mut img = vec![0u8; 4096];
+        img[11..13].copy_from_slice(&512u16.to_le_bytes()); // bps = 512
+        img[13] = 1; // spc = 1
+        img[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved = 1
+        img[16] = 1; // num_fats = 1
+        img[17..19].copy_from_slice(&0u16.to_le_bytes()); // root_ent_cnt = 0
+        img[22..24].copy_from_slice(&0u16.to_le_bytes()); // fat_sz_16 = 0
+        img[36..40].copy_from_slice(&1u32.to_le_bytes()); // fat_sz_32 = 1
+        let total_sec = 2u32 + cluster_count;
+        img[32..36].copy_from_slice(&total_sec.to_le_bytes());
+        img[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster = 2
+        let copy_len = bytes.len().min(3584);
+        img[512..512 + copy_len].copy_from_slice(&bytes[..copy_len]);
+
+        let mut reader = SliceVolumeReader::new(&img, 512).unwrap();
+        let _ = scan_fat32_volume(
+            &mut reader,
+            &reposlim_lib::recovery::ntfs::scanner::NtfsScanOptions::default(),
+            &AtomicBool::new(false),
+        );
+    }
+
+    #[test]
+    fn p31_carving_signatures_and_scanner_zero_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=4096),
+    ) {
+        let _ = probe_signature_slice(&bytes);
+
+        let prefixes: &[&[u8]] = &[
+            b"\xFF\xD8\xFF\xE0",
+            b"\x89PNG\r\n\x1A\n",
+            b"GIF89a",
+            b"RIFF\x20\x00\x00\x00WEBP",
+            b"%PDF-1.7\n",
+            b"PK\x03\x04",
+            b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04",
+            b"\x00\x00\x00\x14ftypisom",
+            b"SQLite format 3\0",
+        ];
+        for p in prefixes {
+            let mut buf = Vec::with_capacity(p.len() + bytes.len());
+            buf.extend_from_slice(p);
+            buf.extend_from_slice(&bytes);
+            let _ = probe_signature_slice(&buf);
+        }
+
+        let aligned_len = (bytes.len() / 512) * 512;
+        if aligned_len >= 512 {
+            let mut reader = SliceVolumeReader::new(&bytes[..aligned_len], 512).unwrap();
+            let _ = scan_carving_volume(
+                &mut reader,
+                &CarvingScanOptions::default(),
+                &AtomicBool::new(false),
+            );
+        }
+    }
+
+    #[test]
+    fn p32_image_parsers_zero_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..=8192),
+    ) {
+        if !bytes.is_empty() {
+            let mut reader = SliceVolumeReader::new(&bytes, 512).unwrap();
+            let _ = enumerate_partitions(&mut reader);
+        }
+        let len = bytes.len() as u64;
+        let _ = VhdReader::from_reader(std::io::Cursor::new(&bytes), len, None);
+        let _ = VhdxReader::from_reader(std::io::Cursor::new(&bytes), len, None);
+
+        // Targeted signature prefixes exercising deeper parser branches
+        let mut with_mbr = bytes.clone();
+        if with_mbr.len() < 512 {
+            with_mbr.resize(512, 0);
+        }
+        with_mbr[510] = 0x55;
+        with_mbr[511] = 0xAA;
+        let mut mbr_reader = SliceVolumeReader::new(&with_mbr, 512).unwrap();
+        let _ = enumerate_partitions(&mut mbr_reader);
+
+        let mut with_vhd = bytes.clone();
+        if with_vhd.len() < 512 {
+            with_vhd.resize(512, 0);
+        }
+        let f_start = with_vhd.len() - 512;
+        with_vhd[f_start..f_start + 8].copy_from_slice(b"conectix");
+        let _ = VhdReader::from_reader(std::io::Cursor::new(&with_vhd), with_vhd.len() as u64, None);
+
+        let mut with_vhdx = bytes;
+        if with_vhdx.len() < 8 {
+            with_vhdx.resize(8, 0);
+        }
+        with_vhdx[0..8].copy_from_slice(b"vhdxfile");
+        let _ = VhdxReader::from_reader(std::io::Cursor::new(&with_vhdx), with_vhdx.len() as u64, None);
     }
 }

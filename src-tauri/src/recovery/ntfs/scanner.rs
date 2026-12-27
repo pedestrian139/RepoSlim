@@ -373,10 +373,10 @@ impl fmt::Display for ExtractError {
                 now_in_use,
             } => write!(
                 f,
-                "MFT 记录 {frn} 已被复用（预期序列号 {expected_seq}，实际 {actual_seq}，在用={now_in_use}），已拒绝导出防串台"
+                "记录槽位 {frn} 已被复用（预期序列号 {expected_seq}，实际 {actual_seq}，在用={now_in_use}），已拒绝导出防串台"
             ),
             Self::MissingDataMapping => {
-                write!(f, "MFT 记录缺少有效的 $DATA 数据映射或 Runlist 已损坏，无法恢复文件内容")
+                write!(f, "文件记录缺少有效的数据映射或簇指针已清零/损坏，无法恢复文件内容")
             }
             Self::UnsupportedEncoding(enc) => write!(f, "暂不支持直接导出该编码格式：{enc:?}"),
             Self::Cancelled => write!(f, "用户已取消导出"),
@@ -633,7 +633,7 @@ pub fn probe_suspected_trim(
     checked_any
 }
 
-fn load_volume_bitmap_from_mft(
+pub(crate) fn load_volume_bitmap_from_mft(
     mft: &MftTable,
     reader: &mut dyn VolumeReader,
     bpb: &NtfsBpb,
