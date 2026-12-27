@@ -876,8 +876,8 @@ export function DataRecoveryView({
   });
 
   return (
-    <div className="rs-page flex h-full flex-col gap-3 overflow-hidden">
-      <header className="flex flex-wrap items-center justify-between gap-2">
+    <div className="rs-page flex h-full flex-col gap-3 overflow-y-auto">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold">
             {isWindows ? '数据恢复（纯只读）' : '数据恢复 · 离线磁盘镜像（.img / .vhd / .vhdx）'}
@@ -950,7 +950,7 @@ export function DataRecoveryView({
         )}
 
       {/* Top Volume or Offline Image Selector */}
-      <section className="rs-card flex flex-col gap-2.5 p-3">
+      <section className="rs-card flex shrink-0 flex-col gap-2.5 p-3">
         <div className="flex flex-wrap items-center gap-2">
           {sourceKind === 'live_volume' && isWindows ? (
             volumeList && volumeList.volumes.length > 0 ? (
@@ -1185,7 +1185,7 @@ export function DataRecoveryView({
       </section>
 
       {/* Main Split: Backend-Paginated Table + Safe Preview Drawer */}
-      <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">
+      <div className="flex min-h-[420px] flex-1 gap-3">
         <section className="rs-card flex min-w-0 flex-1 flex-col overflow-hidden">
           {/* Filter bar */}
           <div className="flex flex-col gap-2 border-b border-line p-3">
@@ -1296,7 +1296,7 @@ export function DataRecoveryView({
           </div>
 
           {/* File Table */}
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div className="min-h-[300px] flex-1 overflow-auto">
             {loadingPage ? (
               <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted">
                 <LoaderCircle size={15} className="animate-spin" />
@@ -1313,21 +1313,21 @@ export function DataRecoveryView({
                 </span>
               </div>
             ) : (
-              <table className="w-full border-collapse text-left text-xs">
+              <table className="w-full table-fixed border-collapse text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-line bg-app text-[11px] text-muted">
                   <tr>
-                    <th className="w-9 px-3 py-2">
+                    <th className="w-9 shrink-0 whitespace-nowrap px-2.5 py-2">
                       <Checkbox
                         checked={allCurrentPageChecked}
                         label="全选当前页"
                         onChange={toggleSelectCurrentPage}
                       />
                     </th>
-                    <th className="px-2 py-2 font-medium">文件名 / 原路径</th>
-                    <th className="w-24 px-2 py-2 font-medium">大小</th>
-                    <th className="w-28 px-2 py-2 font-medium">健康度</th>
-                    <th className="w-36 px-2 py-2 font-medium">修改时间</th>
-                    <th className="w-16 px-2 py-2 text-right font-medium">预览</th>
+                    <th className="min-w-0 shrink-0 whitespace-nowrap px-2 py-2 font-medium">文件名 / 原路径</th>
+                    <th className="w-[84px] shrink-0 whitespace-nowrap px-2 py-2 font-medium">大小</th>
+                    <th className="w-24 shrink-0 whitespace-nowrap px-2 py-2 font-medium">健康度</th>
+                    <th className="w-[136px] shrink-0 whitespace-nowrap px-2 py-2 font-medium">修改时间</th>
+                    <th className="w-12 shrink-0 whitespace-nowrap px-2 py-2 text-right font-medium">预览</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -1346,7 +1346,7 @@ export function DataRecoveryView({
                           isPreviewed ? 'bg-accent/6' : ''
                         }`}
                       >
-                        <td className="px-3 py-2">
+                        <td className="px-2.5 py-2">
                           <Checkbox
                             checked={isChecked}
                             label={`选择 ${entry.name}`}
@@ -1354,27 +1354,27 @@ export function DataRecoveryView({
                           />
                         </td>
                         <td
-                          className="max-w-[320px] cursor-pointer px-2 py-2"
+                          className="min-w-0 cursor-pointer px-2 py-2"
                           onClick={() => void runPreview(entry, 'auto')}
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-medium text-fg" title={entry.name}>
+                          <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                            <span className="min-w-0 truncate font-medium text-fg" title={entry.name}>
                               {entry.name}
                             </span>
                             {entry.fromRecycleBin && (
-                              <span className="rs-pill bg-sky-500/12 text-sky-700 dark:text-sky-300">
+                              <span className="rs-pill shrink-0 bg-sky-500/12 text-sky-700 dark:text-sky-300">
                                 回收站还原
                               </span>
                             )}
                             {entry.isResident && (
-                              <span className="rs-pill bg-hover text-muted">驻留</span>
+                              <span className="rs-pill shrink-0 bg-hover text-muted">驻留</span>
                             )}
                             {entry.isSparse && (
-                              <span className="rs-pill bg-hover text-muted">稀疏</span>
+                              <span className="rs-pill shrink-0 bg-hover text-muted">稀疏</span>
                             )}
                             {entry.fragmentationUncertain && (
                               <span
-                                className="rs-pill bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                className="rs-pill shrink-0 bg-amber-500/12 text-amber-700 dark:text-amber-300"
                                 title="多簇 FAT 链已清零或高位簇号可能丢失，已按首簇连续区间估算"
                               >
                                 连续估算 / 碎片不确定
@@ -1382,7 +1382,7 @@ export function DataRecoveryView({
                             )}
                             {entry.encoding === 'compressed_lznt1' && (
                               <span
-                                className="rs-pill bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                className="rs-pill shrink-0 bg-sky-500/12 text-sky-700 dark:text-sky-300"
                                 title={eMeta.note}
                               >
                                 {eMeta.label}
@@ -1390,21 +1390,21 @@ export function DataRecoveryView({
                             )}
                             {!eMeta.exportable && (
                               <span
-                                className="rs-pill bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                                className="rs-pill shrink-0 bg-rose-500/12 text-rose-700 dark:text-rose-300"
                                 title={eMeta.note}
                               >
                                 {eMeta.label}
                               </span>
                             )}
                           </div>
-                          <div className="truncate font-mono text-[11px] text-muted" title={entry.fullPath}>
+                          <div className="min-w-0 truncate font-mono text-[11px] text-muted" title={entry.fullPath}>
                             {entry.fullPath}
                           </div>
                         </td>
-                        <td className="px-2 py-2 font-mono text-muted">
+                        <td className="whitespace-nowrap px-2 py-2 font-mono text-muted">
                           {formatBytes(entry.fileSize)}
                         </td>
-                        <td className="px-2 py-2">
+                        <td className="whitespace-nowrap px-2 py-2">
                           <span
                             className={`rs-pill ${HEALTH_BADGE_CLASS[hMeta.tone]}`}
                             title={hMeta.description}
@@ -1412,10 +1412,10 @@ export function DataRecoveryView({
                             {hMeta.label}
                           </span>
                         </td>
-                        <td className="px-2 py-2 text-muted">
+                        <td className="truncate whitespace-nowrap px-2 py-2 text-muted">
                           {formatRecoveryTimestamp(entry.modifiedMs)}
                         </td>
-                        <td className="px-2 py-2 text-right">
+                        <td className="whitespace-nowrap px-2 py-2 text-right">
                           <button
                             type="button"
                             className="rs-btn rs-btn-ghost rs-btn-sm px-1.5"
@@ -1463,7 +1463,7 @@ export function DataRecoveryView({
         </section>
 
         {/* Safe Whitelist Preview Side Panel */}
-        <aside className="rs-card flex w-80 shrink-0 flex-col overflow-hidden">
+        <aside className="rs-card flex w-72 shrink-0 flex-col overflow-hidden xl:w-80">
           <div className="flex items-center justify-between border-b border-line px-3 py-2.5">
             <span className="truncate text-xs font-semibold text-fg">
               {activeEntry ? activeEntry.name : '安全预览'}
