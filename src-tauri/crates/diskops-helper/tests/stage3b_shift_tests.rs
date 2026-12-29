@@ -1089,7 +1089,8 @@ fn reclaim_with_sandwiched_winre_and_host_reagentc_lifecycle() {
         assert_eq!(log.iter().any(|e| e == "winre_disable"), expect_disable_enable);
         assert_eq!(log.iter().any(|e| e == "winre_enable"), expect_disable_enable);
         if expect_warning {
-            assert!(rcpt.warnings.iter().any(|w| w.contains("Winre.wim")));
+            assert!(rcpt.warnings.iter().any(|w| w.contains("reagentc /enable")));
+            assert!(rcpt.warnings.iter().all(|w| !w.contains("Winre.wim")));
         }
     }
 }
@@ -1961,4 +1962,434 @@ fn mbr_primary_shift_protects_extended_container_and_ebr() {
             .count(),
         0
     );
+}
+
+#[test]
+fn p1_02_reclaim_c_from_d_allows_snapshot_on_c_while_standalone_grow_blocks_it() {
+    struct CDriveResolver {
+        c_vol_guid: String,
+    }
+    impl diskops_helper::block_device::RollbackPathResolver for CDriveResolver {
+        fn resolve_backup_path(
+            &self,
+            _backup_path: &std::path::Path,
+            target_disk_number: u32,
+            affected_volumes: &[LiveVolumeInfo],
+        ) -> Result<RollbackPathContext, String> {
+            let affected = affected_volumes
+                .iter()
+                .any(|v| v.volume_guid_path.eq_ignore_ascii_case(&self.c_vol_guid));
+            Ok(RollbackPathContext {
+                target_disk_number,
+                backup_disk_numbers: vec![target_disk_number],
+                backup_path_has_reparse_or_symlink: false,
+                backup_is_on_online_system_volume: true,
+                backup_volume_affected_by_op: affected,
+                backup_is_remote_or_unc: false,
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let bak = tmp.path().join("c_drive.rslim-diskbak");
+    let jrn = tmp.path().join("c_drive.rslim-shiftjournal");
+    let p1 = (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("C:\\"));
+    let p2 = (17 * MIB, 40 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("D:\\"));
+    let (dev_rc, trace) = build_gpt_shift_disk(512, 80 * MIB, &[p1, p2], false, true);
+    let c_guid = dev_rc.borrow().compute_live_inspection().volumes[0]
+        .volume_guid_path
+        .clone();
+    let resolver = CDriveResolver { c_vol_guid: c_guid };
+    let fp = dev_rc.borrow().compute_live_inspection().fingerprint;
+
+    let reclaim_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "reclaim_snap_on_c".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp.clone(),
+        operation: DiskOpKind::ReclaimRightPartitionToLeft {
+            left_partition: PartitionLocator {
+                partition_number: 1,
+                expected_starting_offset: MIB,
+                expected_partition_length: 16 * MIB,
+            },
+            right_partition: PartitionLocator {
+                partition_number: 2,
+                expected_starting_offset: 17 * MIB,
+                expected_partition_length: 40 * MIB,
+            },
+            transfer_bytes: 4 * MIB,
+            sandwiched_winre_partition: None,
+            backup_path: bak.to_string_lossy().into_owned(),
+            journal_path: jrn.to_string_lossy().into_owned(),
+            winre_journal_path: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt = execute_plan_streaming_full(
+        &reclaim_plan,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &resolver,
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &ProgressReporter::noop(&reclaim_plan.op_id),
+    );
+    assert!(
+        rcpt.ok,
+        "C <- D with snapshot on C: must succeed: {} ({:?})",
+        rcpt.message, rcpt.error_code
+    );
+
+    // Standalone OnlineGrowPartition on C: with snapshot on C: MUST remain rejected.
+    let fp_after = dev_rc.borrow().compute_live_inspection().fingerprint;
+    let grow_bak = tmp.path().join("standalone_c.rslim-diskbak");
+    let grow_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "standalone_grow_c_self_bak".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp_after,
+        operation: DiskOpKind::OnlineGrowPartition {
+            partition_number: 1,
+            expected_starting_offset: MIB,
+            expected_partition_length: 20 * MIB,
+            target_partition_length: 24 * MIB,
+        },
+        backup_path: Some(grow_bak.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::OnlinePartitionResize,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let grow_rcpt = execute_plan_streaming_full(
+        &grow_plan,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &resolver,
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &ProgressReporter::noop(&grow_plan.op_id),
+    );
+    assert!(!grow_rcpt.ok);
+    assert_eq!(
+        grow_rcpt.error_code.as_deref(),
+        Some("ROLLBACK_POLICY_REJECTED")
+    );
+}
+
+#[test]
+fn p1_06_winre_utf16le_tristate_resume_reenable_and_no_silent_swallow() {
+    use diskops_helper::shift_ops::{parse_reagentc_info_bytes, WinReQueryStatus};
+
+    // 1. UTF-16LE with BOM & BOM-less enabled/disabled + garbled/unknown bytes.
+    let to_utf16le = |s: &str, with_bom: bool| -> Vec<u8> {
+        let mut out = Vec::new();
+        if with_bom {
+            out.extend_from_slice(&[0xFF, 0xFE]);
+        }
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    };
+    let active_txt = "Windows RE location: \\\\?\\GLOBALROOT\\device\\harddisk0\\partition4\\Recovery\\WindowsRE\r\nBCD: 11111111-2222-3333-4444-555555555555\r\n";
+    let disabled_txt = "Windows RE status: Disabled\r\nBCD: 00000000-0000-0000-0000-000000000000\r\n";
+    assert_eq!(
+        parse_reagentc_info_bytes(&to_utf16le(active_txt, true)),
+        WinReQueryStatus::Active { disk: 0, partition: 4 }
+    );
+    assert_eq!(
+        parse_reagentc_info_bytes(&to_utf16le(active_txt, false)),
+        WinReQueryStatus::Active { disk: 0, partition: 4 }
+    );
+    assert_eq!(
+        parse_reagentc_info_bytes(&to_utf16le(disabled_txt, false)),
+        WinReQueryStatus::Disabled
+    );
+    assert!(matches!(
+        parse_reagentc_info_bytes(b"unrecognized garbled output"),
+        WinReQueryStatus::Unknown(_)
+    ));
+    assert!(matches!(
+        parse_reagentc_info_bytes(b""),
+        WinReQueryStatus::Unknown(_)
+    ));
+
+    // 2. Unknown WinRE status blocks moving sandwiched WinRE with zero writes.
+    let tmp = TempDir::new().unwrap();
+    let bak = tmp.path().join("unk.rslim-diskbak");
+    let jrn_d = tmp.path().join("unk_d.rslim-shiftjournal");
+    let jrn_w = tmp.path().join("unk_w.rslim-shiftjournal");
+    let p1 = (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("C:\\"));
+    let winre_p = (17 * MIB, 8 * MIB, GPT_WINRE_LE, 0x1u64, None);
+    let p2 = (25 * MIB, 40 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("D:\\"));
+    let (dev_rc, trace) = build_gpt_shift_disk(512, 96 * MIB, &[p1, winre_p, p2], false, false);
+    let plan_unk = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "reclaim_winre_unk".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: dev_rc.borrow().compute_live_inspection().fingerprint,
+        operation: DiskOpKind::ReclaimRightPartitionToLeft {
+            left_partition: PartitionLocator {
+                partition_number: 1,
+                expected_starting_offset: MIB,
+                expected_partition_length: 16 * MIB,
+            },
+            right_partition: PartitionLocator {
+                partition_number: 3,
+                expected_starting_offset: 25 * MIB,
+                expected_partition_length: 40 * MIB,
+            },
+            transfer_bytes: 4 * MIB,
+            sandwiched_winre_partition: Some(PartitionLocator {
+                partition_number: 2,
+                expected_starting_offset: 17 * MIB,
+                expected_partition_length: 8 * MIB,
+            }),
+            backup_path: bak.to_string_lossy().into_owned(),
+            journal_path: jrn_d.to_string_lossy().into_owned(),
+            winre_journal_path: Some(jrn_w.to_string_lossy().into_owned()),
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: false,
+    })
+    .unwrap();
+    let rcpt_unk = execute_plan_streaming_full(
+        &plan_unk,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(
+            MemoryWinReBehavior::UnknownOutput("mock bad encoding".to_string()),
+            Arc::clone(&trace),
+        ),
+        &ProgressReporter::noop(&plan_unk.op_id),
+    );
+    assert!(!rcpt_unk.ok);
+    assert_eq!(rcpt_unk.error_code.as_deref(), Some("WINRE_STATUS_UNKNOWN"));
+    assert_eq!(
+        trace.lock().unwrap().iter().filter(|e| e.starts_with("write:")).count(),
+        0
+    );
+
+    // 3. Resume with winre_disabled_by_us = true calls enable_winre() and surfaces failure warnings.
+    for (disabled_by_us, fail_enable, expect_enable_call) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let rt = TempDir::new().unwrap();
+        let rbak = rt.path().join("rw.rslim-diskbak");
+        let rjrn = rt.path().join("rw.rslim-shiftjournal");
+        let old_off = 17 * MIB;
+        let new_off = 21 * MIB;
+        let len = 8 * MIB;
+        let p1 = (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("C:\\"));
+        let w = (old_off, len, GPT_WINRE_LE, 0x1u64, None);
+        let (rdev, rtrace) = build_gpt_shift_disk(512, 64 * MIB, &[p1, w], false, true);
+
+        let snap_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "rw_snap".to_string(),
+            target_disk_number: 5,
+            expected_fingerprint: rdev.borrow().compute_live_inspection().fingerprint,
+            operation: DiskOpKind::CreateMetadataSnapshot,
+            backup_path: Some(rbak.to_string_lossy().into_owned()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::WholeDiskTableChange,
+            require_virtual_disk_only: true,
+        })
+        .unwrap();
+        let snap_sha = execute_plan_streaming_full(
+            &snap_plan,
+            &mut SharedMemDev(Rc::clone(&rdev)),
+            &mut MemoryVolumeLocker::new(Arc::clone(&rtrace)),
+            &ok_resolver(),
+            &mut SharedMemResizeBackend::new(Rc::clone(&rdev)),
+            &mut SharedMemShiftBackend::new(Rc::clone(&rdev)),
+            &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&rtrace)),
+            &ProgressReporter::noop(&snap_plan.op_id),
+        )
+        .snapshot_sha256
+        .unwrap();
+
+        let rec = diskops_proto::ShiftJournalRecord {
+            format_version: diskops_proto::SHIFT_JOURNAL_FORMAT_VERSION,
+            created_at_unix_ms: 100,
+            updated_at_unix_ms: 100,
+            op_id: "rw_shift".to_string(),
+            target_disk_number: 5,
+            serial_number: rdev.borrow().compute_live_inspection().fingerprint.serial_number,
+            disk_length_bytes: 64 * MIB,
+            logical_sector_size: 512,
+            partition_style: PartitionStyle::Gpt,
+            partition_number: 2,
+            old_starting_offset: old_off,
+            new_starting_offset: new_off,
+            partition_length: len,
+            shift_distance_bytes: 4 * MIB,
+            chunk_size_bytes: 4 * MIB,
+            phase: ShiftJournalPhase::CopyingData {
+                remaining_bytes: len,
+                chunks_completed: 0,
+                total_chunks: 2,
+            },
+            backup_path: rbak.to_string_lossy().into_owned(),
+            snapshot_sha256: snap_sha,
+            original_volume_guid_path: None,
+            original_drive_letter: None,
+            original_mount_points: Vec::new(),
+            was_winre_partition: true,
+            winre_disabled_by_us: disabled_by_us,
+        };
+        let jsha = persist_journal_atomically(&rjrn, &rec).unwrap();
+        let resume_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "rw_resume".to_string(),
+            target_disk_number: 5,
+            expected_fingerprint: rdev.borrow().compute_live_inspection().fingerprint,
+            operation: DiskOpKind::ResumePartitionShift {
+                journal_path: rjrn.to_string_lossy().into_owned(),
+                expected_journal_sha256: Some(jsha),
+                backup_path: rbak.to_string_lossy().into_owned(),
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NonSystemPartitionShift,
+            require_virtual_disk_only: true,
+        })
+        .unwrap();
+        let w_behavior = if fail_enable {
+            MemoryWinReBehavior::EnableFailsAfterDisable { disk: 5, part: 2 }
+        } else {
+            MemoryWinReBehavior::Disabled
+        };
+        rtrace.lock().unwrap().clear();
+        let r_rcpt = execute_plan_streaming_full(
+            &resume_plan,
+            &mut SharedMemDev(Rc::clone(&rdev)),
+            &mut MemoryVolumeLocker::new(Arc::clone(&rtrace)),
+            &ok_resolver(),
+            &mut SharedMemResizeBackend::new(Rc::clone(&rdev)),
+            &mut SharedMemShiftBackend::new(Rc::clone(&rdev)),
+            &mut MemoryWinReController::new(w_behavior, Arc::clone(&rtrace)),
+            &ProgressReporter::noop(&resume_plan.op_id),
+        );
+        assert!(r_rcpt.ok, "resume failed: {}", r_rcpt.message);
+        let enable_called = rtrace.lock().unwrap().iter().any(|e| e == "winre_enable");
+        assert_eq!(enable_called, expect_enable_call);
+        if fail_enable {
+            assert_eq!(
+                r_rcpt.shift_result.unwrap().winre_status.as_deref(),
+                Some("disabled_shifted_reenable_failed")
+            );
+            assert!(r_rcpt.warnings.iter().any(|w| w.contains("reagentc /enable")));
+            assert!(r_rcpt.warnings.iter().all(|w| !w.contains("Winre.wim")));
+        } else if disabled_by_us {
+            assert_eq!(
+                r_rcpt.shift_result.unwrap().winre_status.as_deref(),
+                Some("reenabled")
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_09_fresh_shift_refuses_to_overwrite_existing_unfinished_journal() {
+    let tmp = TempDir::new().unwrap();
+    let bak = tmp.path().join("fresh.rslim-diskbak");
+    let jrn = tmp.path().join("existing.rslim-shiftjournal");
+
+    let p1 = (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("D:\\"));
+    let (dev_rc, trace) = build_gpt_shift_disk(512, 64 * MIB, &[p1], false, true);
+    let fp = dev_rc.borrow().compute_live_inspection().fingerprint;
+
+    let old_rec = diskops_proto::ShiftJournalRecord {
+        format_version: diskops_proto::SHIFT_JOURNAL_FORMAT_VERSION,
+        created_at_unix_ms: 100,
+        updated_at_unix_ms: 200,
+        op_id: "unfinished_prev_op".to_string(),
+        target_disk_number: 5,
+        serial_number: fp.serial_number.clone(),
+        disk_length_bytes: 64 * MIB,
+        logical_sector_size: 512,
+        partition_style: PartitionStyle::Gpt,
+        partition_number: 1,
+        old_starting_offset: MIB,
+        new_starting_offset: 5 * MIB,
+        partition_length: 16 * MIB,
+        shift_distance_bytes: 4 * MIB,
+        chunk_size_bytes: 4 * MIB,
+        phase: ShiftJournalPhase::CopyingData {
+            remaining_bytes: 8 * MIB,
+            chunks_completed: 2,
+            total_chunks: 4,
+        },
+        backup_path: bak.to_string_lossy().into_owned(),
+        snapshot_sha256: "a".repeat(64),
+        original_volume_guid_path: None,
+        original_drive_letter: Some("D:\\".to_string()),
+        original_mount_points: vec!["D:\\".to_string()],
+        was_winre_partition: false,
+        winre_disabled_by_us: false,
+    };
+    persist_journal_atomically(&jrn, &old_rec).unwrap();
+    let old_bytes = std::fs::read(&jrn).unwrap();
+
+    // 1. Fresh OnlineShiftPartitionRight targeting the same journal path must fail with zero writes.
+    let new_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "new_shift_collision".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp.clone(),
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 1,
+            expected_starting_offset: MIB,
+            expected_partition_length: 16 * MIB,
+            new_starting_offset: 5 * MIB,
+            journal_path: jrn.to_string_lossy().into_owned(),
+            backup_path: bak.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt = execute_plan_streaming_full(
+        &new_plan,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &ProgressReporter::noop(&new_plan.op_id),
+    );
+    assert!(!rcpt.ok);
+    assert_eq!(
+        rcpt.error_code.as_deref(),
+        Some("JOURNAL_PATH_ALREADY_EXISTS")
+    );
+    assert_eq!(
+        trace.lock().unwrap().iter().filter(|e| e.starts_with("write:")).count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read(&jrn).unwrap(),
+        old_bytes,
+        "unfinished journal must stay byte-for-byte intact"
+    );
+
+    // 2. persist_journal_atomically must also reject updates with mismatched op_id.
+    let mut wrong_tx = old_rec;
+    wrong_tx.op_id = "different_tx_op".to_string();
+    assert!(persist_journal_atomically(&jrn, &wrong_tx).is_err());
+    assert_eq!(std::fs::read(&jrn).unwrap(), old_bytes);
 }

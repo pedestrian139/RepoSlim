@@ -43,11 +43,13 @@ pub use rollback::{
     RollbackScope,
 };
 pub use snapshot::{
-    build_and_encode_snapshot, decode_and_verify_snapshot, verify_snapshot_fingerprint_exact,
-    verify_snapshot_hardware_compat, MetadataSnapshot, SectorSegmentMeta, SegmentKind,
-    SnapshotError, SnapshotManifest, SnapshotSegment, MAX_SNAPSHOT_MANIFEST_BYTES,
-    MAX_SNAPSHOT_SEGMENTS, MAX_SNAPSHOT_TOTAL_BYTES, SNAPSHOT_EXTENSION, SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_MAGIC,
+    build_and_encode_snapshot, check_snapshot_restore_against_live_partitions,
+    decode_and_verify_snapshot, extract_snapshot_partition_spans,
+    verify_snapshot_fingerprint_exact, verify_snapshot_hardware_compat, LiveOnlinePartitionSpan,
+    MetadataSnapshot, SectorSegmentMeta, SegmentKind, SnapshotError, SnapshotManifest,
+    SnapshotPartitionGeometry, SnapshotRestoreConflict, SnapshotSegment, SnapshotSourceOp,
+    MAX_SNAPSHOT_MANIFEST_BYTES, MAX_SNAPSHOT_SEGMENTS, MAX_SNAPSHOT_TOTAL_BYTES,
+    SNAPSHOT_EXTENSION, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
 };
 
 /// Computes lowercase 64-character hex SHA-256 digest of `bytes`.

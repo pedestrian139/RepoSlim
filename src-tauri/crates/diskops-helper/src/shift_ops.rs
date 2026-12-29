@@ -9,7 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use diskops_proto::{
@@ -88,11 +88,21 @@ pub trait PartitionShiftBackend {
     fn sleep_ms(&self, ms: u64);
 }
 
+/// Tri-state result of querying host WinRE configuration via `reagentc /info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinReQueryStatus {
+    /// WinRE is enabled and points to a concrete `(harddisk_number, partition_number)`.
+    Active { disk: u32, partition: u32 },
+    /// WinRE was positively identified as disabled (e.g. all-zero BCD GUID or explicit disabled label).
+    Disabled,
+    /// `reagentc /info` failed, returned unreadable encoding, or output could not be classified.
+    Unknown(String),
+}
+
 /// Platform abstraction for inspecting, disabling, and re-enabling host WinRE via `reagentc.exe`.
 pub trait WinReController {
-    /// Returns `Some((harddisk_number, partition_number))` iff host WinRE is enabled and points
-    /// to a concrete partition device path; `Ok(None)` when disabled.
-    fn query_active_winre_partition(&mut self) -> Result<Option<(u32, u32)>, String>;
+    /// Queries host WinRE status with explicit tri-state classification.
+    fn query_winre_status(&mut self) -> WinReQueryStatus;
     fn disable_winre(&mut self) -> Result<(), String>;
     fn enable_winre(&mut self) -> Result<(), String>;
 }
@@ -137,8 +147,8 @@ impl PartitionShiftBackend for UnsupportedShiftBackend {
 pub struct NoopWinReController;
 
 impl WinReController for NoopWinReController {
-    fn query_active_winre_partition(&mut self) -> Result<Option<(u32, u32)>, String> {
-        Ok(None)
+    fn query_winre_status(&mut self) -> WinReQueryStatus {
+        WinReQueryStatus::Disabled
     }
 
     fn disable_winre(&mut self) -> Result<(), String> {
@@ -150,32 +160,112 @@ impl WinReController for NoopWinReController {
     }
 }
 
-/// Locale-independent `reagentc /info` parser.
-///
-/// Never matches translated status labels (e.g. `"Enabled"` / `"已启用"`). Instead:
-/// - If any line contains the all-zero BCD GUID `00000000-0000-0000-0000-000000000000`,
-///   WinRE is treated as disabled (`None`).
-/// - Otherwise extracts `(\d+, \d+)` strictly from `\\?\GLOBALROOT\device\harddisk(\d+)\partition(\d+)`,
-///   preferring lines containing `\recovery\` or `\windowsre` when multiple paths appear.
-pub fn parse_reagentc_info_output(output: &str) -> Option<(u32, u32)> {
+/// Decodes raw `reagentc` stdout bytes supporting UTF-16LE (with/without BOM), UTF-16BE (with BOM),
+/// UTF-8 (with/without BOM), and OEM/single-byte fallback where ASCII structural markers stay intact.
+pub fn decode_reagentc_output_bytes(raw: &[u8]) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("reagentc /info 输出为空".to_string());
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_pairs(rest, false);
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_pairs(rest, true);
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if rest.contains(&0) {
+            return Err("reagentc /info UTF-8 输出包含异常 NUL 字节".to_string());
+        }
+        return Ok(String::from_utf8_lossy(rest).into_owned());
+    }
+    // BOM-less UTF-16LE heuristic: even byte count with >=25% ASCII UTF-16LE code units.
+    if raw.len() >= 4 && raw.len().is_multiple_of(2) {
+        let pairs = raw.len() / 2;
+        let nul_hi = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|c| c[1] == 0 && c[0] != 0)
+            .count();
+        if nul_hi * 4 >= pairs {
+            return decode_utf16_pairs(raw, false);
+        }
+    }
+    if raw.contains(&0) {
+        return Err("reagentc /info 输出包含无法识别的二进制/NUL 字节".to_string());
+    }
+    Ok(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn decode_utf16_pairs(bytes: &[u8], big_endian: bool) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("reagentc /info UTF-16 字节长度为奇数，输出被截断".to_string());
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| {
+            if big_endian {
+                u16::from_be_bytes([a, b])
+            } else {
+                u16::from_le_bytes([a, b])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| "reagentc /info UTF-16 解码失败".to_string())
+}
+
+/// Locale-independent tri-state `reagentc /info` text parser.
+pub fn parse_reagentc_info_status(output: &str) -> WinReQueryStatus {
     const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
+    if output.trim().is_empty() {
+        return WinReQueryStatus::Unknown("reagentc /info 输出为空白".to_string());
+    }
     let lower = output.to_ascii_lowercase();
     if lower.contains(ZERO_GUID) {
-        return None;
+        return WinReQueryStatus::Disabled;
     }
 
     let mut fallback: Option<(u32, u32)> = None;
     for line in lower.lines() {
         if let Some(pair) = extract_harddisk_partition_pair(line) {
             if line.contains("\\recovery\\") || line.contains("\\windowsre") {
-                return Some(pair);
+                return WinReQueryStatus::Active {
+                    disk: pair.0,
+                    partition: pair.1,
+                };
             }
             if fallback.is_none() {
                 fallback = Some(pair);
             }
         }
     }
-    fallback
+    if let Some((disk, partition)) = fallback {
+        return WinReQueryStatus::Active { disk, partition };
+    }
+    if lower.contains("windows re") && (lower.contains("disabled") || output.contains("已禁用")) {
+        return WinReQueryStatus::Disabled;
+    }
+    WinReQueryStatus::Unknown(
+        "reagentc /info 输出无法识别为有效的 WinRE 启用或禁用状态".to_string(),
+    )
+}
+
+/// Decodes raw `reagentc /info` bytes and parses them into [`WinReQueryStatus`].
+pub fn parse_reagentc_info_bytes(raw: &[u8]) -> WinReQueryStatus {
+    match decode_reagentc_output_bytes(raw) {
+        Ok(text) => parse_reagentc_info_status(&text),
+        Err(err) => WinReQueryStatus::Unknown(err),
+    }
+}
+
+/// Compatibility helper returning `Some((disk, part))` only when WinRE is positively `Active`.
+pub fn parse_reagentc_info_output(output: &str) -> Option<(u32, u32)> {
+    match parse_reagentc_info_status(output) {
+        WinReQueryStatus::Active { disk, partition } => Some((disk, partition)),
+        WinReQueryStatus::Disabled | WinReQueryStatus::Unknown(_) => None,
+    }
 }
 
 fn extract_harddisk_partition_pair(line_lower: &str) -> Option<(u32, u32)> {
@@ -223,11 +313,152 @@ pub fn extract_drive_letter_root(mount_points: &[String]) -> Option<String> {
 // Atomic `.rslim-shiftjournal` Persistence (Double-Barrier Barrier 2)
 // ============================================================================
 
-/// Atomically persists a `.rslim-shiftjournal` record:
+fn describe_existing_journal_conflict(target_path: &Path) -> String {
+    if let Ok(existing) = load_and_verify_journal_file(target_path) {
+        if !matches!(existing.record.phase, ShiftJournalPhase::Completed) {
+            return format!(
+                "目标续传日志路径已存在未完成的旧事务（op_id={}, 分区 #{}, 阶段 {:?}）：请先完成断点续传或更换新的日志文件名，已拒绝覆写 {}",
+                existing.record.op_id,
+                existing.record.partition_number,
+                existing.record.phase,
+                target_path.display()
+            );
+        }
+        return format!(
+            "目标续传日志路径已存在历史日志（op_id={}）：为防止覆写历史记录，请更换新的日志文件名：{}",
+            existing.record.op_id,
+            target_path.display()
+        );
+    }
+    format!(
+        "目标续传日志路径已存在文件，为防止覆写未完成事务日志已拒绝创建：{}",
+        target_path.display()
+    )
+}
+
+fn ensure_journal_path_available(path: &Path, label: &str) -> Result<(), (String, String)> {
+    if path_contains_symlink_or_reparse(path)
+        .map_err(|e| ("JOURNAL_PATH_INVALID".to_string(), format!("{label} 路径核验失败：{e}")))?
+    {
+        return Err((
+            "ROLLBACK_POLICY_REJECTED".to_string(),
+            format!("{label} 路径包含符号链接或 NTFS 重解析点，已拒绝"),
+        ));
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err((
+            "JOURNAL_PATH_ALREADY_EXISTS".to_string(),
+            describe_existing_journal_conflict(path),
+        ));
+    }
+    Ok(())
+}
+
+fn journal_same_transaction(a: &ShiftJournalRecord, b: &ShiftJournalRecord) -> bool {
+    a.op_id == b.op_id
+        && a.target_disk_number == b.target_disk_number
+        && a.serial_number == b.serial_number
+        && a.partition_number == b.partition_number
+        && a.old_starting_offset == b.old_starting_offset
+        && a.new_starting_offset == b.new_starting_offset
+        && a.partition_length == b.partition_length
+        && constant_time_eq(a.snapshot_sha256.as_bytes(), b.snapshot_sha256.as_bytes())
+}
+
+fn write_and_verify_journal_temp(
+    parent: &Path,
+    file_name: &str,
+    record: &ShiftJournalRecord,
+) -> Result<(PathBuf, String), String> {
+    let (encoded, expected_sha) =
+        encode_shift_journal(record).map_err(|e| format!("编码续传日志失败：{e}"))?;
+    let pid = std::process::id();
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes)
+        .map_err(|e| format!("生成临时续传日志随机后缀失败：{e}"))?;
+    let rand_hex = u64::from_le_bytes(rand_bytes);
+    let tmp_path = parent.join(format!("{file_name}.rslim-jtmp-{pid}-{rand_hex:016x}"));
+
+    let res = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建同目录临时续传日志失败：{e}"))?;
+        file.write_all(&encoded)
+            .map_err(|e| format!("写入临时续传日志失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷新临时续传日志(FlushFileBuffers)失败：{e}"))?;
+
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("回绕临时续传日志句柄失败：{e}"))?;
+        let mut read_back = Vec::with_capacity(encoded.len());
+        file.take((MAX_SHIFT_JOURNAL_BYTES as u64) + 1)
+            .read_to_end(&mut read_back)
+            .map_err(|e| format!("回读校验临时续传日志失败：{e}"))?;
+        let actual_sha = sha256_hex(&read_back);
+        if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+            return Err("临时续传日志回读 SHA-256 校验失败".to_string());
+        }
+        decode_and_verify_shift_journal(&read_back)
+            .map_err(|e| format!("临时续传日志回读解析校验失败：{e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok((tmp_path, expected_sha))
+}
+
+/// Atomically creates a brand-new `.rslim-shiftjournal` for a fresh shift transaction,
+/// strictly refusing to overwrite ANY existing file (especially an unfinished journal).
+pub fn create_initial_journal_atomically(
+    target_path: &Path,
+    record: &ShiftJournalRecord,
+) -> Result<String, String> {
+    if path_contains_symlink_or_reparse(target_path)? {
+        return Err("目标续传日志路径包含符号链接或 NTFS 重解析点，已拒绝落盘".to_string());
+    }
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "续传日志路径缺少父目录".to_string())?;
+    if !parent.exists() {
+        return Err(format!("续传日志父目录不存在：{}", parent.display()));
+    }
+    if fs::symlink_metadata(target_path).is_ok() {
+        return Err(describe_existing_journal_conflict(target_path));
+    }
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "续传日志文件名非法".to_string())?;
+    let (tmp_path, expected_sha) = write_and_verify_journal_temp(parent, file_name, record)?;
+    let move_res = (|| -> Result<(), String> {
+        if path_contains_symlink_or_reparse(target_path)? {
+            return Err("创建前检测到续传日志路径重解析点篡改，已中止".to_string());
+        }
+        rename_new_write_through(&tmp_path, target_path)
+    })();
+    if move_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    move_res.map(|()| expected_sha)
+}
+
+/// Atomically updates an existing `.rslim-shiftjournal` record belonging to the SAME transaction:
 /// 1. Refuses symlinks / NTFS reparse points before creating temp file AND before replace.
-/// 2. Creates a unique temp file in the SAME directory (`create_new(true)` + `share_mode(0)`).
-/// 3. Writes framed bytes + `sync_all()` (`FlushFileBuffers`).
-/// 4. Re-reads & cryptographically verifies exact SHA-256 + structural invariants on same handle.
+/// 2. If `target_path` exists, verifies it decodes cleanly and matches `record`'s transaction
+///    identity (`op_id`, disk, serial, partition, offsets, length, `snapshot_sha256`).
+/// 3. Creates a unique temp file in the SAME directory (`create_new(true)` + `share_mode(0)`).
+/// 4. Writes framed bytes + `sync_all()` (`FlushFileBuffers`) and readback-verifies SHA-256.
 /// 5. Atomically replaces `target_path` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
 pub fn persist_journal_atomically(
     target_path: &Path,
@@ -243,52 +474,28 @@ pub fn persist_journal_atomically(
     if !parent.exists() {
         return Err(format!("续传日志父目录不存在：{}", parent.display()));
     }
-
-    let (encoded, expected_sha) =
-        encode_shift_journal(record).map_err(|e| format!("编码续传日志失败：{e}"))?;
+    if fs::symlink_metadata(target_path).is_ok() {
+        let existing = load_and_verify_journal_file(target_path).map_err(|e| {
+            format!("拒绝覆写无法校验的现有续传日志（{e}）：{}", target_path.display())
+        })?;
+        if !journal_same_transaction(&existing.record, record) {
+            return Err(format!(
+                "续传日志事务身份不匹配（现有 op_id={} 分区 #{}，新记录 op_id={} 分区 #{}），已拒绝覆写",
+                existing.record.op_id,
+                existing.record.partition_number,
+                record.op_id,
+                record.partition_number
+            ));
+        }
+    }
 
     let file_name = target_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "续传日志文件名非法".to_string())?;
-    let pid = std::process::id();
-    let mut rand_bytes = [0u8; 8];
-    getrandom::fill(&mut rand_bytes)
-        .map_err(|e| format!("生成临时续传日志随机后缀失败：{e}"))?;
-    let rand_hex = u64::from_le_bytes(rand_bytes);
-    let tmp_path = parent.join(format!("{file_name}.rslim-jtmp-{pid}-{rand_hex:016x}"));
+    let (tmp_path, expected_sha) = write_and_verify_journal_temp(parent, file_name, record)?;
 
     let write_res = (|| -> Result<(), String> {
-        {
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                opts.share_mode(0);
-            }
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|e| format!("创建同目录临时续传日志失败：{e}"))?;
-            file.write_all(&encoded)
-                .map_err(|e| format!("写入临时续传日志失败：{e}"))?;
-            file.sync_all()
-                .map_err(|e| format!("刷新临时续传日志(FlushFileBuffers)失败：{e}"))?;
-
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("回绕临时续传日志句柄失败：{e}"))?;
-            let mut read_back = Vec::with_capacity(encoded.len());
-            file.take((MAX_SHIFT_JOURNAL_BYTES as u64) + 1)
-                .read_to_end(&mut read_back)
-                .map_err(|e| format!("回读校验临时续传日志失败：{e}"))?;
-            let actual_sha = sha256_hex(&read_back);
-            if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
-                return Err("临时续传日志回读 SHA-256 校验失败".to_string());
-            }
-            decode_and_verify_shift_journal(&read_back)
-                .map_err(|e| format!("临时续传日志回读解析校验失败：{e}"))?;
-        }
-
         if path_contains_symlink_or_reparse(target_path)? {
             return Err("原子替换前检测到续传日志路径重解析点篡改，已中止".to_string());
         }
@@ -299,6 +506,41 @@ pub fn persist_journal_atomically(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res.map(|()| expected_sha)
+}
+
+fn rename_new_write_through(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let from_w: Vec<u16> = from
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to_w: Vec<u16> = to
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both paths are NUL-terminated UTF-16. Without MOVEFILE_REPLACE_EXISTING,
+        // NTFS atomically refuses to overwrite any pre-existing journal file.
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(format!(
+                "新建续传日志失败（目标可能已存在）：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(from, to)
+            .map_err(|e| format!("新建续传日志失败（目标可能已存在）：{e}"))?;
+        let _ = fs::remove_file(from);
+        Ok(())
+    }
 }
 
 fn rename_replace_write_through(from: &Path, to: &Path) -> Result<(), String> {
@@ -511,6 +753,7 @@ struct ShiftExecInput<'a> {
     diagnostics: DiskOpDiagnostics,
     is_virtual_disk: bool,
     allow_unlocked_shift: bool,
+    is_resume: bool,
     progress_base: f32,
     progress_span: f32,
 }
@@ -686,7 +929,13 @@ where
     }
 
     // Persist initial journal checkpoint BEFORE touching any disk sector.
-    if let Err(e) = persist_journal_atomically(input.journal_path, rec) {
+    // Fresh shift tasks strictly refuse to overwrite any pre-existing journal file.
+    let initial_journal_res = if input.is_resume {
+        persist_journal_atomically(input.journal_path, rec)
+    } else {
+        create_initial_journal_atomically(input.journal_path, rec)
+    };
+    if let Err(e) = initial_journal_res {
         drop(locked_token);
         return Err(Box::new(make_shift_error_receipt(
             plan,
@@ -1230,10 +1479,26 @@ where
         );
     }
 
-    // Refuse moving an active host WinRE partition directly via OnlineShiftPartitionRight.
+    if let Err((code, msg)) = ensure_journal_path_available(Path::new(journal_path), "journal_path") {
+        return make_shift_error_receipt(
+            plan,
+            "journal",
+            &code,
+            msg,
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            None,
+            None,
+        );
+    }
+
+    // Refuse moving an active or indeterminate host WinRE partition directly.
     if *allow_inactive_winre && !plan.require_virtual_disk_only {
-        if let Ok(Some((wd, wp))) = winre_ctrl.query_active_winre_partition() {
-            if wd == plan.target_disk_number && wp == *partition_number {
+        match winre_ctrl.query_winre_status() {
+            WinReQueryStatus::Active { disk: wd, partition: wp }
+                if wd == plan.target_disk_number && wp == *partition_number =>
+            {
                 return make_shift_error_receipt(
                     plan,
                     "winre",
@@ -1247,6 +1512,20 @@ where
                     None,
                 );
             }
+            WinReQueryStatus::Unknown(reason) => {
+                return make_shift_error_receipt(
+                    plan,
+                    "winre",
+                    "WINRE_STATUS_UNKNOWN",
+                    format!("无法确认宿主 WinRE 状态（{reason}），禁止直接移动可能处于活动状态的 WinRE 分区（零写入）"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                    None,
+                    None,
+                );
+            }
+            WinReQueryStatus::Active { .. } | WinReQueryStatus::Disabled => {}
         }
     }
 
@@ -1351,6 +1630,7 @@ where
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
             allow_unlocked_shift: was_winre && *allow_inactive_winre,
+            is_resume: false,
             progress_base: 8.0,
             progress_span: 92.0,
         },
@@ -1391,13 +1671,15 @@ where
 }
 
 /// Executes `DiskOpKind::ResumePartitionShift` using the verified `.rslim-shiftjournal` and
-/// its linked `.rslim-diskbak` snapshot.
-pub fn execute_resume_partition_shift<D, L, R, S>(
+/// its linked `.rslim-diskbak` snapshot. If the journal recorded `winre_disabled_by_us == true`,
+/// automatically re-enables host WinRE once resume completes.
+pub fn execute_resume_partition_shift<D, L, R, S, W>(
     plan: &DiskOpPlan,
     device: &mut D,
     locker: &mut L,
     resolver: &R,
     shift_backend: &mut S,
+    winre_ctrl: &mut W,
     progress: &ProgressReporter,
 ) -> DiskOpReceipt
 where
@@ -1405,6 +1687,7 @@ where
     L: VolumeLocker,
     R: RollbackPathResolver,
     S: PartitionShiftBackend,
+    W: WinReController,
 {
     let DiskOpKind::ResumePartitionShift {
         journal_path,
@@ -1584,6 +1867,7 @@ where
 
     let is_virtual = live.is_virtual_disk;
     let snap_sha = snapshot.file_sha256.clone();
+    let should_reenable_winre = journal.record.winre_disabled_by_us;
     match run_shift_state_machine(
         ShiftExecInput {
             plan,
@@ -1596,6 +1880,7 @@ where
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
             allow_unlocked_shift: true,
+            is_resume: true,
             progress_base: 5.0,
             progress_span: 95.0,
         },
@@ -1604,29 +1889,67 @@ where
         shift_backend,
         progress,
     ) {
-        Ok((shift_res, final_warnings)) => DiskOpReceipt {
-            plan_version: PLAN_VERSION,
-            op_id: plan.op_id.clone(),
-            plan_sha256: plan.plan_sha256.clone(),
-            ok: true,
-            stage: "completed".to_string(),
-            error_code: None,
-            message: format!(
-                "断点续传完成：分区 #{} 已恢复至 0x{:X}（最终阶段 {}）",
-                shift_res.partition_number, shift_res.new_starting_offset, shift_res.final_phase
-            ),
-            warnings: final_warnings,
-            bitlocker_status,
-            snapshot_sha256: Some(snap_sha),
-            snapshot_matches_live_layout: Some(false),
-            restored_segment_count: None,
-            verified_virtual_disk: Some(is_virtual),
-            diagnostics: Some(diagnostics),
-            resize_result: None,
-            shift_result: Some(shift_res),
-            convert_result: None,
-        },
+        Ok((mut shift_res, mut final_warnings)) => {
+            if should_reenable_winre {
+                progress.report(
+                    "reenabling_winre",
+                    98.0,
+                    shift_res.partition_length,
+                    shift_res.partition_length,
+                    shift_res.chunks_moved,
+                    "断点续传完成，正在重新启用本任务曾禁用的宿主 WinRE…",
+                );
+                match winre_ctrl.enable_winre() {
+                    Ok(()) => {
+                        shift_res.winre_status = Some("reenabled".to_string());
+                    }
+                    Err(e) => {
+                        shift_res.winre_status = Some("disabled_shifted_reenable_failed".to_string());
+                        final_warnings.push(format!(
+                            "断点续传已完成，但 reagentc /enable 重新启用宿主 WinRE 失败（{e}）；请在管理员终端手动执行 reagentc /enable 并核查恢复环境状态"
+                        ));
+                    }
+                }
+            }
+            DiskOpReceipt {
+                plan_version: PLAN_VERSION,
+                op_id: plan.op_id.clone(),
+                plan_sha256: plan.plan_sha256.clone(),
+                ok: true,
+                stage: "completed".to_string(),
+                error_code: None,
+                message: format!(
+                    "断点续传完成：分区 #{} 已恢复至 0x{:X}（最终阶段 {}）",
+                    shift_res.partition_number, shift_res.new_starting_offset, shift_res.final_phase
+                ),
+                warnings: final_warnings,
+                bitlocker_status,
+                snapshot_sha256: Some(snap_sha),
+                snapshot_matches_live_layout: Some(false),
+                restored_segment_count: None,
+                verified_virtual_disk: Some(is_virtual),
+                diagnostics: Some(diagnostics),
+                resize_result: None,
+                shift_result: Some(shift_res),
+                convert_result: None,
+            }
+        }
         Err(err_receipt) => *err_receipt,
+    }
+}
+
+fn try_reenable_winre_on_abort<W: WinReController>(
+    winre_disabled_by_us: bool,
+    winre_ctrl: &mut W,
+    warnings: &mut Vec<String>,
+) {
+    if !winre_disabled_by_us {
+        return;
+    }
+    if let Err(e) = winre_ctrl.enable_winre() {
+        warnings.push(format!(
+            "操作中止后尝试重新启用宿主 WinRE 失败（{e}）；请在管理员终端手动执行 reagentc /enable 并核查恢复环境状态"
+        ));
     }
 }
 
@@ -1764,6 +2087,37 @@ where
         }
     }
 
+    if let Err((code, msg)) = ensure_journal_path_available(Path::new(journal_path), "journal_path") {
+        return make_shift_error_receipt(
+            plan,
+            "journal",
+            &code,
+            msg,
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            None,
+            None,
+        );
+    }
+    if let Some(ref wjp) = winre_journal_path {
+        if let Err((code, msg)) =
+            ensure_journal_path_available(Path::new(wjp), "winre_journal_path")
+        {
+            return make_shift_error_receipt(
+                plan,
+                "journal",
+                &code,
+                msg,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                None,
+                None,
+            );
+        }
+    }
+
     // Fail-Fast transient lock probe BEFORE shrinking right partition or touching any sector!
     progress.report("probe_lock", 5.0, 0, *transfer_bytes, 0, "正在执行 Fail-Fast 目标卷瞬态探锁…");
     if let Err(e) = locker.probe_lock_unlock(&right_vols) {
@@ -1784,19 +2138,21 @@ where
     let mut winre_is_host_active = false;
     if let Some(ref winre_loc) = sandwiched_winre_partition {
         if !plan.require_virtual_disk_only {
-            match winre_ctrl.query_active_winre_partition() {
-                Ok(Some((wd, wp)))
+            match winre_ctrl.query_winre_status() {
+                WinReQueryStatus::Active { disk: wd, partition: wp }
                     if wd == plan.target_disk_number && wp == winre_loc.partition_number =>
                 {
                     winre_is_host_active = true;
                 }
-                Ok(_) => {}
-                Err(e) => {
+                WinReQueryStatus::Active { .. } | WinReQueryStatus::Disabled => {}
+                WinReQueryStatus::Unknown(reason) => {
                     return make_shift_error_receipt(
                         plan,
                         "winre",
-                        "WINRE_QUERY_FAILED",
-                        format!("无法查询宿主 WinRE 状态，Fail-Closed 中止（零写入）：{e}"),
+                        "WINRE_STATUS_UNKNOWN",
+                        format!(
+                            "无法确认宿主 WinRE 状态（{reason}），禁止移动可能处于活动状态的夹心 WinRE 分区（零写入）"
+                        ),
                         bitlocker_status,
                         warnings,
                         Some(diagnostics),
@@ -1860,13 +2216,13 @@ where
             );
         }
         // Re-verify WinRE is now inactive.
-        match winre_ctrl.query_active_winre_partition() {
-            Ok(Some((wd, wp)))
+        match winre_ctrl.query_winre_status() {
+            WinReQueryStatus::Active { disk: wd, partition: wp }
                 if sandwiched_winre_partition
                     .as_ref()
                     .is_some_and(|w| wd == plan.target_disk_number && wp == w.partition_number) =>
             {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(true, winre_ctrl, &mut warnings);
                 return make_shift_error_receipt(
                     plan,
                     "winre",
@@ -1879,16 +2235,16 @@ where
                     None,
                 );
             }
-            Ok(_) => {
+            WinReQueryStatus::Active { .. } | WinReQueryStatus::Disabled => {
                 winre_disabled_by_us = true;
             }
-            Err(e) => {
-                let _ = winre_ctrl.enable_winre();
+            WinReQueryStatus::Unknown(reason) => {
+                try_reenable_winre_on_abort(true, winre_ctrl, &mut warnings);
                 return make_shift_error_receipt(
                     plan,
                     "winre",
-                    "WINRE_QUERY_FAILED",
-                    format!("reagentc /disable 后复核失败：{e}"),
+                    "WINRE_STATUS_UNKNOWN",
+                    format!("reagentc /disable 后复核 WinRE 状态无法判定（{reason}），已中止（零写入）"),
                     bitlocker_status,
                     warnings,
                     Some(diagnostics),
@@ -1921,7 +2277,7 @@ where
         Ok(p) => p,
         Err(e) => {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -1949,7 +2305,7 @@ where
     warnings.extend(shrink_rcpt.warnings.clone());
     if !shrink_rcpt.ok {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -1968,7 +2324,7 @@ where
     }
     let Some(right_shrink_res) = shrink_rcpt.resize_result else {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -1989,7 +2345,7 @@ where
         .saturating_sub(actual_right_len);
     if actual_freed < MIN_SHIFT_DISTANCE_BYTES {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2009,7 +2365,7 @@ where
         Ok(len) => len,
         Err(e) => {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -2026,7 +2382,7 @@ where
     };
     if queried_right_len != actual_right_len {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2048,7 +2404,7 @@ where
         Ok(l) => l,
         Err(e) => {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -2071,7 +2427,7 @@ where
     .is_err()
     {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2093,7 +2449,7 @@ where
     });
     if !right_slot_valid {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2123,7 +2479,7 @@ where
         actual_right_len,
     ) {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2142,7 +2498,7 @@ where
         compute_shift_chunk_size(actual_freed, live_after_shrink.logical_sector_size)
     else {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2160,7 +2516,7 @@ where
         find_live_volumes_for_partition(&live_after_shrink, right_partition.expected_starting_offset);
     if right_vols_fresh.is_empty() {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2176,7 +2532,7 @@ where
     }
     if right_vols_fresh.len() > 1 {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2200,7 +2556,7 @@ where
         .eq_ignore_ascii_case(&expected_right_vol_guid)
     {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2222,7 +2578,7 @@ where
         || fresh_vol.extent_length > actual_right_len
     {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2241,7 +2597,7 @@ where
     }
     if fresh_vol.is_system_volume {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2261,7 +2617,7 @@ where
         .is_some_and(|fs| fs.eq_ignore_ascii_case("NTFS"))
     {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2324,7 +2680,7 @@ where
     }
     if bl_violated {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2393,6 +2749,7 @@ where
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
             allow_unlocked_shift: false,
+            is_resume: false,
             progress_base: 30.0,
             progress_span: 38.0,
         },
@@ -2402,10 +2759,8 @@ where
         progress,
     ) {
         Ok(pair) => pair,
-        Err(err_receipt) => {
-            if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
-            }
+        Err(mut err_receipt) => {
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut err_receipt.warnings);
             return *err_receipt;
         }
     };
@@ -2419,7 +2774,7 @@ where
             Ok(l) => l,
             Err(e) => {
                 if winre_disabled_by_us {
-                    let _ = winre_ctrl.enable_winre();
+                    try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
                 }
                 return make_shift_error_receipt(
                     plan,
@@ -2439,7 +2794,7 @@ where
             compute_shift_chunk_size(actual_freed, live_before_winre.logical_sector_size)
         else {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -2497,6 +2852,7 @@ where
                 diagnostics: diagnostics.clone(),
                 is_virtual_disk: is_virtual,
                 allow_unlocked_shift: true,
+                is_resume: false,
                 progress_base: 68.0,
                 progress_span: 16.0,
             },
@@ -2506,10 +2862,8 @@ where
             progress,
         ) {
             Ok(pair) => pair,
-            Err(err_receipt) => {
-                if winre_disabled_by_us {
-                    let _ = winre_ctrl.enable_winre();
-                }
+            Err(mut err_receipt) => {
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut err_receipt.warnings);
                 return *err_receipt;
             }
         };
@@ -2527,7 +2881,7 @@ where
         Ok(l) => l,
         Err(e) => {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -2561,7 +2915,7 @@ where
         Ok(p) => p,
         Err(e) => {
             if winre_disabled_by_us {
-                let _ = winre_ctrl.enable_winre();
+                try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
             }
             return make_shift_error_receipt(
                 plan,
@@ -2589,7 +2943,7 @@ where
     warnings.extend(grow_rcpt.warnings.clone());
     if !grow_rcpt.ok {
         if winre_disabled_by_us {
-            let _ = winre_ctrl.enable_winre();
+            try_reenable_winre_on_abort(winre_disabled_by_us, winre_ctrl, &mut warnings);
         }
         return make_shift_error_receipt(
             plan,
@@ -2618,7 +2972,7 @@ where
             Err(e) => {
                 winre_status_str = Some("disabled_shifted_reenable_failed".to_string());
                 warnings.push(format!(
-                    "磁盘扩容已全部成功，但 reagentc /enable 重新启用宿主 WinRE 失败（{e}）；未执行回滚。Winre.wim 仍完好位于 C:\\Windows\\System32\\Recovery，请在管理员终端执行 reagentc /enable 手动核查"
+                    "磁盘扩容已全部成功，但 reagentc /enable 重新启用宿主 WinRE 失败（{e}）；未执行回滚。请在管理员终端手动执行 reagentc /enable 并核查恢复环境状态"
                 ));
             }
         }
@@ -2656,12 +3010,13 @@ where
 // ============================================================================
 
 /// Fault injection points used exclusively by unit tests to simulate crashes at all 5 boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryWinReBehavior {
     Disabled,
     Active { disk: u32, part: u32 },
     FailDisable,
     EnableFailsAfterDisable { disk: u32, part: u32 },
+    UnknownOutput(String),
 }
 
 /// Deterministic mock [`WinReController`] recording every query/disable/enable call.
@@ -2676,7 +3031,9 @@ impl MemoryWinReController {
         let currently_active = match behavior {
             MemoryWinReBehavior::Active { disk, part }
             | MemoryWinReBehavior::EnableFailsAfterDisable { disk, part } => Some((disk, part)),
-            MemoryWinReBehavior::Disabled | MemoryWinReBehavior::FailDisable => None,
+            MemoryWinReBehavior::Disabled
+            | MemoryWinReBehavior::FailDisable
+            | MemoryWinReBehavior::UnknownOutput(_) => None,
         };
         Self {
             behavior,
@@ -2687,12 +3044,18 @@ impl MemoryWinReController {
 }
 
 impl WinReController for MemoryWinReController {
-    fn query_active_winre_partition(&mut self) -> Result<Option<(u32, u32)>, String> {
+    fn query_winre_status(&mut self) -> WinReQueryStatus {
         self.trace
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push("winre_query".to_string());
-        Ok(self.currently_active)
+        if let MemoryWinReBehavior::UnknownOutput(ref reason) = self.behavior {
+            return WinReQueryStatus::Unknown(reason.clone());
+        }
+        match self.currently_active {
+            Some((disk, partition)) => WinReQueryStatus::Active { disk, partition },
+            None => WinReQueryStatus::Disabled,
+        }
     }
 
     fn disable_winre(&mut self) -> Result<(), String> {

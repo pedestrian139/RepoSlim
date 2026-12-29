@@ -1850,7 +1850,7 @@ where
                     partition_number,
                     starting_offset: expected_starting_offset,
                     partition_length_before: expected_partition_length,
-                    partition_length_after: final_partition_length,
+                    partition_length_after: 0,
                     ntfs_sectors_before: pre_ntfs.number_sectors,
                     ntfs_sectors_after: after_ntfs.number_sectors,
                     bytes_per_sector: pre_ntfs.bytes_per_sector,
@@ -1858,7 +1858,10 @@ where
                     moved_clusters: total_moved_clusters,
                     shrink_path,
                     compensation: CompensationStatus::None,
-                    compensation_detail: None,
+                    compensation_detail: Some(
+                        "分区表收缩已提交但回读长度失败，未执行反向补偿，已阻止后续阶段并请联机核验分区长度"
+                            .to_string(),
+                    ),
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
                 }),
@@ -2034,7 +2037,12 @@ where
     let target_part = target_part.clone();
     let target_vol_cloned = target_vol.clone();
 
-    // Rollback path check scoped to the target volume only.
+    // Rollback path check:
+    // - Standalone OnlineGrowPartition strictly blocks self-backup on target volume (`C:`).
+    // - When orchestrated by `ReclaimRightPartitionToLeft` with an already-flushed initial
+    //   snapshot (`pre_captured_snapshot_sha256`), skip only the duplicate affected-volume
+    //   self-backup rejection while keeping UNC/reparse/symlink/disk-resolution and exact
+    //   snapshot file integrity + SHA-256 verification active.
     let Some(backup_path_str) = plan.backup_path.as_deref() else {
         return make_error_receipt(
             plan,
@@ -2046,10 +2054,15 @@ where
             Some(diagnostics),
         );
     };
+    let policy_affected_vols = if pre_captured_snapshot_sha256.is_some() {
+        &[][..]
+    } else {
+        std::slice::from_ref(&target_vol_cloned)
+    };
     let rb_ctx = match resolver.resolve_backup_path(
         Path::new(backup_path_str),
         plan.target_disk_number,
-        std::slice::from_ref(&target_vol_cloned),
+        policy_affected_vols,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -2074,6 +2087,38 @@ where
             warnings,
             Some(diagnostics),
         );
+    }
+    if let Some(existing_sha) = pre_captured_snapshot_sha256 {
+        let verified_snap = match crate::snapshot_ops::load_and_verify_snapshot_file(Path::new(
+            backup_path_str,
+        )) {
+            Ok(s) => s,
+            Err(e) => {
+                return make_error_receipt(
+                    plan,
+                    "snapshot",
+                    "SNAPSHOT_VERIFY_FAILED",
+                    format!("复用父计划已落盘快照失败：{e}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                );
+            }
+        };
+        if !diskops_proto::constant_time_eq(
+            verified_snap.file_sha256.as_bytes(),
+            existing_sha.as_bytes(),
+        ) {
+            return make_error_receipt(
+                plan,
+                "snapshot",
+                "SNAPSHOT_FILE_HASH_MISMATCH",
+                "复用父计划已落盘快照的 SHA-256 与预期不一致，拒绝扩容".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
     }
 
     let sec = u64::from(live.logical_sector_size);
@@ -2423,15 +2468,23 @@ where
             if let Err(e) = device.update_properties() {
                 warnings.push(format!("IOCTL_DISK_UPDATE_PROPERTIES 返回告警：{e}"));
             }
-            let observed_part_len = backend
-                .query_partition_length(partition_number)
-                .unwrap_or(target_partition_length);
+            let (observed_part_len, len_query_note) =
+                match backend.query_partition_length(partition_number) {
+                    Ok(len) => (len, String::new()),
+                    Err(qe) => {
+                        warnings.push(format!("扩容后回读分区长度失败：{qe}"));
+                        (
+                            0,
+                            format!("；且回读分区长度失败（{qe}），未能确认实际分区长度"),
+                        )
+                    }
+                };
             return make_resize_error_receipt(
                 plan,
                 "verify",
                 "POST_GROW_VERIFY_FAILED",
                 format!(
-                    "分区表与 NTFS 扩容（FSCTL_EXTEND_VOLUME）已提交，但扩容后回读 NTFS 几何信息失败（{readback_err}）；为防止截断已扩容活体 NTFS，已保留扩大后的安全分区边界且未执行负增量回缩，请联机核验卷状态"
+                    "分区表与 NTFS 扩容（FSCTL_EXTEND_VOLUME）已提交，但扩容后回读 NTFS 几何信息失败（{readback_err}）{len_query_note}；为防止截断已扩容活体 NTFS，已保留扩大后的安全分区边界且未执行负增量回缩，请联机核验卷状态"
                 ),
                 bitlocker_status,
                 warnings,
@@ -2482,7 +2535,7 @@ where
                     partition_number,
                     starting_offset: expected_starting_offset,
                     partition_length_before: expected_partition_length,
-                    partition_length_after: target_partition_length,
+                    partition_length_after: 0,
                     ntfs_sectors_before: pre_ntfs.number_sectors,
                     ntfs_sectors_after: after_ntfs.number_sectors,
                     bytes_per_sector: pre_ntfs.bytes_per_sector,
@@ -2491,7 +2544,7 @@ where
                     shrink_path: PartitionShrinkPath::NotApplicable,
                     compensation: CompensationStatus::None,
                     compensation_detail: Some(
-                        "FSCTL_EXTEND_VOLUME 已提交成功，严禁执行负增量缩分区回滚，已保留扩大后的安全分区边界待核验"
+                        "FSCTL_EXTEND_VOLUME 已提交成功，但回读分区长度失败；严禁执行负增量缩分区回滚，已保留扩大后的安全分区边界待核验"
                             .to_string(),
                     ),
                     blockers: Vec::new(),
@@ -2608,6 +2661,7 @@ pub struct MemoryVolumeResizeBackend {
     pub inject_extend_volume_err: Option<BackendIoError>,
     pub inject_get_ntfs_volume_data_err: Option<BackendIoError>,
     pub inject_get_ntfs_volume_data_err_on_call: Option<usize>,
+    pub inject_query_partition_length_err: Option<BackendIoError>,
     pub inject_move_file_always_fail: bool,
     pub grow_partition_deltas: Vec<i64>,
     grow_partition_calls: usize,
@@ -2646,6 +2700,7 @@ impl MemoryVolumeResizeBackend {
             inject_extend_volume_err: None,
             inject_get_ntfs_volume_data_err: None,
             inject_get_ntfs_volume_data_err_on_call: None,
+            inject_query_partition_length_err: None,
             inject_move_file_always_fail: false,
             grow_partition_deltas: Vec::new(),
             grow_partition_calls: 0,
@@ -2933,6 +2988,10 @@ impl VolumeResizeBackend for MemoryVolumeResizeBackend {
     }
 
     fn query_partition_length(&mut self, _partition_number: u32) -> Result<u64, BackendIoError> {
+        if let Some(ref e) = self.inject_query_partition_length_err {
+            self.log("query_partition_length_err");
+            return Err(e.clone());
+        }
         Ok(self.partition_length)
     }
 }

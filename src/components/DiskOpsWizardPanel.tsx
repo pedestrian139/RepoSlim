@@ -408,17 +408,35 @@ export function DiskOpsWizardPanel({
     backupPathValid: allPathsValid,
   });
 
+  const makeArtifactStamp = () => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const ts = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    let rand = '';
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint8Array(2);
+      crypto.getRandomValues(buf);
+      rand = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    } else {
+      rand = Math.floor(Math.random() * 0xffff)
+        .toString(16)
+        .padStart(4, '0');
+    }
+    return `${ts}-${rand}`;
+  };
+
   const handlePickDirFor = async (kind: 'backup' | 'journal' | 'winre') => {
     try {
       const dir = await pickDirectory({ title: '选择本地灾备文件存放目录' });
       if (!dir) return;
       const diskTag = selectedDisk ? `disk${selectedDisk.physicalIndex}` : 'disk';
+      const stamp = makeArtifactStamp();
       if (kind === 'backup') {
-        setBackupPath(joinWinPath(dir, `${diskTag}-${mode}${DISKOPS_SNAPSHOT_EXT}`));
+        setBackupPath(joinWinPath(dir, `${diskTag}-${mode}-${stamp}${DISKOPS_SNAPSHOT_EXT}`));
       } else if (kind === 'journal') {
-        setJournalPath(joinWinPath(dir, `${diskTag}-shift${DISKOPS_JOURNAL_EXT}`));
+        setJournalPath(joinWinPath(dir, `${diskTag}-shift-${stamp}${DISKOPS_JOURNAL_EXT}`));
       } else {
-        setWinreJournalPath(joinWinPath(dir, `${diskTag}-winre${DISKOPS_JOURNAL_EXT}`));
+        setWinreJournalPath(joinWinPath(dir, `${diskTag}-winre-${stamp}${DISKOPS_JOURNAL_EXT}`));
       }
       invalidatePreflight();
     } catch (e) {
@@ -541,7 +559,10 @@ export function DiskOpsWizardPanel({
       const msg = toErrorMessage(e);
       setExecError(msg);
       onNotify({
-        type: isDiskOpsGateBusyError(msg) ? 'warning' : 'error',
+        type:
+          isDiskOpsGateBusyError(msg) || msg.includes('IPC_DISCONNECTED_HELPER_STILL_RUNNING')
+            ? 'warning'
+            : 'error',
         message: msg,
       });
     } finally {

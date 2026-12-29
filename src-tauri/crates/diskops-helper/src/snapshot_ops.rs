@@ -13,7 +13,9 @@ use diskops_proto::{
     DiskOpKind, DiskOpPlan, DiskOpReceipt, HelperBitLockerStatus, MetadataSnapshot, PartitionStyle,
     ProgressReporter, SegmentKind, MAX_SNAPSHOT_TOTAL_BYTES, PLAN_VERSION,
 };
-use diskops_proto::snapshot::SnapshotBuildInput;
+use diskops_proto::snapshot::{
+    SnapshotBuildInput, SnapshotPartitionGeometry, SnapshotSourceOp,
+};
 
 use crate::block_device::{
     BlockDevice, LiveDiskInspection, RollbackPathResolver, VolumeLocker,
@@ -223,6 +225,35 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         }
     }
 
+    let source_operation = Some(match &plan.operation {
+        DiskOpKind::CreateMetadataSnapshot => SnapshotSourceOp::ManualSnapshot,
+        DiskOpKind::OnlineShrinkPartition { .. } => SnapshotSourceOp::OnlineShrink,
+        DiskOpKind::OnlineGrowPartition { .. } => SnapshotSourceOp::OnlineGrow,
+        DiskOpKind::OnlineShiftPartitionRight { .. }
+        | DiskOpKind::ResumePartitionShift { .. } => SnapshotSourceOp::OnlineShift,
+        DiskOpKind::ReclaimRightPartitionToLeft { .. } => SnapshotSourceOp::ReclaimRightToLeft,
+        DiskOpKind::ConvertMbrToGpt { .. } => SnapshotSourceOp::ConvertMbrToGpt,
+        DiskOpKind::ConvertGptToMbr { .. } => SnapshotSourceOp::ConvertGptToMbr,
+        DiskOpKind::VerifyPlanDryRun
+        | DiskOpKind::VerifyMetadataSnapshot
+        | DiskOpKind::RestoreMetadataSnapshot => SnapshotSourceOp::ManualSnapshot,
+    });
+    let partition_geometries = live
+        .partitions
+        .iter()
+        .filter(|p| {
+            !p.is_mbr_extended_container
+                && !p.is_mbr_ebr_link
+                && p.starting_offset > 0
+                && p.partition_length > 0
+        })
+        .map(|p| SnapshotPartitionGeometry {
+            partition_number: p.partition_number,
+            starting_offset: p.starting_offset,
+            partition_length: p.partition_length,
+        })
+        .collect();
+
     let build_input = SnapshotBuildInput {
         created_at_unix_ms: now_unix_ms(),
         op_id: plan.op_id.clone(),
@@ -234,6 +265,8 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         fingerprint: live.fingerprint.clone(),
         is_virtual_disk: live.is_virtual_disk,
         partition_offsets: live.partition_offsets.clone(),
+        source_operation,
+        partition_geometries,
         raw_segments,
     };
 
@@ -541,6 +574,7 @@ where
             locker,
             resolver,
             shift_backend,
+            winre_ctrl,
             progress,
         ),
         DiskOpKind::ReclaimRightPartitionToLeft { .. } => execute_reclaim_right_to_left(

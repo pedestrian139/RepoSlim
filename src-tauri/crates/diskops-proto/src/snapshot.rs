@@ -69,6 +69,105 @@ pub struct SectorSegmentMeta {
     pub sha256: String,
 }
 
+/// Provenance operation recorded inside `.rslim-diskbak` so recovery tooling can distinguish
+/// pre-grow / pre-shift snapshots from manual backups or pure table conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotSourceOp {
+    ManualSnapshot,
+    OnlineShrink,
+    OnlineGrow,
+    OnlineShift,
+    ReclaimRightToLeft,
+    ConvertMbrToGpt,
+    ConvertGptToMbr,
+}
+
+/// Captured partition geometry entry stored alongside raw sectors (backward-compatible optional metadata).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotPartitionGeometry {
+    pub partition_number: u32,
+    pub starting_offset: u64,
+    pub partition_length: u64,
+}
+
+/// Live healthy online partition span checked before allowing a metadata snapshot restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveOnlinePartitionSpan {
+    pub partition_number: Option<u32>,
+    pub starting_offset: u64,
+    pub effective_length: u64,
+    pub filesystem: Option<String>,
+}
+
+/// Conflict detected when restoring a stale `.rslim-diskbak` would truncate or displace a healthy
+/// live online partition/filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotRestoreConflict {
+    TruncatesLivePartition {
+        partition_number: Option<u32>,
+        starting_offset: u64,
+        live_length: u64,
+        snapshot_length: u64,
+        source_operation: Option<SnapshotSourceOp>,
+    },
+    DisplacesLivePartition {
+        partition_number: Option<u32>,
+        live_starting_offset: u64,
+        live_length: u64,
+        source_operation: Option<SnapshotSourceOp>,
+    },
+}
+
+impl fmt::Display for SnapshotRestoreConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatesLivePartition {
+                partition_number,
+                starting_offset,
+                live_length,
+                snapshot_length,
+                source_operation,
+            } => {
+                let part_desc = partition_number
+                    .map(|n| format!("分区 #{n}"))
+                    .unwrap_or_else(|| "分区".to_string());
+                let src_hint = match source_operation {
+                    Some(SnapshotSourceOp::OnlineShift | SnapshotSourceOp::ReclaimRightToLeft) => {
+                        "；该快照来源于平移/空间划拨操作，若曾发生搬移中断请改用 .rslim-shiftjournal 断点续传"
+                    }
+                    _ => "",
+                };
+                write!(
+                    f,
+                    "拒绝覆盖恢复：旧快照将裁切当前健康在线的{part_desc}（偏移 0x{starting_offset:X}，实时有效长度 {live_length}B > 快照长度 {snapshot_length}B）{src_hint}"
+                )
+            }
+            Self::DisplacesLivePartition {
+                partition_number,
+                live_starting_offset,
+                live_length,
+                source_operation,
+            } => {
+                let part_desc = partition_number
+                    .map(|n| format!("分区 #{n}"))
+                    .unwrap_or_else(|| "分区".to_string());
+                let src_hint = match source_operation {
+                    Some(SnapshotSourceOp::OnlineShift | SnapshotSourceOp::ReclaimRightToLeft) => {
+                        "该快照来源于平移/空间划拨操作，"
+                    }
+                    _ => "",
+                };
+                write!(
+                    f,
+                    "拒绝覆盖恢复：旧快照会导致当前健康在线的{part_desc}（偏移 0x{live_starting_offset:X}，长度 {live_length}B）起始偏移错位；{src_hint}如平移中途损坏请使用 .rslim-shiftjournal 断点续传，严禁仅凭旧表覆盖已发生数据搬移的磁盘"
+                )
+            }
+        }
+    }
+}
+
 /// Versioned JSON manifest embedded in every `.rslim-diskbak` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +185,10 @@ pub struct SnapshotManifest {
     pub payload_total_bytes: u64,
     #[serde(default)]
     pub partition_offsets: Vec<u64>,
+    #[serde(default)]
+    pub source_operation: Option<SnapshotSourceOp>,
+    #[serde(default)]
+    pub partition_geometries: Vec<SnapshotPartitionGeometry>,
     pub segments: Vec<SectorSegmentMeta>,
 }
 
@@ -121,6 +224,8 @@ pub struct SnapshotBuildInput {
     pub fingerprint: DiskFingerprint,
     pub is_virtual_disk: bool,
     pub partition_offsets: Vec<u64>,
+    pub source_operation: Option<SnapshotSourceOp>,
+    pub partition_geometries: Vec<SnapshotPartitionGeometry>,
     pub raw_segments: Vec<(SegmentKind, u64, Vec<u8>)>,
 }
 
@@ -358,6 +463,8 @@ pub fn build_and_encode_snapshot(
         is_virtual_disk: input.is_virtual_disk,
         payload_total_bytes: payload.len() as u64,
         partition_offsets: dedup_offsets,
+        source_operation: input.source_operation,
+        partition_geometries: input.partition_geometries,
         segments: seg_metas,
     };
 
@@ -568,4 +675,182 @@ pub fn verify_snapshot_fingerprint_exact(
         .fingerprint
         .verify_against(expected)
         .map_err(SnapshotError::FingerprintMismatch)
+}
+
+/// Extracts `(starting_offset, partition_length)` byte spans directly from a verified snapshot's
+/// raw MBR / EBR / GPT sector payloads (falling back to manifest `partition_geometries` only when
+/// raw payloads yield no entries).
+pub fn extract_snapshot_partition_spans(snapshot: &MetadataSnapshot) -> Vec<(u64, u64)> {
+    let sec_u64 = u64::from(snapshot.manifest.logical_sector_size);
+    if sec_u64 == 0 {
+        return Vec::new();
+    }
+    let mut spans: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut entry_size: usize = 128;
+
+    for seg in &snapshot.segments {
+        if seg.meta.kind == SegmentKind::GptPrimaryHeader
+            && seg.meta.lba == 1
+            && seg.data.len() >= 88
+        {
+            let es = u32::from_le_bytes([
+                seg.data[84],
+                seg.data[85],
+                seg.data[86],
+                seg.data[87],
+            ]) as usize;
+            if es >= 128 {
+                entry_size = es;
+            }
+        }
+    }
+
+    for seg in &snapshot.segments {
+        match seg.meta.kind {
+            SegmentKind::MbrLba0
+                if seg.meta.lba == 0
+                    && seg.data.len() >= 512
+                    && seg.data[510..512] == [0x55, 0xAA] =>
+            {
+                for slot in 0..4usize {
+                    let base = 446 + slot * 16;
+                    let pty = seg.data[base + 4];
+                    if pty == 0 || matches!(pty, 0x05 | 0x0F | 0x85 | 0xEE) {
+                        continue;
+                    }
+                    let first_lba = u32::from_le_bytes([
+                        seg.data[base + 8],
+                        seg.data[base + 9],
+                        seg.data[base + 10],
+                        seg.data[base + 11],
+                    ]) as u64;
+                    let num_sec = u32::from_le_bytes([
+                        seg.data[base + 12],
+                        seg.data[base + 13],
+                        seg.data[base + 14],
+                        seg.data[base + 15],
+                    ]) as u64;
+                    if first_lba > 0 && num_sec > 0 {
+                        if let (Some(off), Some(len)) =
+                            (first_lba.checked_mul(sec_u64), num_sec.checked_mul(sec_u64))
+                        {
+                            spans.insert((off, len));
+                        }
+                    }
+                }
+            }
+            SegmentKind::MbrEbrSector
+                if seg.data.len() >= 512 && seg.data[510..512] == [0x55, 0xAA] =>
+            {
+                let l_type = seg.data[446 + 4];
+                if l_type != 0 && !matches!(l_type, 0x05 | 0x0F | 0x85) {
+                    let l_rel = u32::from_le_bytes([
+                        seg.data[446 + 8],
+                        seg.data[446 + 9],
+                        seg.data[446 + 10],
+                        seg.data[446 + 11],
+                    ]) as u64;
+                    let l_len = u32::from_le_bytes([
+                        seg.data[446 + 12],
+                        seg.data[446 + 13],
+                        seg.data[446 + 14],
+                        seg.data[446 + 15],
+                    ]) as u64;
+                    if l_len > 0 {
+                        if let (Some(off), Some(len)) = (
+                            seg.meta.lba.checked_add(l_rel).and_then(|l| l.checked_mul(sec_u64)),
+                            l_len.checked_mul(sec_u64),
+                        ) {
+                            spans.insert((off, len));
+                        }
+                    }
+                }
+            }
+            SegmentKind::GptPrimaryEntries if entry_size >= 128 => {
+                for chunk in seg.data.chunks_exact(entry_size) {
+                    if chunk[0..16].iter().all(|&b| b == 0) {
+                        continue;
+                    }
+                    let first_lba = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
+                    let last_lba = u64::from_le_bytes(chunk[40..48].try_into().unwrap());
+                    if first_lba > 0 && last_lba >= first_lba {
+                        let count = last_lba.saturating_sub(first_lba).saturating_add(1);
+                        if let (Some(off), Some(len)) =
+                            (first_lba.checked_mul(sec_u64), count.checked_mul(sec_u64))
+                        {
+                            spans.insert((off, len));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if spans.is_empty() {
+        for g in &snapshot.manifest.partition_geometries {
+            if g.starting_offset > 0 && g.partition_length > 0 {
+                spans.insert((g.starting_offset, g.partition_length));
+            }
+        }
+    }
+
+    spans.into_iter().collect()
+}
+
+/// Blocks restoring a stale `.rslim-diskbak` when the target disk currently carries healthy
+/// online partitions/filesystems that would be truncated or displaced by the snapshot table.
+///
+/// Damaged rescue paths (`RAW`, `Unknown`, pseudo-/Hybrid MBR, or zero healthy online partitions)
+/// and pure MBR<->GPT rollbacks preserving exact `(starting_offset, length)` remain allowed.
+pub fn check_snapshot_restore_against_live_partitions(
+    snapshot: &MetadataSnapshot,
+    live_partition_style: PartitionStyle,
+    live_is_hybrid_or_corrupt: bool,
+    live_online_partitions: &[LiveOnlinePartitionSpan],
+) -> Result<(), SnapshotRestoreConflict> {
+    if live_is_hybrid_or_corrupt
+        || matches!(
+            live_partition_style,
+            PartitionStyle::Raw | PartitionStyle::Unknown
+        )
+        || live_online_partitions.is_empty()
+    {
+        return Ok(());
+    }
+
+    let snap_spans = extract_snapshot_partition_spans(snapshot);
+    let source_operation = snapshot.manifest.source_operation;
+
+    for live_p in live_online_partitions {
+        if live_p.starting_offset == 0 || live_p.effective_length == 0 {
+            continue;
+        }
+        let max_snap_len_at_offset = snap_spans
+            .iter()
+            .filter(|&&(start, _)| start == live_p.starting_offset)
+            .map(|&(_, len)| len)
+            .max();
+        match max_snap_len_at_offset {
+            Some(snap_len) if snap_len < live_p.effective_length => {
+                return Err(SnapshotRestoreConflict::TruncatesLivePartition {
+                    partition_number: live_p.partition_number,
+                    starting_offset: live_p.starting_offset,
+                    live_length: live_p.effective_length,
+                    snapshot_length: snap_len,
+                    source_operation,
+                });
+            }
+            Some(_) => {}
+            None => {
+                return Err(SnapshotRestoreConflict::DisplacesLivePartition {
+                    partition_number: live_p.partition_number,
+                    live_starting_offset: live_p.starting_offset,
+                    live_length: live_p.effective_length,
+                    source_operation,
+                });
+            }
+        }
+    }
+    Ok(())
 }

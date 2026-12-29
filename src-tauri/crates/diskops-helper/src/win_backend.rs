@@ -23,12 +23,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, BOOL, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
-    ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, BOOL, DUPLICATE_SAME_ACCESS,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NO_MORE_FILES,
+    ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeFileBackedVirtual, BusTypeSpaces, BusTypeVirtual, CreateFileW, DeleteVolumeMountPointW,
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetDriveTypeW,
@@ -69,7 +73,7 @@ use windows::Win32::System::Wmi::{
 use windows_core::{w, BSTR, PCWSTR};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, ReleaseMutex, ResetEvent, WaitForSingleObject,
 };
 
 use diskops_proto::{
@@ -90,8 +94,8 @@ use crate::resize_ops::{
     MAX_LCN_LOOKUP_BATCH, MAX_LOOKUP_OUTPUT_BYTES,
 };
 use crate::shift_ops::{
-    parse_reagentc_info_output, PartitionShiftBackend, PartitionTableUpdateOutcome,
-    WinReController,
+    decode_reagentc_output_bytes, parse_reagentc_info_bytes, PartitionShiftBackend,
+    PartitionTableUpdateOutcome, WinReController, WinReQueryStatus,
 };
 use crate::snapshot_ops::{execute_plan_streaming_full, path_contains_symlink_or_reparse};
 
@@ -3231,7 +3235,7 @@ impl WinReCliController {
         Ok(format!(r"{win_dir}\System32\reagentc.exe"))
     }
 
-    fn run_reagentc(arg: &str) -> Result<String, String> {
+    fn run_reagentc_bytes(arg: &str) -> Result<Vec<u8>, String> {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -3241,37 +3245,205 @@ impl WinReCliController {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("调用 {exe} {arg} 失败：{e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
+            let stdout = decode_reagentc_output_bytes(&output.stdout)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&output.stdout).into_owned());
+            let stderr = decode_reagentc_output_bytes(&output.stderr)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned());
             return Err(format!(
                 "{exe} {arg} 返回非零退出码 {:?}：{stdout} {stderr}",
                 output.status.code()
             ));
         }
-        Ok(stdout)
+        Ok(output.stdout)
     }
 }
 
 impl WinReController for WinReCliController {
-    fn query_active_winre_partition(&mut self) -> Result<Option<(u32, u32)>, String> {
-        let stdout = Self::run_reagentc("/info")?;
-        Ok(parse_reagentc_info_output(&stdout))
+    fn query_winre_status(&mut self) -> WinReQueryStatus {
+        match Self::run_reagentc_bytes("/info") {
+            Ok(bytes) => parse_reagentc_info_bytes(&bytes),
+            Err(e) => WinReQueryStatus::Unknown(e),
+        }
     }
 
     fn disable_winre(&mut self) -> Result<(), String> {
-        let _ = Self::run_reagentc("/disable")?;
+        let _ = Self::run_reagentc_bytes("/disable")?;
         Ok(())
     }
 
     fn enable_winre(&mut self) -> Result<(), String> {
-        let _ = Self::run_reagentc("/enable")?;
+        let _ = Self::run_reagentc_bytes("/enable")?;
         Ok(())
+    }
+}
+
+/// Machine-wide elevated mutex namespace so helper processes across sessions/desktops mutually
+/// exclude concurrent writes to the same physical disk.
+const DISK_MUTEX_SDDL: &str = "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;OW)";
+const DISK_MUTEX_WAIT_MS: u32 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskMutexError {
+    AlreadyHeld,
+    OsError(String),
+}
+
+struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+/// RAII handle guarding a Windows named mutex (`Global\RepoSlim_DiskOps_Disk_<n>`).
+/// Released cleanly on drop and automatically abandoned/released by the OS kernel on crash.
+pub struct CrossProcessDiskMutex {
+    handle: OwnedHandle,
+    abandoned: bool,
+}
+
+impl CrossProcessDiskMutex {
+    pub fn was_abandoned(&self) -> bool {
+        self.abandoned
+    }
+
+    pub fn acquire_for_disk(disk_number: u32, wait_ms: u32) -> Result<Self, DiskMutexError> {
+        let name = format!(r"Global\RepoSlim_DiskOps_Disk_{disk_number}");
+        Self::acquire_named(&name, wait_ms)
+    }
+
+    pub fn acquire_named(mutex_name: &str, wait_ms: u32) -> Result<Self, DiskMutexError> {
+        let sddl_w = to_wide_null(DISK_MUTEX_SDDL);
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: sddl_w is NUL-terminated; sd is released by SecurityDescriptorGuard::drop.
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if sd_ok == 0 || sd.is_null() {
+            return Err(DiskMutexError::OsError(format!(
+                "创建跨进程磁盘互斥体安全描述符失败：{}",
+                io::Error::last_os_error()
+            )));
+        }
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide_name = to_wide_null(mutex_name);
+        // SAFETY: wide_name is NUL-terminated and sa/sd outlive CreateMutexW.
+        // bInitialOwner = 0 so acquisition always goes through WaitForSingleObject below.
+        let raw = unsafe { CreateMutexW(&sa, 0, wide_name.as_ptr()) };
+        let Some(handle) = OwnedHandle::from_raw(raw) else {
+            // SAFETY: immediate call after failure.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                // Fail-Closed: never downgrade from Global\ to Local\.
+                return Err(DiskMutexError::AlreadyHeld);
+            }
+            return Err(DiskMutexError::OsError(format!(
+                "CreateMutexW({mutex_name}) 失败（Win32 错误码 {err}）"
+            )));
+        };
+
+        // SAFETY: valid mutex handle owned exclusively by this guard.
+        let wait = unsafe { WaitForSingleObject(handle.raw(), wait_ms) };
+        match wait {
+            WAIT_OBJECT_0 => Ok(Self {
+                handle,
+                abandoned: false,
+            }),
+            WAIT_ABANDONED => Ok(Self {
+                handle,
+                abandoned: true,
+            }),
+            WAIT_TIMEOUT => Err(DiskMutexError::AlreadyHeld),
+            other => Err(DiskMutexError::OsError(format!(
+                "WaitForSingleObject({mutex_name}) 异常返回 {other}（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ))),
+        }
+    }
+}
+
+impl Drop for CrossProcessDiskMutex {
+    fn drop(&mut self) {
+        // SAFETY: this thread acquired ownership via WaitForSingleObject returning WAIT_OBJECT_0
+        // or WAIT_ABANDONED; OwnedHandle::drop closes the handle immediately afterwards.
+        unsafe {
+            ReleaseMutex(self.handle.raw());
+        }
     }
 }
 
 fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskOpReceipt {
     let writable = plan.operation.is_disk_write();
+    let disk_mutex = if writable {
+        match CrossProcessDiskMutex::acquire_for_disk(plan.target_disk_number, DISK_MUTEX_WAIT_MS) {
+            Ok(guard) => Some(guard),
+            Err(DiskMutexError::AlreadyHeld) => {
+                return DiskOpReceipt {
+                    plan_version: PLAN_VERSION,
+                    op_id: plan.op_id.clone(),
+                    plan_sha256: plan.plan_sha256.clone(),
+                    ok: false,
+                    stage: "disk_mutex".to_string(),
+                    error_code: Some("DISK_CROSS_PROCESS_BUSY".to_string()),
+                    message: format!(
+                        "物理磁盘 PhysicalDrive{} 正被另一个提权写盘助手实例占用，已拒绝并发写入",
+                        plan.target_disk_number
+                    ),
+                    warnings: Vec::new(),
+                    bitlocker_status: HelperBitLockerStatus::Unknown,
+                    snapshot_sha256: None,
+                    snapshot_matches_live_layout: None,
+                    restored_segment_count: None,
+                    verified_virtual_disk: None,
+                    diagnostics: None,
+                    resize_result: None,
+                    shift_result: None,
+                    convert_result: None,
+                };
+            }
+            Err(DiskMutexError::OsError(msg)) => {
+                return DiskOpReceipt {
+                    plan_version: PLAN_VERSION,
+                    op_id: plan.op_id.clone(),
+                    plan_sha256: plan.plan_sha256.clone(),
+                    ok: false,
+                    stage: "disk_mutex".to_string(),
+                    error_code: Some("DISK_MUTEX_CREATE_FAILED".to_string()),
+                    message: msg,
+                    warnings: Vec::new(),
+                    bitlocker_status: HelperBitLockerStatus::Unknown,
+                    snapshot_sha256: None,
+                    snapshot_matches_live_layout: None,
+                    restored_segment_count: None,
+                    verified_virtual_disk: None,
+                    diagnostics: None,
+                    resize_result: None,
+                    shift_result: None,
+                    convert_result: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
     let mut device = match WinBlockDevice::open(plan.target_disk_number, writable) {
         Ok(d) => d,
         Err(e) => {
@@ -3353,7 +3525,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
     let mut winre_ctrl = WinReCliController;
     let mut locker = WinVolumeLocker;
     let resolver = WinRollbackPathResolver;
-    execute_plan_streaming_full(
+    let mut receipt = execute_plan_streaming_full(
         plan,
         &mut device,
         &mut locker,
@@ -3362,7 +3534,18 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
         &mut shift_backend,
         &mut winre_ctrl,
         progress,
-    )
+    );
+    if disk_mutex
+        .as_ref()
+        .is_some_and(CrossProcessDiskMutex::was_abandoned)
+    {
+        receipt.warnings.push(
+            "检测到前一个写盘助手进程异常退出遗留了未释放的跨进程磁盘互斥锁（WAIT_ABANDONED），建议核验磁盘分区与文件系统状态"
+                .to_string(),
+        );
+    }
+    drop(disk_mutex);
+    receipt
 }
 
 /// Strictly One-Shot Windows CLI entry for `reposlim-diskops.exe` with streaming progress/heartbeat.
@@ -3487,5 +3670,62 @@ mod win_abi_tests {
             OsString::from(valid_nonce),
         ];
         assert!(parse_cli_args(&bad_args).is_none());
+    }
+
+    #[test]
+    fn cross_process_disk_mutex_blocks_concurrent_thread_and_releases_on_drop() {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).expect("rand");
+        let rand_hex = u64::from_le_bytes(rand_bytes);
+        let name = format!(
+            r"Global\RepoSlim_DiskOps_Test_{}_{rand_hex:016x}",
+            std::process::id()
+        );
+
+        let guard1 = match CrossProcessDiskMutex::acquire_named(&name, 50) {
+            Ok(g) => g,
+            Err(DiskMutexError::AlreadyHeld) => panic!("fresh unique mutex must not be busy"),
+            Err(DiskMutexError::OsError(msg)) => {
+                // Non-elevated CI/sandbox accounts may lack SeCreateGlobalPrivilege for `Global\`.
+                let local_name = format!(
+                    r"Local\RepoSlim_DiskOps_Test_{}_{rand_hex:016x}",
+                    std::process::id()
+                );
+                let g1 = CrossProcessDiskMutex::acquire_named(&local_name, 50)
+                    .unwrap_or_else(|e| panic!("Global failed ({msg}) and Local failed ({e:?})"));
+                let name_clone = local_name.clone();
+                let contended = thread::spawn(move || {
+                    CrossProcessDiskMutex::acquire_named(&name_clone, 50).err()
+                })
+                .join()
+                .expect("join thread");
+                assert_eq!(contended, Some(DiskMutexError::AlreadyHeld));
+                drop(g1);
+                let reacquired = thread::spawn(move || {
+                    CrossProcessDiskMutex::acquire_named(&local_name, 50).is_ok()
+                })
+                .join()
+                .expect("join thread");
+                assert!(reacquired);
+                return;
+            }
+        };
+
+        let name_clone = name.clone();
+        let contended = thread::spawn(move || {
+            CrossProcessDiskMutex::acquire_named(&name_clone, 50).err()
+        })
+        .join()
+        .expect("join thread");
+        assert_eq!(contended, Some(DiskMutexError::AlreadyHeld));
+
+        drop(guard1);
+
+        let reacquired = thread::spawn(move || {
+            CrossProcessDiskMutex::acquire_named(&name, 50).is_ok()
+        })
+        .join()
+        .expect("join thread");
+        assert!(reacquired);
     }
 }

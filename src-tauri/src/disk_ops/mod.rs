@@ -36,6 +36,10 @@ pub const ERR_UNSUPPORTED_PLATFORM: &str = "UNSUPPORTED_PLATFORM";
 /// Structured error code returned when `DiskTaskGate` refuses a conflicting task.
 pub const ERR_DISK_TASK_GATE_BUSY: &str = "DISK_TASK_GATE_BUSY";
 
+/// Structured error code returned when the IPC pipe disconnects before the helper exits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const ERR_IPC_DISCONNECTED_HELPER_RUNNING: &str = "IPC_DISCONNECTED_HELPER_STILL_RUNNING";
+
 /// Returns the global DiskOps lock key used to serialize all DiskOps tasks.
 pub fn key_for_diskops_global() -> DiskLockKey {
     DiskLockKey::VolumeRoot(DISKOPS_GLOBAL_LOCK_KEY.to_string())
@@ -144,11 +148,12 @@ fn validate_helper_binary_candidate(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// Executes an already-sealed [`DiskOpPlan`] while the caller holds an active `DiskTaskGuard`.
-/// Prevents double-locking when a Tauri command holds the lease across pre-checks and execution.
+/// Executes an already-sealed [`DiskOpPlan`] while transferring ownership of an active
+/// `DiskTaskGuard` so that if the IPC pipe drops before the helper exits, the guard can stay
+/// held by a reaper thread until the helper process actually terminates.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn execute_sealed_plan_streaming_with_lease<F>(
-    _lease: &DiskTaskGuard,
+    lease: DiskTaskGuard,
     plan: &DiskOpPlan,
     helper_override: Option<&Path>,
     on_progress: F,
@@ -161,11 +166,11 @@ where
     #[cfg(windows)]
     {
         let helper_path = resolve_diskops_helper_path(helper_override)?;
-        win_client::run_oneshot_elevated_helper_streaming(&helper_path, plan, on_progress)
+        win_client::run_oneshot_elevated_helper_streaming(&helper_path, plan, lease, on_progress)
     }
     #[cfg(not(windows))]
     {
-        let _ = (helper_override, on_progress);
+        let _ = (lease, helper_override, on_progress);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 独立写盘底座 reposlim-diskops"
         ))
@@ -201,8 +206,7 @@ where
 
     #[cfg(windows)]
     {
-        let _ = lease;
-        win_client::run_oneshot_elevated_helper_streaming(&helper_path, &plan, on_progress)
+        win_client::run_oneshot_elevated_helper_streaming(&helper_path, &plan, lease, on_progress)
     }
     #[cfg(not(windows))]
     {
