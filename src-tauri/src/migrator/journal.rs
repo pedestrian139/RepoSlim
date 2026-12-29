@@ -849,6 +849,147 @@ pub fn inspect_migration_health(
     Ok(results)
 }
 
+/// Which side(s) of a persisted NTFS Junction migration record depend on affected drive letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationAffectedSide {
+    Source,
+    Target,
+    Both,
+}
+
+/// Single persisted migration record impacted if any listed drive letter changes or disappears.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationDriveDependencyItem {
+    pub record: MigrationRecord,
+    pub source_drive: Option<String>,
+    pub target_drive: Option<String>,
+    pub affected_side: MigrationAffectedSide,
+    pub impact_summary: String,
+}
+
+/// Strictly read-only audit report of `migrations.json` drive-letter dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationDriveAuditReport {
+    pub physical_disk_index: Option<u32>,
+    pub affected_drive_letters: Vec<String>,
+    pub total_records_checked: usize,
+    pub affected_items: Vec<MigrationDriveDependencyItem>,
+}
+
+fn normalize_drive_letter_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .or_else(|| trimmed.strip_prefix("//./"))
+        .unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && (bytes.len() == 1 || bytes[1] == b':')
+    {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust read-only dependency audit over an in-memory slice of [`MigrationRecord`]s.
+pub fn audit_migrations_for_drive_letters(
+    records: &[MigrationRecord],
+    drive_letters: &[String],
+    physical_disk_index: Option<u32>,
+) -> MigrationDriveAuditReport {
+    let affected_set: BTreeSet<String> = drive_letters
+        .iter()
+        .filter_map(|raw| normalize_drive_letter_token(raw))
+        .collect();
+
+    let mut affected_items = Vec::new();
+    for record in records {
+        let source_drive = normalize_drive_letter_token(&record.source_path);
+        let target_drive = normalize_drive_letter_token(&record.target_path);
+        let source_hit = source_drive
+            .as_ref()
+            .is_some_and(|d| affected_set.contains(d));
+        let target_hit = target_drive
+            .as_ref()
+            .is_some_and(|d| affected_set.contains(d));
+
+        let (affected_side, impact_summary) = match (source_hit, target_hit) {
+            (true, true) => (
+                MigrationAffectedSide::Both,
+                format!(
+                    "「{}」的源 Junction（{}）与目标真实目录（{}）均位于受影响盘符上，盘符变动会导致软链接失效与路径失联",
+                    record.app_name, record.source_path, record.target_path
+                ),
+            ),
+            (false, true) => (
+                MigrationAffectedSide::Target,
+                format!(
+                    "「{}」的源 Junction 指向 {}，若目标盘符变动，NTFS Junction 的重解析目标将悬空失效",
+                    record.app_name, record.target_path
+                ),
+            ),
+            (true, false) => (
+                MigrationAffectedSide::Source,
+                format!(
+                    "「{}」的源 Junction 位于 {}，盘符变动会影响依赖原路径访问该目录的应用",
+                    record.app_name, record.source_path
+                ),
+            ),
+            (false, false) => continue,
+        };
+
+        affected_items.push(MigrationDriveDependencyItem {
+            record: record.clone(),
+            source_drive,
+            target_drive,
+            affected_side,
+            impact_summary,
+        });
+    }
+
+    MigrationDriveAuditReport {
+        physical_disk_index,
+        affected_drive_letters: affected_set.into_iter().collect(),
+        total_records_checked: records.len(),
+        affected_items,
+    }
+}
+
+/// Strictly read-only query against `<app_data_dir>/migrations.json` for a set of drive letters.
+pub fn audit_migrations_file_for_drives(
+    app_data_dir: &Path,
+    drive_letters: &[String],
+    physical_disk_index: Option<u32>,
+) -> Result<MigrationDriveAuditReport, MigratorError> {
+    let records = load_migrations(app_data_dir)?;
+    Ok(audit_migrations_for_drive_letters(
+        &records,
+        drive_letters,
+        physical_disk_index,
+    ))
+}
+
+/// Strictly read-only query against `<app_data_dir>/migrations.json` for all drive letters
+/// residing on `physical_index`.
+pub fn audit_migrations_for_physical_disk(
+    app_data_dir: &Path,
+    physical_index: u32,
+) -> Result<MigrationDriveAuditReport, MigratorError> {
+    #[cfg(windows)]
+    let drive_letters =
+        crate::disk_smart::win_ioctl::query_drive_letters_for_physical_disk(physical_index);
+    #[cfg(not(windows))]
+    let drive_letters: Vec<String> = Vec::new();
+
+    audit_migrations_file_for_drives(app_data_dir, &drive_letters, Some(physical_index))
+}
+
 /// Removes an unhealthy (orphan) record from `migrations.json` and optionally unlinks its
 /// dangling NTFS junction at `source_path` without touching any real directory contents.
 pub fn remove_orphan_migration_record(
@@ -1643,5 +1784,79 @@ mod tests {
         assert_eq!(fs::read(dst.join("sole.dat")).unwrap(), b"only-copy");
         assert_eq!(load_migrations(&app_data).unwrap().len(), 1);
         assert!(read_journal(&app_data).unwrap().is_some());
+    }
+
+    #[test]
+    fn readonly_migration_drive_dependency_audit_matches_source_target_and_both() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("appdata");
+
+        let recs = vec![
+            MigrationRecord {
+                id: "m1".to_string(),
+                app_name: "NodeCache".to_string(),
+                source_path: r"C:\Users\dev\.npm".to_string(),
+                target_path: r"D:\Migrated\.npm".to_string(),
+                total_bytes: 100,
+                total_files: 5,
+                migrated_at: 100,
+                requires_admin: false,
+            },
+            MigrationRecord {
+                id: "m2".to_string(),
+                app_name: "CargoCache".to_string(),
+                source_path: r"\\?\d:\work\cargo".to_string(),
+                target_path: r"E:\Migrated\cargo".to_string(),
+                total_bytes: 200,
+                total_files: 10,
+                migrated_at: 200,
+                requires_admin: false,
+            },
+            MigrationRecord {
+                id: "m3".to_string(),
+                app_name: "SameDisk".to_string(),
+                source_path: r"D:\src\app".to_string(),
+                target_path: r"d:\dst\app".to_string(),
+                total_bytes: 300,
+                total_files: 15,
+                migrated_at: 300,
+                requires_admin: false,
+            },
+            MigrationRecord {
+                id: "m4".to_string(),
+                app_name: "Unrelated".to_string(),
+                source_path: r"C:\Apps\Foo".to_string(),
+                target_path: r"\\server\share\Foo".to_string(),
+                total_bytes: 50,
+                total_files: 1,
+                migrated_at: 400,
+                requires_admin: false,
+            },
+        ];
+
+        for r in recs {
+            upsert_migration_record(&app_data, r).unwrap();
+        }
+
+        let report = audit_migrations_file_for_drives(
+            &app_data,
+            &["d".to_string(), "D:\\".to_string()],
+            Some(1),
+        )
+        .expect("readonly audit must succeed");
+        assert_eq!(report.physical_disk_index, Some(1));
+        assert_eq!(report.affected_drive_letters, vec!["D:".to_string()]);
+        assert_eq!(report.total_records_checked, 4);
+        assert_eq!(report.affected_items.len(), 3);
+
+        let by_id: BTreeMap<String, MigrationAffectedSide> = report
+            .affected_items
+            .iter()
+            .map(|i| (i.record.id.clone(), i.affected_side))
+            .collect();
+        assert_eq!(by_id.get("m1"), Some(&MigrationAffectedSide::Target));
+        assert_eq!(by_id.get("m2"), Some(&MigrationAffectedSide::Source));
+        assert_eq!(by_id.get("m3"), Some(&MigrationAffectedSide::Both));
+        assert!(!by_id.contains_key("m4"));
     }
 }

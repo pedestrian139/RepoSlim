@@ -325,6 +325,7 @@ pub async fn start_shred_files(
     request: ShredFilesRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, ShredderState>,
+    disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
 ) -> Result<ShredFilesReport, String> {
     if request.paths.is_empty() {
         return Err("未选择任何待粉碎文件".to_string());
@@ -340,11 +341,20 @@ pub async fn start_shred_files(
     let job_id = state.next_job_id.fetch_add(1, Ordering::SeqCst).saturating_add(1);
     let running = Arc::clone(&state.running);
     let cancel_flag = Arc::clone(&state.cancel_flag);
+    let disk_gate_handle = disk_gate.inner().clone();
     let app_data = resolve_app_data_dir(&app);
     let emitter = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ShredderLifecycleGuard(running);
+        let lock_keys = crate::disk_gate::resolve_keys_for_paths(&request.paths);
+        let _disk_gate_guard = disk_gate_handle
+            .try_acquire(
+                lock_keys,
+                crate::disk_gate::DiskTaskKind::ShredFiles,
+                format!("{} 个目标文件", request.paths.len()),
+            )
+            .map_err(|e| e.to_string())?;
         let (mut report, drive_labels) = engine::shred_files_core(
             job_id,
             &request.paths,
@@ -433,6 +443,7 @@ pub async fn start_free_space_wipe(
     request: FreeSpaceWipeRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, ShredderState>,
+    disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
 ) -> Result<FreeSpaceWipeReport, String> {
     if state
         .running
@@ -446,11 +457,20 @@ pub async fn start_free_space_wipe(
     let running = Arc::clone(&state.running);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let active_slot = Arc::clone(&state.active_wipe_dir);
+    let disk_gate_handle = disk_gate.inner().clone();
     let app_data = resolve_app_data_dir(&app);
     let emitter = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ShredderLifecycleGuard(running);
+        let lock_keys = crate::disk_gate::resolve_keys_for_paths(&[request.volume_root.as_str()]);
+        let _disk_gate_guard = disk_gate_handle
+            .try_acquire(
+                lock_keys,
+                crate::disk_gate::DiskTaskKind::FreeSpaceWipe,
+                request.volume_root.clone(),
+            )
+            .map_err(|e| e.to_string())?;
         let requested_norm = policy::normalize_slashes_for_compare(&request.volume_root);
         let vols = platform::list_wipe_candidate_volumes(app_data.as_deref());
         let target = vols

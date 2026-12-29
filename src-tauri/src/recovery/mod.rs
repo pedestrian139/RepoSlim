@@ -465,6 +465,7 @@ pub async fn start_recovery_scan(
     request: StartRecoveryScanRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, RecoveryState>,
+    disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
 ) -> Result<RecoveryScanSummary, String> {
     let has_drive = request
         .drive_letter
@@ -540,6 +541,7 @@ pub async fn start_recovery_scan(
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let session_slot = Arc::clone(&state.session);
     let worker = Arc::clone(&state.worker);
+    let disk_gate_handle = disk_gate.inner().clone();
     let emitter = app.clone();
     let panic_emitter = app.clone();
     let panic_drive = drive_label.clone();
@@ -560,6 +562,24 @@ pub async fn start_recovery_scan(
                 },
             );
         });
+
+        let gate_keys = match &source {
+            RecoverySource::LiveVolume(ch) => crate::disk_gate::resolve_keys_for_drive_letter(*ch),
+            RecoverySource::ImagePartition { image_path, .. } => {
+                crate::disk_gate::resolve_keys_for_paths(&[image_path.as_path()])
+            }
+        };
+        let _disk_gate_guard = match disk_gate_handle.try_acquire(
+            gate_keys,
+            crate::disk_gate::DiskTaskKind::RecoveryScan,
+            drive_label.clone(),
+        ) {
+            Ok(g) => g,
+            Err(conflict) => {
+                guard.disarm();
+                return Err(conflict.to_string());
+            }
+        };
 
         let (source_identity, media_kind, probe_ssd_trim, query_live_bitmap) = match &live_root {
             Some(drive_root) => {
@@ -991,6 +1011,7 @@ pub async fn export_recovery_files(
     request: ExportFilesRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, RecoveryState>,
+    disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
 ) -> Result<ExportFilesResult, String> {
     if state
         .running
@@ -1023,6 +1044,7 @@ pub async fn export_recovery_files(
     let running = Arc::clone(&state.running);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let worker = Arc::clone(&state.worker);
+    let disk_gate_handle = disk_gate.inner().clone();
     let emitter = app.clone();
     let panic_emitter = app.clone();
 
@@ -1044,6 +1066,27 @@ pub async fn export_recovery_files(
                 },
             );
         });
+
+        let mut gate_keys = match &source {
+            RecoverySource::LiveVolume(ch) => crate::disk_gate::resolve_keys_for_drive_letter(*ch),
+            RecoverySource::ImagePartition { image_path, .. } => {
+                crate::disk_gate::resolve_keys_for_paths(&[image_path.as_path()])
+            }
+        };
+        gate_keys.extend(crate::disk_gate::resolve_keys_for_paths(&[
+            request.target_dir.trim(),
+        ]));
+        let _disk_gate_guard = match disk_gate_handle.try_acquire(
+            gate_keys,
+            crate::disk_gate::DiskTaskKind::RecoveryExport,
+            request.target_dir.trim().to_string(),
+        ) {
+            Ok(g) => g,
+            Err(conflict) => {
+                guard.disarm();
+                return Err(conflict.to_string());
+            }
+        };
 
         let target_vol = inspect_path_volume_identity(Path::new(request.target_dir.trim()));
         let io_cancel = Arc::clone(&cancel_flag);

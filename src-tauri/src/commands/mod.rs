@@ -341,6 +341,7 @@ pub mod migrator_ipc {
         req: MigrationCommandRequest,
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
+        disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
     ) -> Result<MigrationRecord, String> {
         let dir = app_data_dir(&app)?;
         let (cancel_flag, run_mutex, elevated_slot) = (
@@ -348,6 +349,7 @@ pub mod migrator_ipc {
             state.run_mutex.clone(),
             state.active_elevated_cancel_flag.clone(),
         );
+        let disk_gate_handle = disk_gate.inner().clone();
         let app_handle = app.clone();
 
         spawn_cmd("Directory migration task", move || {
@@ -358,6 +360,17 @@ pub mod migrator_ipc {
 
             let source_path = PathBuf::from(req.source_path.trim());
             let target_path = PathBuf::from(req.target_path.trim());
+            let gate_keys = crate::disk_gate::resolve_keys_for_paths(&[
+                source_path.as_path(),
+                target_path.as_path(),
+            ]);
+            let _disk_gate_guard = disk_gate_handle
+                .try_acquire(
+                    gate_keys,
+                    crate::disk_gate::DiskTaskKind::Migration,
+                    req.app_name.clone(),
+                )
+                .map_err(|e| e.to_string())?;
             let needs_admin = req.requires_admin || elevated::path_requires_admin(&source_path);
             let harden_acl = elevated::is_program_files_path(&source_path);
             let app_name = req.app_name;
@@ -490,12 +503,40 @@ pub mod migrator_ipc {
         .await
     }
 
+    /// Strictly read-only audit of `migrations.json` NTFS Junction dependencies for a physical
+    /// disk index or explicit set of drive letters.
+    #[tauri::command]
+    pub async fn audit_migration_drive_dependencies(
+        physical_disk_index: Option<u32>,
+        drive_letters: Option<Vec<String>>,
+        app: tauri::AppHandle,
+    ) -> Result<migrator::journal::MigrationDriveAuditReport, String> {
+        let dir = app_data_dir(&app)?;
+        spawn_cmd("Audit migration drive dependencies", move || {
+            if let Some(letters) = drive_letters {
+                migrator::journal::audit_migrations_file_for_drives(
+                    &dir,
+                    &letters,
+                    physical_disk_index,
+                )
+                .map_err(|e| e.to_string())
+            } else if let Some(idx) = physical_disk_index {
+                migrator::journal::audit_migrations_for_physical_disk(&dir, idx)
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("请至少指定 physicalDiskIndex 或 driveLetters 之一".to_string())
+            }
+        })
+        .await
+    }
+
     /// Restores a previously migrated record losslessly back to its original path.
     #[tauri::command]
     pub async fn restore_migrated_record(
         record_id: String,
         app: tauri::AppHandle,
         state: tauri::State<'_, MigrationState>,
+        disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
     ) -> Result<(), String> {
         let dir = app_data_dir(&app)?;
         let (cancel_flag, run_mutex, elevated_slot) = (
@@ -503,6 +544,7 @@ pub mod migrator_ipc {
             state.run_mutex.clone(),
             state.active_elevated_cancel_flag.clone(),
         );
+        let disk_gate_handle = disk_gate.inner().clone();
         let app_handle = app.clone();
 
         spawn_cmd("Restore migrated record task", move || {
@@ -516,6 +558,17 @@ pub mod migrator_ipc {
                 .into_iter()
                 .find(|r| r.id == record_id)
                 .ok_or_else(|| format!("migration record not found: {record_id}"))?;
+            let gate_keys = crate::disk_gate::resolve_keys_for_paths(&[
+                Path::new(&record.source_path),
+                Path::new(&record.target_path),
+            ]);
+            let _disk_gate_guard = disk_gate_handle
+                .try_acquire(
+                    gate_keys,
+                    crate::disk_gate::DiskTaskKind::MigrationRestore,
+                    record.app_name.clone(),
+                )
+                .map_err(|e| e.to_string())?;
             let needs_admin = record.requires_admin
                 || elevated::path_requires_admin(Path::new(&record.source_path));
 

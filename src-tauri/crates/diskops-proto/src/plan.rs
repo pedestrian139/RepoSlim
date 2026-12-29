@@ -1,0 +1,999 @@
+//! Immutable `DiskOpPlan`, 5-tuple `DiskFingerprint`, and structured `DiskOpReceipt` contracts.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::journal::{MIN_SHIFT_DISTANCE_BYTES, SHIFT_JOURNAL_EXTENSION};
+use crate::rollback::RollbackScope;
+use crate::snapshot::SNAPSHOT_EXTENSION;
+use crate::{constant_time_eq, is_valid_sha256_hex, sha256_hex};
+
+/// Current protocol version for `DiskOpPlan` and `DiskOpReceipt`.
+pub const PLAN_VERSION: u32 = 1;
+
+/// Maximum length for `op_id` identifiers.
+pub const MAX_OP_ID_LEN: usize = 128;
+
+/// Partition table style matching `disk_smart::partition::PartitionTableStyle` 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionStyle {
+    #[serde(rename = "GPT")]
+    Gpt,
+    #[serde(rename = "MBR")]
+    Mbr,
+    #[serde(rename = "RAW")]
+    Raw,
+    #[serde(rename = "Unknown")]
+    Unknown,
+}
+
+/// 5-tuple physical disk identity fingerprint used to prevent TOCTOU disk swaps or external
+/// partition-table mutations between inspection and elevated execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskFingerprint {
+    pub serial_number: Option<String>,
+    pub disk_length_bytes: u64,
+    pub partition_style: PartitionStyle,
+    /// MBR 32-bit signature (`"0xAABBCCDD"`) or GPT lowercase RFC 4122 GUID.
+    pub disk_id: Option<String>,
+    /// Lowercase hex SHA-256 of unfiltered `DRIVE_LAYOUT_INFORMATION_EX` bytes.
+    pub raw_layout_sha256: String,
+}
+
+/// Detailed description of which 5-tuple field(s) drifted during pre-flight verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerprintMismatch {
+    pub mismatched_fields: Vec<&'static str>,
+}
+
+impl fmt::Display for FingerprintMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "目标物理磁盘 5 元组指纹漂移（不匹配字段：{}），已触发防 TOCTOU 熔断中止",
+            self.mismatched_fields.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for FingerprintMismatch {}
+
+impl DiskFingerprint {
+    /// Compares all 5 hardware identity fields strictly against `actual`.
+    pub fn verify_against(&self, actual: &Self) -> Result<(), FingerprintMismatch> {
+        let mut mismatched = Vec::new();
+        if self.serial_number != actual.serial_number {
+            mismatched.push("serial_number");
+        }
+        if self.disk_length_bytes != actual.disk_length_bytes {
+            mismatched.push("disk_length_bytes");
+        }
+        if self.partition_style != actual.partition_style {
+            mismatched.push("partition_style");
+        }
+        if self.disk_id != actual.disk_id {
+            mismatched.push("disk_id");
+        }
+        if !constant_time_eq(
+            self.raw_layout_sha256.as_bytes(),
+            actual.raw_layout_sha256.as_bytes(),
+        ) {
+            mismatched.push("raw_layout_sha256");
+        }
+        if mismatched.is_empty() {
+            Ok(())
+        } else {
+            Err(FingerprintMismatch {
+                mismatched_fields: mismatched,
+            })
+        }
+    }
+}
+
+/// Partition locator pinned by number, starting byte offset, and byte length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionLocator {
+    pub partition_number: u32,
+    pub expected_starting_offset: u64,
+    pub expected_partition_length: u64,
+}
+
+/// DiskOps operation primitives (Stage 2 + Stage 3A online resize + Stage 3B online shift/reclaim).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskOpKind {
+    /// Elevated read-only dry-run: verifies 5-tuple fingerprint, BitLocker, and topology guards.
+    VerifyPlanDryRun,
+    /// Read-only raw sector capture into an atomic `.rslim-diskbak` snapshot file.
+    CreateMetadataSnapshot,
+    /// Offline integrity & hardware compatibility verification of a `.rslim-diskbak` snapshot.
+    VerifyMetadataSnapshot,
+    /// Metadata restore strictly gated by fingerprint, BitLocker, topology, online volume lock,
+    /// and optional `require_virtual_disk_only` sandbox lock.
+    RestoreMetadataSnapshot,
+    /// Stage 3A: Online NTFS tail evacuation + shrink + partition table shrink with auto-snapshot.
+    #[serde(rename_all = "camelCase")]
+    OnlineShrinkPartition {
+        partition_number: u32,
+        expected_starting_offset: u64,
+        expected_partition_length: u64,
+        target_partition_length: u64,
+        #[serde(default)]
+        max_move_clusters_budget: Option<u64>,
+        #[serde(default)]
+        allow_legacy_layout_fallback: bool,
+    },
+    /// Stage 3A: Online partition table right-grow + `FSCTL_EXTEND_VOLUME` with auto-snapshot.
+    #[serde(rename_all = "camelCase")]
+    OnlineGrowPartition {
+        partition_number: u32,
+        expected_starting_offset: u64,
+        expected_partition_length: u64,
+        target_partition_length: u64,
+    },
+    /// Stage 3B: Online locked single-partition right-shift with double-barrier resume journal.
+    #[serde(rename_all = "camelCase")]
+    OnlineShiftPartitionRight {
+        partition_number: u32,
+        expected_starting_offset: u64,
+        expected_partition_length: u64,
+        new_starting_offset: u64,
+        journal_path: String,
+        backup_path: String,
+        #[serde(default)]
+        allow_inactive_winre: bool,
+        /// Test-only fault injection: strictly rejected when `require_virtual_disk_only == false`.
+        #[serde(default)]
+        fault_inject_abort_after_chunks: Option<u64>,
+    },
+    /// Stage 3B: Crash-resume a half-shifted partition from a verified `.rslim-shiftjournal`.
+    #[serde(rename_all = "camelCase")]
+    ResumePartitionShift {
+        journal_path: String,
+        #[serde(default)]
+        expected_journal_sha256: Option<String>,
+        backup_path: String,
+    },
+    /// Stage 3B: End-to-end rebootless `C <- D` orchestration (shrink right -> shift right ->
+    /// optional sandwiched WinRE shift -> grow left online -> optional host WinRE re-enable).
+    #[serde(rename_all = "camelCase")]
+    ReclaimRightPartitionToLeft {
+        left_partition: PartitionLocator,
+        right_partition: PartitionLocator,
+        transfer_bytes: u64,
+        #[serde(default)]
+        sandwiched_winre_partition: Option<PartitionLocator>,
+        backup_path: String,
+        journal_path: String,
+        #[serde(default)]
+        winre_journal_path: Option<String>,
+    },
+    /// Stage 3C-1: Non-system data disk lossless MBR -> GPT conversion (online volume-locked).
+    #[serde(rename_all = "camelCase")]
+    ConvertMbrToGpt { backup_path: String },
+    /// Stage 3C-1: Non-system data disk lossless GPT -> MBR conversion (online volume-locked).
+    #[serde(rename_all = "camelCase")]
+    ConvertGptToMbr { backup_path: String },
+}
+
+impl DiskOpKind {
+    /// Returns `true` if this operation writes to any physical disk sector or partition table.
+    pub const fn is_disk_write(&self) -> bool {
+        matches!(
+            self,
+            Self::RestoreMetadataSnapshot
+                | Self::OnlineShrinkPartition { .. }
+                | Self::OnlineGrowPartition { .. }
+                | Self::OnlineShiftPartitionRight { .. }
+                | Self::ResumePartitionShift { .. }
+                | Self::ReclaimRightPartitionToLeft { .. }
+                | Self::ConvertMbrToGpt { .. }
+                | Self::ConvertGptToMbr { .. }
+        )
+    }
+
+    /// Returns `true` for Stage 3A online single-partition shrink/grow operations.
+    pub const fn is_online_partition_resize(&self) -> bool {
+        matches!(
+            self,
+            Self::OnlineShrinkPartition { .. } | Self::OnlineGrowPartition { .. }
+        )
+    }
+
+    /// Returns `true` for Stage 3B online shift, resume, or reclaim operations.
+    pub const fn is_partition_shift_op(&self) -> bool {
+        matches!(
+            self,
+            Self::OnlineShiftPartitionRight { .. }
+                | Self::ResumePartitionShift { .. }
+                | Self::ReclaimRightPartitionToLeft { .. }
+        )
+    }
+
+    /// Returns `true` for Stage 3C-1 whole-disk MBR <-> GPT conversion operations.
+    pub const fn is_partition_style_convert(&self) -> bool {
+        matches!(
+            self,
+            Self::ConvertMbrToGpt { .. } | Self::ConvertGptToMbr { .. }
+        )
+    }
+
+    /// Returns `true` if this operation requires a `.rslim-diskbak` backup path (either top-level
+    /// `DiskOpPlan.backup_path` or embedded in the Stage 3B/3C-1 variant).
+    pub const fn requires_backup_path(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateMetadataSnapshot
+                | Self::VerifyMetadataSnapshot
+                | Self::RestoreMetadataSnapshot
+                | Self::OnlineShrinkPartition { .. }
+                | Self::OnlineGrowPartition { .. }
+                | Self::OnlineShiftPartitionRight { .. }
+                | Self::ResumePartitionShift { .. }
+                | Self::ReclaimRightPartitionToLeft { .. }
+                | Self::ConvertMbrToGpt { .. }
+                | Self::ConvertGptToMbr { .. }
+        )
+    }
+
+    /// Returns the embedded backup path for Stage 3B/3C-1 operations, if any.
+    pub fn embedded_backup_path(&self) -> Option<&str> {
+        match self {
+            Self::OnlineShiftPartitionRight { backup_path, .. }
+            | Self::ResumePartitionShift { backup_path, .. }
+            | Self::ReclaimRightPartitionToLeft { backup_path, .. }
+            | Self::ConvertMbrToGpt { backup_path }
+            | Self::ConvertGptToMbr { backup_path } => Some(backup_path.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Unsigned input draft used to construct a sealed immutable [`DiskOpPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpPlanDraft {
+    pub op_id: String,
+    pub target_disk_number: u32,
+    pub expected_fingerprint: DiskFingerprint,
+    pub operation: DiskOpKind,
+    pub backup_path: Option<String>,
+    /// Optional SHA-256 of the expected `.rslim-diskbak` file (binds snapshot file to plan).
+    #[serde(default)]
+    pub expected_snapshot_sha256: Option<String>,
+    pub rollback_scope: RollbackScope,
+    /// Sandbox safety switch: when `true`, the helper refuses any non-virtual physical disk.
+    pub require_virtual_disk_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalPlanPayload<'a> {
+    plan_version: u32,
+    op_id: &'a str,
+    target_disk_number: u32,
+    expected_fingerprint: &'a DiskFingerprint,
+    operation: &'a DiskOpKind,
+    backup_path: Option<&'a str>,
+    expected_snapshot_sha256: Option<&'a str>,
+    rollback_scope: RollbackScope,
+    require_virtual_disk_only: bool,
+}
+
+/// Sealed, tamper-evident disk operation plan transmitted from the main app to `reposlim-diskops.exe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpPlan {
+    pub plan_version: u32,
+    pub op_id: String,
+    pub target_disk_number: u32,
+    pub expected_fingerprint: DiskFingerprint,
+    pub operation: DiskOpKind,
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub expected_snapshot_sha256: Option<String>,
+    pub rollback_scope: RollbackScope,
+    pub require_virtual_disk_only: bool,
+    /// Lowercase hex SHA-256 over the canonical JSON encoding of all fields above.
+    pub plan_sha256: String,
+}
+
+/// Validation failure reasons for [`DiskOpPlan::verify_integrity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanValidationError {
+    UnsupportedVersion(u32),
+    InvalidOpId,
+    InvalidFingerprint(&'static str),
+    InvalidBackupPath(&'static str),
+    InvalidExpectedSnapshotSha256,
+    InvalidOperationParams(&'static str),
+    PlanHashMismatch,
+    SerializationFailed(String),
+}
+
+impl fmt::Display for PlanValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion(v) => write!(f, "不支持的计划协议版本：{v}"),
+            Self::InvalidOpId => write!(f, "计划 op_id 为空、过长或包含非法字符"),
+            Self::InvalidFingerprint(msg) => write!(f, "预期磁盘指纹格式非法：{msg}"),
+            Self::InvalidBackupPath(msg) => write!(f, "快照备份路径非法：{msg}"),
+            Self::InvalidExpectedSnapshotSha256 => {
+                write!(f, "expected_snapshot_sha256 不是合法的 64 位小写 SHA-256 十六进制串")
+            }
+            Self::InvalidOperationParams(msg) => write!(f, "操作参数非法：{msg}"),
+            Self::PlanHashMismatch => {
+                write!(f, "DiskOpPlan 的 plan_sha256 完整性校验失败（疑似计划被篡改）")
+            }
+            Self::SerializationFailed(e) => write!(f, "计划规范化序列化失败：{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanValidationError {}
+
+impl DiskOpPlan {
+    /// Builds and seals a validated [`DiskOpPlan`] with its canonical `plan_sha256`.
+    pub fn seal(draft: DiskOpPlanDraft) -> Result<Self, PlanValidationError> {
+        let mut plan = Self {
+            plan_version: PLAN_VERSION,
+            op_id: draft.op_id,
+            target_disk_number: draft.target_disk_number,
+            expected_fingerprint: draft.expected_fingerprint,
+            operation: draft.operation,
+            backup_path: draft.backup_path,
+            expected_snapshot_sha256: draft.expected_snapshot_sha256,
+            rollback_scope: draft.rollback_scope,
+            require_virtual_disk_only: draft.require_virtual_disk_only,
+            plan_sha256: String::new(),
+        };
+        plan.validate_fields()?;
+        plan.plan_sha256 = plan.compute_canonical_sha256()?;
+        Ok(plan)
+    }
+
+    /// Recomputes the canonical SHA-256 digest of all fields excluding `plan_sha256`.
+    pub fn compute_canonical_sha256(&self) -> Result<String, PlanValidationError> {
+        let payload = CanonicalPlanPayload {
+            plan_version: self.plan_version,
+            op_id: &self.op_id,
+            target_disk_number: self.target_disk_number,
+            expected_fingerprint: &self.expected_fingerprint,
+            operation: &self.operation,
+            backup_path: self.backup_path.as_deref(),
+            expected_snapshot_sha256: self.expected_snapshot_sha256.as_deref(),
+            rollback_scope: self.rollback_scope,
+            require_virtual_disk_only: self.require_virtual_disk_only,
+        };
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| PlanValidationError::SerializationFailed(e.to_string()))?;
+        Ok(sha256_hex(&bytes))
+    }
+
+    fn validate_fields(&self) -> Result<(), PlanValidationError> {
+        if self.plan_version != PLAN_VERSION {
+            return Err(PlanValidationError::UnsupportedVersion(self.plan_version));
+        }
+        if self.op_id.is_empty()
+            || self.op_id.len() > MAX_OP_ID_LEN
+            || !self
+                .op_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(PlanValidationError::InvalidOpId);
+        }
+        if self.expected_fingerprint.disk_length_bytes == 0 {
+            return Err(PlanValidationError::InvalidFingerprint(
+                "disk_length_bytes 不能为 0",
+            ));
+        }
+        if !is_valid_sha256_hex(&self.expected_fingerprint.raw_layout_sha256) {
+            return Err(PlanValidationError::InvalidFingerprint(
+                "raw_layout_sha256 必须为 64 位小写十六进制串",
+            ));
+        }
+        if let Some(ref snap_hash) = self.expected_snapshot_sha256 {
+            if !is_valid_sha256_hex(snap_hash) {
+                return Err(PlanValidationError::InvalidExpectedSnapshotSha256);
+            }
+        }
+
+        // Prevent non-resize ops from downgrading to the OnlinePartitionResize rollback policy.
+        if self.rollback_scope == RollbackScope::OnlinePartitionResize
+            && !self.operation.is_online_partition_resize()
+        {
+            return Err(PlanValidationError::InvalidOperationParams(
+                "OnlinePartitionResize 回滚策略仅允许用于在线右缩/右扩操作",
+            ));
+        }
+
+        match &self.operation {
+            DiskOpKind::OnlineShrinkPartition {
+                partition_number,
+                expected_starting_offset,
+                expected_partition_length,
+                target_partition_length,
+                ..
+            } => {
+                if *partition_number == 0
+                    || *expected_starting_offset == 0
+                    || *expected_partition_length == 0
+                    || *target_partition_length == 0
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "在线右缩的分区号、偏移量与长度必须大于 0",
+                    ));
+                }
+                if target_partition_length >= expected_partition_length {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "在线右缩目标长度必须严格小于当前预期分区长度",
+                    ));
+                }
+                let Some(end) = expected_starting_offset.checked_add(*expected_partition_length)
+                else {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "预期分区末尾偏移量整数溢出",
+                    ));
+                };
+                if end > self.expected_fingerprint.disk_length_bytes {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "预期分区末尾超出目标磁盘容量",
+                    ));
+                }
+            }
+            DiskOpKind::OnlineGrowPartition {
+                partition_number,
+                expected_starting_offset,
+                expected_partition_length,
+                target_partition_length,
+            } => {
+                if *partition_number == 0
+                    || *expected_starting_offset == 0
+                    || *expected_partition_length == 0
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "在线右扩的分区号、偏移量与预期长度必须大于 0",
+                    ));
+                }
+                if target_partition_length <= expected_partition_length {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "在线右扩目标长度必须严格大于当前预期分区长度",
+                    ));
+                }
+                let Some(end) = expected_starting_offset.checked_add(*target_partition_length)
+                else {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "目标扩容末尾偏移量整数溢出",
+                    ));
+                };
+                if end > self.expected_fingerprint.disk_length_bytes {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "目标扩容末尾超出目标磁盘容量",
+                    ));
+                }
+            }
+            DiskOpKind::OnlineShiftPartitionRight {
+                partition_number,
+                expected_starting_offset,
+                expected_partition_length,
+                new_starting_offset,
+                journal_path,
+                backup_path,
+                fault_inject_abort_after_chunks,
+                ..
+            } => {
+                if let Some(abort_after) = *fault_inject_abort_after_chunks {
+                    if !self.require_virtual_disk_only {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "fault_inject_abort_after_chunks 仅允许在 require_virtual_disk_only == true 虚拟盘验收模式下使用",
+                        ));
+                    }
+                    if abort_after == 0 {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "fault_inject_abort_after_chunks 必须大于 0",
+                        ));
+                    }
+                }
+                if *partition_number == 0
+                    || *expected_starting_offset == 0
+                    || *expected_partition_length == 0
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "联机右移的分区号、偏移量与长度必须大于 0",
+                    ));
+                }
+                if *new_starting_offset <= *expected_starting_offset {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "联机右移 new_starting_offset 必须严格大于 expected_starting_offset",
+                    ));
+                }
+                let shift_dist = new_starting_offset - expected_starting_offset;
+                if shift_dist < MIN_SHIFT_DISTANCE_BYTES {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "联机右移距离 D 必须至少为 1 MiB",
+                    ));
+                }
+                let Some(new_end) = new_starting_offset.checked_add(*expected_partition_length)
+                else {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "联机右移目标末尾偏移量整数溢出",
+                    ));
+                };
+                if new_end > self.expected_fingerprint.disk_length_bytes {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "联机右移目标末尾超出目标磁盘容量",
+                    ));
+                }
+                validate_journal_path_syntax(journal_path)?;
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 OnlineShiftPartitionRight.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
+            DiskOpKind::ResumePartitionShift {
+                journal_path,
+                expected_journal_sha256,
+                backup_path,
+            } => {
+                validate_journal_path_syntax(journal_path)?;
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref jsha) = expected_journal_sha256 {
+                    if !is_valid_sha256_hex(jsha) {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "expected_journal_sha256 不是合法的 64 位小写 SHA-256 十六进制串",
+                        ));
+                    }
+                }
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 ResumePartitionShift.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
+            DiskOpKind::ReclaimRightPartitionToLeft {
+                left_partition,
+                right_partition,
+                transfer_bytes,
+                sandwiched_winre_partition,
+                backup_path,
+                journal_path,
+                winre_journal_path,
+            } => {
+                if left_partition.partition_number == 0
+                    || left_partition.expected_starting_offset == 0
+                    || left_partition.expected_partition_length == 0
+                    || right_partition.partition_number == 0
+                    || right_partition.expected_starting_offset == 0
+                    || right_partition.expected_partition_length == 0
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "左右分区的分区号、偏移量与长度必须大于 0",
+                    ));
+                }
+                if left_partition.partition_number == right_partition.partition_number {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "左侧接收分区与右侧让出分区不能为同一分区",
+                    ));
+                }
+                if *transfer_bytes < MIN_SHIFT_DISTANCE_BYTES {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "transfer_bytes 必须至少为 1 MiB",
+                    ));
+                }
+                if *transfer_bytes >= right_partition.expected_partition_length {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "transfer_bytes 必须严格小于右侧分区当前长度",
+                    ));
+                }
+                let Some(left_end) = left_partition
+                    .expected_starting_offset
+                    .checked_add(left_partition.expected_partition_length)
+                else {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "左侧分区末尾溢出",
+                    ));
+                };
+                let Some(right_end) = right_partition
+                    .expected_starting_offset
+                    .checked_add(right_partition.expected_partition_length)
+                else {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "右侧分区末尾溢出",
+                    ));
+                };
+                if right_end > self.expected_fingerprint.disk_length_bytes {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "右侧分区末尾超出目标磁盘容量",
+                    ));
+                }
+                if let Some(winre) = sandwiched_winre_partition {
+                    if winre.partition_number == 0
+                        || winre.expected_starting_offset == 0
+                        || winre.expected_partition_length == 0
+                    {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "夹心 WinRE 分区的分区号、偏移量与长度必须大于 0",
+                        ));
+                    }
+                    if winre.partition_number == left_partition.partition_number
+                        || winre.partition_number == right_partition.partition_number
+                    {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "夹心 WinRE 分区号不能与左右分区重复",
+                        ));
+                    }
+                    let Some(winre_end) = winre
+                        .expected_starting_offset
+                        .checked_add(winre.expected_partition_length)
+                    else {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "夹心 WinRE 分区末尾溢出",
+                        ));
+                    };
+                    if left_end > winre.expected_starting_offset
+                        || winre_end > right_partition.expected_starting_offset
+                    {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "分区顺序必须满足 左侧分区 <= 夹心 WinRE <= 右侧分区 且无重叠",
+                        ));
+                    }
+                    let Some(ref wj) = winre_journal_path else {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "存在夹心 WinRE 分区时必须提供 winre_journal_path",
+                        ));
+                    };
+                    validate_journal_path_syntax(wj)?;
+                    if wj.trim().eq_ignore_ascii_case(journal_path.trim()) {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "winre_journal_path 不能与右分区 journal_path 相同",
+                        ));
+                    }
+                } else {
+                    if winre_journal_path.is_some() {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "未指定夹心 WinRE 分区时不应提供 winre_journal_path",
+                        ));
+                    }
+                    if left_end > right_partition.expected_starting_offset {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "左侧分区与右侧分区顺序非法或存在重叠",
+                        ));
+                    }
+                }
+                validate_journal_path_syntax(journal_path)?;
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 ReclaimRightPartitionToLeft.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
+            DiskOpKind::ConvertMbrToGpt { backup_path }
+            | DiskOpKind::ConvertGptToMbr { backup_path } => {
+                if self.rollback_scope != RollbackScope::WholeDiskTableChange {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "MBR ↔ GPT 整盘互转强制要求 RollbackScope::WholeDiskTableChange 异盘回滚策略",
+                    ));
+                }
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与分区表互转操作的 backup_path 不一致",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if self.operation.requires_backup_path() {
+            if let Some(embedded) = self.operation.embedded_backup_path() {
+                validate_backup_path_syntax(embedded)?;
+            } else {
+                let Some(ref raw_path) = self.backup_path else {
+                    return Err(PlanValidationError::InvalidBackupPath(
+                        "快照或在线扩缩操作必须提供 backup_path",
+                    ));
+                };
+                validate_backup_path_syntax(raw_path)?;
+            }
+        } else if self.backup_path.is_some() {
+            return Err(PlanValidationError::InvalidBackupPath(
+                "VerifyPlanDryRun 不允许携带 backup_path",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Performs full field validation + constant-time `plan_sha256` verification.
+    pub fn verify_integrity(&self) -> Result<(), PlanValidationError> {
+        self.validate_fields()?;
+        if !is_valid_sha256_hex(&self.plan_sha256) {
+            return Err(PlanValidationError::PlanHashMismatch);
+        }
+        let expected = self.compute_canonical_sha256()?;
+        if !constant_time_eq(self.plan_sha256.as_bytes(), expected.as_bytes()) {
+            return Err(PlanValidationError::PlanHashMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn validate_absolute_local_path_with_ext(
+    raw: &str,
+    required_ext: &str,
+    label: &str,
+    err_ext: &'static str,
+) -> Result<(), PlanValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PlanValidationError::InvalidBackupPath("路径为空"));
+    }
+    if trimmed.len() > 4096 {
+        return Err(PlanValidationError::InvalidBackupPath("路径长度超出上限"));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(PlanValidationError::InvalidBackupPath("路径包含控制字符或 NUL"));
+    }
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") {
+        return Err(PlanValidationError::InvalidBackupPath(
+            "禁止将设备命名空间路径作为元数据文件",
+        ));
+    }
+    // Reject relative paths (prevents UAC CWD=System32 hijack) and `..` traversal segments.
+    let bytes = trimmed.as_bytes();
+    let is_win_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let is_win_verbatim_drive = trimmed.strip_prefix(r"\\?\").is_some_and(|rest| {
+        let b = rest.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    });
+    let is_unix_abs = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    if !(is_win_drive_abs || is_win_verbatim_drive || is_unix_abs) {
+        return Err(PlanValidationError::InvalidBackupPath(
+            "路径必须为绝对路径（禁止相对路径与 UNC 共享路径）",
+        ));
+    }
+    if trimmed.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(PlanValidationError::InvalidBackupPath(
+            "路径禁止包含 `..` 上级目录跳转段",
+        ));
+    }
+    let _ = label;
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(required_ext) {
+        return Err(PlanValidationError::InvalidBackupPath(err_ext));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_backup_path_syntax(raw: &str) -> Result<(), PlanValidationError> {
+    validate_absolute_local_path_with_ext(
+        raw,
+        SNAPSHOT_EXTENSION,
+        "backup_path",
+        "快照文件必须以 .rslim-diskbak 结尾",
+    )
+}
+
+/// Validates syntax of a `.rslim-shiftjournal` absolute local path.
+pub fn validate_journal_path_syntax(raw: &str) -> Result<(), PlanValidationError> {
+    validate_absolute_local_path_with_ext(
+        raw,
+        SHIFT_JOURNAL_EXTENSION,
+        "journal_path",
+        "续传日志文件必须以 .rslim-shiftjournal 结尾",
+    )
+}
+
+/// Dual-layer BitLocker detection outcome reported by `reposlim-diskops.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperBitLockerStatus {
+    /// Both raw sector checks and WMI `Win32_EncryptableVolume` confirmed no BitLocker encryption on any volume.
+    NotEncrypted,
+    /// BitLocker metadata/signature or active encryption/decryption/unlocked protection detected.
+    EncryptedOrUnlocked,
+    /// Volume is BitLocker-encrypted and currently locked.
+    Locked,
+    /// Unable to conclusively prove volume is unencrypted (Fail-Closed for writes).
+    Unknown,
+}
+
+/// Per-volume WMI `Win32_EncryptableVolume` + Layer 1 probe diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitLockerVolumeDiag {
+    pub device_id: String,
+    #[serde(default)]
+    pub drive_letter: Option<String>,
+    #[serde(default)]
+    pub mount_points: Vec<String>,
+    pub wmi_listed: bool,
+    #[serde(default)]
+    pub protection_status: Option<u32>,
+    #[serde(default)]
+    pub conversion_status: Option<u32>,
+    #[serde(default)]
+    pub encryption_method: Option<u32>,
+    #[serde(default)]
+    pub persistent_volume_id_present: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub classified_status: String,
+}
+
+/// Aggregate Layer 1 (raw boot sector) + Layer 2 (WMI `Win32_EncryptableVolume`) diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitLockerDiagnostics {
+    pub provider: String,
+    pub wmi_available: bool,
+    #[serde(default)]
+    pub wmi_connect_hr: Option<String>,
+    #[serde(default)]
+    pub wmi_query_hr: Option<String>,
+    #[serde(default)]
+    pub wmi_error: Option<String>,
+    #[serde(default)]
+    pub wmi_total_volumes: u32,
+    #[serde(default)]
+    pub volume_probes: Vec<BitLockerVolumeDiag>,
+    #[serde(default)]
+    pub zero_volume_layer1_fallback_used: bool,
+    #[serde(default)]
+    pub layer1_checked_offsets: Vec<u64>,
+}
+
+/// Read-only execution diagnostics attached to `DiskOpReceipt` (backwards-compatible optional).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpDiagnostics {
+    pub bitlocker: BitLockerDiagnostics,
+    #[serde(default)]
+    pub rescue_whitelist_used: bool,
+    #[serde(default)]
+    pub rescue_whitelist_reason: Option<String>,
+}
+
+/// Partition table shrink path taken during Stage 3A `OnlineShrinkPartition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionShrinkPath {
+    GrowPartitionNeg,
+    LegacyRawLayout,
+    NotApplicable,
+}
+
+/// Auto-compensation status when a post-commit partition-table or filesystem step fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompensationStatus {
+    None,
+    Succeeded,
+    Failed,
+}
+
+/// Detailed immovable or un-evacuated file/stream blocking an online NTFS shrink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShrinkBlockerInfo {
+    pub path: String,
+    pub highest_lcn: u64,
+    pub flags: u32,
+    pub is_immovable_system: bool,
+    pub reason: String,
+}
+
+/// Structured execution details for Stage 3A online shrink/grow operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeOpResult {
+    pub partition_number: u32,
+    pub starting_offset: u64,
+    pub partition_length_before: u64,
+    pub partition_length_after: u64,
+    pub ntfs_sectors_before: u64,
+    pub ntfs_sectors_after: u64,
+    pub bytes_per_sector: u32,
+    pub bytes_per_cluster: u32,
+    pub moved_clusters: u64,
+    pub shrink_path: PartitionShrinkPath,
+    pub compensation: CompensationStatus,
+    #[serde(default)]
+    pub compensation_detail: Option<String>,
+    #[serde(default)]
+    pub blockers: Vec<ShrinkBlockerInfo>,
+    #[serde(default)]
+    pub conservative_min_partition_length: Option<u64>,
+}
+
+/// Structured execution details for Stage 3B online right-shift, resume, and reclaim ops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShiftOpResult {
+    pub partition_number: u32,
+    pub old_starting_offset: u64,
+    pub new_starting_offset: u64,
+    pub partition_length: u64,
+    pub shift_distance_bytes: u64,
+    pub chunk_size_bytes: u64,
+    pub chunks_moved: u64,
+    pub total_chunks: u64,
+    pub bytes_moved: u64,
+    pub primary_vbr_patched: bool,
+    pub backup_vbr_patched: bool,
+    pub mount_point_restored: bool,
+    pub restored_drive_letter: Option<String>,
+    pub winre_status: Option<String>,
+    pub journal_path: String,
+    pub final_phase: String,
+    #[serde(default)]
+    pub right_shrink_result: Option<ResizeOpResult>,
+    #[serde(default)]
+    pub left_grow_result: Option<ResizeOpResult>,
+    #[serde(default)]
+    pub winre_shift_result: Option<Box<ShiftOpResult>>,
+}
+
+/// Structured execution details for Stage 3C-1 MBR <-> GPT partition-table conversion ops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertOpResult {
+    pub source_style: PartitionStyle,
+    pub target_style: PartitionStyle,
+    pub converted_partition_count: u32,
+    pub flattened_logical_count: u32,
+    pub new_disk_id: String,
+    pub old_gpt_wiped: bool,
+    #[serde(default)]
+    pub restored_mount_points: Vec<String>,
+    pub verified_live_style: PartitionStyle,
+}
+
+/// Structured execution receipt returned by `reposlim-diskops.exe` over the One-Shot IPC pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpReceipt {
+    pub plan_version: u32,
+    pub op_id: String,
+    pub plan_sha256: String,
+    pub ok: bool,
+    pub stage: String,
+    pub error_code: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub bitlocker_status: HelperBitLockerStatus,
+    #[serde(default)]
+    pub snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub snapshot_matches_live_layout: Option<bool>,
+    #[serde(default)]
+    pub restored_segment_count: Option<u32>,
+    #[serde(default)]
+    pub verified_virtual_disk: Option<bool>,
+    #[serde(default)]
+    pub diagnostics: Option<DiskOpDiagnostics>,
+    #[serde(default)]
+    pub resize_result: Option<ResizeOpResult>,
+    #[serde(default)]
+    pub shift_result: Option<ShiftOpResult>,
+    #[serde(default)]
+    pub convert_result: Option<ConvertOpResult>,
+}

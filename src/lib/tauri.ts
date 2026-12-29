@@ -23,6 +23,18 @@ import type {
   ScanResult,
 } from '../types/contract';
 import type { SurfaceScanProgress, SurfaceScanRequest } from './diskSurfaceScan';
+import type {
+  DiskOpReceipt,
+  DiskOpsExecuteRequest,
+  DiskOpsPreflightReport,
+  DiskOpsPreflightRequest,
+  DiskOpsProgressEvent,
+  RecoveryArtifactsScanResult,
+  RestoreDiskSnapshotRequest,
+  ResumeShiftJournalRequest,
+  ScanRecoveryArtifactsRequest,
+} from '../types/diskOps';
+import { DISKOPS_PROGRESS_EVENT, reduceDiskOpsProgress } from './diskOps';
 import {
   RECOVERY_EXPORT_PROGRESS_EVENT,
   RECOVERY_SCAN_PROGRESS_EVENT,
@@ -1312,3 +1324,70 @@ export const onRecoveryScanProgress = (handler: (progress: RecoveryScanProgress)
 
 export const onRecoveryExportProgress = (handler: (progress: RecoveryExportProgress) => void) =>
   tauriListen<RecoveryExportProgress>(RECOVERY_EXPORT_PROGRESS_EVENT, handler);
+
+// ---------------------------------------------------------------------------
+// Stage 3C-2 DiskOps Controlled Bridge IPC Wrappers
+// ---------------------------------------------------------------------------
+
+export const diskopsPreflightPlan = (request: DiskOpsPreflightRequest) =>
+  tauriStrict<DiskOpsPreflightReport>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行底层写盘预检',
+    'diskops_preflight_plan',
+    { request },
+  );
+
+export const diskopsExecutePlanStreaming = (request: DiskOpsExecuteRequest) =>
+  tauriStrict<DiskOpReceipt>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行底层写盘操作',
+    'diskops_execute_plan_streaming',
+    { request },
+  );
+
+export const diskopsScanRecoveryArtifacts = (request: ScanRecoveryArtifactsRequest = {}) =>
+  tauriStrict<RecoveryArtifactsScanResult>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法扫描灾备制品目录',
+    'diskops_scan_recovery_artifacts',
+    { request },
+  );
+
+export const diskopsResumeShiftJournal = (request: ResumeShiftJournalRequest) =>
+  tauriStrict<DiskOpReceipt>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行断点续传',
+    'diskops_resume_shift_journal',
+    { request },
+  );
+
+export const diskopsRestoreDiskSnapshot = (request: RestoreDiskSnapshotRequest) =>
+  tauriStrict<DiskOpReceipt>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行快照恢复',
+    'diskops_restore_disk_snapshot',
+    { request },
+  );
+
+export const onDiskOpsProgress = (handler: (progress: DiskOpsProgressEvent) => void) =>
+  tauriListen<DiskOpsProgressEvent>(DISKOPS_PROGRESS_EVENT, handler);
+
+/**
+ * Subscribes to `diskops://progress` filtered strictly by `requestId` and guarded
+ * against stale `heartbeatSeq` regressions. Always await BEFORE starting the invoke!
+ */
+export async function subscribeDiskOpsProgress(
+  requestId: string,
+  handler: (progress: DiskOpsProgressEvent) => void,
+): Promise<UnlistenFn> {
+  let latest: DiskOpsProgressEvent | null = null;
+  let closed = false;
+  const unlisten = await onDiskOpsProgress((incoming) => {
+    if (closed) return;
+    const next = reduceDiskOpsProgress(latest, incoming, requestId);
+    if (next && next !== latest) {
+      latest = next;
+      handler(next);
+    }
+  });
+  return () => {
+    if (closed) return;
+    closed = true;
+    unlisten();
+  };
+}
