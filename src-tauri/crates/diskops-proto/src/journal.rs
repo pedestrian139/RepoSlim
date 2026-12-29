@@ -401,6 +401,21 @@ pub fn decode_and_verify_shift_journal(bytes: &[u8]) -> Result<VerifiedShiftJour
     })
 }
 
+/// Enforces the hardware serial-number requirement for journaled partition shift operations:
+/// non-virtual physical disks MUST expose a non-empty hardware serial number so crash-resume
+/// can unambiguously bind the `.rslim-shiftjournal` to the exact physical disk.
+/// Virtual disks (`is_virtual_disk == true`, e.g. VHD/VHDX) are exempted.
+pub fn validate_shift_disk_serial_requirement(
+    serial_number: Option<&str>,
+    is_virtual_disk: bool,
+) -> Result<(), ShiftJournalError> {
+    let has_serial = serial_number.is_some_and(|s| !s.trim().is_empty());
+    if !is_virtual_disk && !has_serial {
+        return Err(ShiftJournalError::MissingSerialOnPhysicalDisk);
+    }
+    Ok(())
+}
+
 /// Verifies that a verified journal's disk hardware invariants match the live target disk.
 /// On non-virtual physical disks, a missing serial number is hard-rejected to prevent cross-disk resume.
 pub fn verify_journal_hardware_compat(
@@ -412,9 +427,7 @@ pub fn verify_journal_hardware_compat(
     is_virtual_disk: bool,
 ) -> Result<(), ShiftJournalError> {
     let rec = &journal.record;
-    if !is_virtual_disk && target_serial_number.is_none() {
-        return Err(ShiftJournalError::MissingSerialOnPhysicalDisk);
-    }
+    validate_shift_disk_serial_requirement(target_serial_number, is_virtual_disk)?;
     if rec.logical_sector_size != target_logical_sector_size {
         return Err(ShiftJournalError::SectorSizeMismatch {
             journal: rec.logical_sector_size,

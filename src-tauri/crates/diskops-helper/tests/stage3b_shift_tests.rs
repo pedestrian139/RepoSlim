@@ -7,6 +7,7 @@ use diskops_helper::block_device::{
     BitLockerProbeStatus, BlockDevice, LiveVolumeInfo, MemoryBlockDevice, MemoryDiskConfig,
     MemoryVolumeLocker, StaticRollbackPathResolver,
 };
+use diskops_helper::guards::{run_preflight_guards_stage3b, validate_shift_geometry_bounds};
 use diskops_helper::resize_ops::{
     BackendIoError, BitmapWindow, FileClusterExtent, NtfsVolumeGeometry, OnlineVolumeHandle,
     VolumeResizeBackend,
@@ -437,6 +438,9 @@ impl OnlineVolumeHandle for MockVolHandle {
 struct SharedMemResizeBackend {
     dev: Rc<RefCell<MemoryBlockDevice>>,
     pending_shrink_sectors: BTreeMap<String, u64>,
+    inject_query_length_err: bool,
+    pending_post_shrink_hook: bool,
+    post_shrink_hook: Option<Box<dyn FnMut()>>,
 }
 
 impl SharedMemResizeBackend {
@@ -444,6 +448,9 @@ impl SharedMemResizeBackend {
         Self {
             dev,
             pending_shrink_sectors: BTreeMap::new(),
+            inject_query_length_err: false,
+            pending_post_shrink_hook: false,
+            post_shrink_hook: None,
         }
     }
 }
@@ -610,6 +617,9 @@ impl VolumeResizeBackend for SharedMemResizeBackend {
                 vol.extent_length = new_len;
             }
         }
+        if bytes_to_grow < 0 {
+            self.pending_post_shrink_hook = true;
+        }
         Ok(())
     }
 
@@ -624,14 +634,28 @@ impl VolumeResizeBackend for SharedMemResizeBackend {
     }
 
     fn query_partition_length(&mut self, partition_number: u32) -> Result<u64, BackendIoError> {
-        self.dev
+        if self.inject_query_length_err {
+            return Err(BackendIoError::new(
+                Some(1117),
+                "mock query_partition_length failure",
+            ));
+        }
+        let len = self
+            .dev
             .borrow()
             .compute_live_inspection()
             .partitions
             .into_iter()
             .find(|p| p.partition_number == partition_number)
             .map(|p| p.partition_length)
-            .ok_or_else(|| BackendIoError::new(None, "partition missing"))
+            .ok_or_else(|| BackendIoError::new(None, "partition missing"))?;
+        if self.pending_post_shrink_hook {
+            self.pending_post_shrink_hook = false;
+            if let Some(mut hook) = self.post_shrink_hook.take() {
+                hook();
+            }
+        }
+        Ok(len)
     }
 }
 
@@ -1296,4 +1320,645 @@ fn reagentc_info_parser_is_locale_independent() {
     let ja_oem = "Windows RE の場所: \\\\?\\GLOBALROOT\\device\\harddisk1\\partition5\\Recovery\\WindowsRE\n\
                   BCD ID: deadbeef-0000-0000-0000-000000000001\n";
     assert_eq!(parse_reagentc_info_output(ja_oem), Some((1, 5)));
+}
+
+struct SharedMemDevWithErr {
+    inner: Rc<RefCell<MemoryBlockDevice>>,
+    inject_next_inspection_err: Rc<RefCell<Option<String>>>,
+}
+
+impl BlockDevice for SharedMemDevWithErr {
+    fn disk_number(&self) -> u32 {
+        self.inner.borrow().disk_number()
+    }
+    fn disk_length_bytes(&self) -> u64 {
+        self.inner.borrow().disk_length_bytes()
+    }
+    fn logical_sector_size(&self) -> u32 {
+        self.inner.borrow().logical_sector_size()
+    }
+    fn physical_sector_size(&self) -> u32 {
+        self.inner.borrow().physical_sector_size()
+    }
+    fn is_virtual_disk(&self) -> bool {
+        self.inner.borrow().is_virtual_disk()
+    }
+    fn read_exact_at(&mut self, byte_offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.inner.borrow_mut().read_exact_at(byte_offset, buf)
+    }
+    fn write_exact_at(&mut self, byte_offset: u64, data: &[u8]) -> Result<(), String> {
+        self.inner.borrow_mut().write_exact_at(byte_offset, data)
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        self.inner.borrow_mut().flush()
+    }
+    fn update_properties(&mut self) -> Result<(), String> {
+        self.inner.borrow_mut().update_properties()
+    }
+    fn query_live_inspection(
+        &mut self,
+    ) -> Result<diskops_helper::block_device::LiveDiskInspection, String> {
+        if let Some(err) = self.inject_next_inspection_err.borrow_mut().take() {
+            return Err(err);
+        }
+        self.inner.borrow_mut().query_live_inspection()
+    }
+}
+
+#[test]
+fn reclaim_post_shrink_anomalies_abort_with_zero_shift_writes() {
+    let cases = [
+        ("empty_vols", "POST_SHRINK_TARGET_VOLUME_MISSING"),
+        ("extent_err", "INSPECTION_FAILED"),
+        ("guid_changed", "POST_SHRINK_VOLUME_GUID_CHANGED"),
+        ("len_query_err", "POST_SHRINK_LENGTH_QUERY_FAILED"),
+        ("len_drift", "POST_SHRINK_PARTITION_DRIFT"),
+        ("bitlocker_changed", "DISK_HAS_ENCRYPTED_VOLUME_SUSPEND_REQUIRED"),
+    ];
+
+    for (name, expected_code) in cases {
+        let tmp = TempDir::new().unwrap();
+        let bak = tmp.path().join(format!("{name}.rslim-diskbak"));
+        let jrn = tmp.path().join(format!("{name}.rslim-shiftjournal"));
+
+        let (dev_rc, trace) = build_gpt_shift_disk(
+            512,
+            96 * MIB,
+            &[
+                (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0, Some("C:\\")),
+                (17 * MIB, 40 * MIB, GPT_BASIC_DATA_LE, 0, Some("D:\\")),
+            ],
+            false,
+            true,
+        );
+        let fp = dev_rc.borrow().compute_live_inspection().fingerprint;
+        let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: format!("p0_03_{name}"),
+            target_disk_number: 5,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::ReclaimRightPartitionToLeft {
+                left_partition: PartitionLocator {
+                    partition_number: 1,
+                    expected_starting_offset: MIB,
+                    expected_partition_length: 16 * MIB,
+                },
+                right_partition: PartitionLocator {
+                    partition_number: 2,
+                    expected_starting_offset: 17 * MIB,
+                    expected_partition_length: 40 * MIB,
+                },
+                transfer_bytes: 4 * MIB,
+                sandwiched_winre_partition: None,
+                backup_path: bak.to_string_lossy().into_owned(),
+                journal_path: jrn.to_string_lossy().into_owned(),
+                winre_journal_path: None,
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NonSystemPartitionShift,
+            require_virtual_disk_only: true,
+        })
+        .unwrap();
+
+        let inject_err = Rc::new(RefCell::new(None));
+        let mut resize_backend = SharedMemResizeBackend::new(Rc::clone(&dev_rc));
+        let dev_hook = Rc::clone(&dev_rc);
+        let err_hook = Rc::clone(&inject_err);
+
+        match name {
+            "empty_vols" => {
+                resize_backend.post_shrink_hook = Some(Box::new(move || {
+                    dev_hook
+                        .borrow_mut()
+                        .config_mut()
+                        .volumes
+                        .retain(|v| v.starting_offset != 17 * MIB);
+                }));
+            }
+            "extent_err" => {
+                resize_backend.post_shrink_hook = Some(Box::new(move || {
+                    *err_hook.borrow_mut() =
+                        Some("mock volume extent enumeration failed".to_string());
+                }));
+            }
+            "guid_changed" => {
+                resize_backend.post_shrink_hook = Some(Box::new(move || {
+                    let mut d = dev_hook.borrow_mut();
+                    for v in &mut d.config_mut().volumes {
+                        if v.starting_offset == 17 * MIB {
+                            v.volume_guid_path =
+                                r"\\?\Volume{CCCC0000-0000-0000-0000-1234567890AB}\".to_string();
+                            v.device_path =
+                                r"\\?\Volume{CCCC0000-0000-0000-0000-1234567890AB}".to_string();
+                        }
+                    }
+                }));
+            }
+            "len_query_err" => {
+                resize_backend.inject_query_length_err = true;
+            }
+            "len_drift" => {
+                resize_backend.post_shrink_hook = Some(Box::new(move || {
+                    let mut d = dev_hook.borrow_mut();
+                    let sec = d.logical_sector_size() as usize;
+                    let total_lbas = d.disk_length_bytes() / sec as u64;
+                    let raw = d.raw_bytes_mut();
+                    let e = 2 * sec + 128; // GPT partition #2
+                    let last_lba = u64::from_le_bytes(raw[e + 40..e + 48].try_into().unwrap());
+                    raw[e + 40..e + 48].copy_from_slice(&(last_lba - 2048).to_le_bytes());
+                    recompute_gpt_crcs(raw, sec, total_lbas);
+                }));
+            }
+            "bitlocker_changed" => {
+                resize_backend.post_shrink_hook = Some(Box::new(move || {
+                    let mut d = dev_hook.borrow_mut();
+                    for v in &mut d.config_mut().volumes {
+                        if v.starting_offset == 17 * MIB {
+                            v.bitlocker_probe = BitLockerProbeStatus::EncryptedOrActive;
+                        }
+                    }
+                }));
+            }
+            _ => unreachable!(),
+        }
+
+        let mut dev = SharedMemDevWithErr {
+            inner: Rc::clone(&dev_rc),
+            inject_next_inspection_err: inject_err,
+        };
+        let rcpt = execute_plan_streaming_full(
+            &plan,
+            &mut dev,
+            &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+            &ok_resolver(),
+            &mut resize_backend,
+            &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+            &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+            &ProgressReporter::noop(&plan.op_id),
+        );
+        assert!(
+            !rcpt.ok,
+            "case {name} unexpectedly succeeded: {}",
+            rcpt.message
+        );
+        assert_eq!(
+            rcpt.error_code.as_deref(),
+            Some(expected_code),
+            "case {name}: got {:?} ({})",
+            rcpt.error_code,
+            rcpt.message
+        );
+        let write_count = trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count();
+        assert_eq!(
+            write_count, 0,
+            "case {name} performed {write_count} physical writes"
+        );
+    }
+}
+
+#[test]
+fn missing_serial_physical_disk_blocked_before_shift_and_reclaim_while_virtual_allowed() {
+    let tmp = TempDir::new().unwrap();
+    let bak = tmp.path().join("nosn.rslim-diskbak");
+    let jrn_s = tmp.path().join("nosn_shift.rslim-shiftjournal");
+    let jrn_r = tmp.path().join("nosn_reclaim.rslim-shiftjournal");
+
+    // 1. Physical disk (is_virtual_disk = false) with serial_number = None
+    let (dev_phys, trace_phys) = build_gpt_shift_disk(
+        512,
+        64 * MIB,
+        &[
+            (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0, Some("C:\\")),
+            (17 * MIB, 32 * MIB, GPT_BASIC_DATA_LE, 0, Some("D:\\")),
+        ],
+        false,
+        false,
+    );
+    dev_phys.borrow_mut().config_mut().serial_number = None;
+    let fp_phys = dev_phys.borrow().compute_live_inspection().fingerprint;
+    assert_eq!(fp_phys.serial_number, None);
+
+    let shift_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "nosn_phys_shift".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp_phys.clone(),
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 2,
+            expected_starting_offset: 17 * MIB,
+            expected_partition_length: 32 * MIB,
+            new_starting_offset: 19 * MIB,
+            journal_path: jrn_s.to_string_lossy().into_owned(),
+            backup_path: bak.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: false,
+    })
+    .unwrap();
+    let rcpt_shift = execute_plan_streaming_full(
+        &shift_plan,
+        &mut SharedMemDev(Rc::clone(&dev_phys)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_phys)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_phys)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_phys)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace_phys)),
+        &ProgressReporter::noop(&shift_plan.op_id),
+    );
+    assert!(!rcpt_shift.ok);
+    assert_eq!(
+        rcpt_shift.error_code.as_deref(),
+        Some("MISSING_SERIAL_ON_PHYSICAL_DISK")
+    );
+    assert_eq!(
+        trace_phys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0
+    );
+    assert!(!jrn_s.exists());
+
+    let reclaim_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "nosn_phys_reclaim".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp_phys,
+        operation: DiskOpKind::ReclaimRightPartitionToLeft {
+            left_partition: PartitionLocator {
+                partition_number: 1,
+                expected_starting_offset: MIB,
+                expected_partition_length: 16 * MIB,
+            },
+            right_partition: PartitionLocator {
+                partition_number: 2,
+                expected_starting_offset: 17 * MIB,
+                expected_partition_length: 32 * MIB,
+            },
+            transfer_bytes: 4 * MIB,
+            sandwiched_winre_partition: None,
+            backup_path: bak.to_string_lossy().into_owned(),
+            journal_path: jrn_r.to_string_lossy().into_owned(),
+            winre_journal_path: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: false,
+    })
+    .unwrap();
+    let rcpt_reclaim = execute_plan_streaming_full(
+        &reclaim_plan,
+        &mut SharedMemDev(Rc::clone(&dev_phys)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_phys)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_phys)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_phys)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace_phys)),
+        &ProgressReporter::noop(&reclaim_plan.op_id),
+    );
+    assert!(!rcpt_reclaim.ok);
+    assert_eq!(
+        rcpt_reclaim.error_code.as_deref(),
+        Some("MISSING_SERIAL_ON_PHYSICAL_DISK")
+    );
+    assert_eq!(
+        trace_phys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0
+    );
+    assert!(!jrn_r.exists());
+
+    // 2. Virtual disk (is_virtual_disk = true) with serial_number = None remains allowed
+    let (dev_virt, trace_virt) = build_gpt_shift_disk(
+        512,
+        64 * MIB,
+        &[
+            (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0, Some("C:\\")),
+            (17 * MIB, 32 * MIB, GPT_BASIC_DATA_LE, 0, Some("D:\\")),
+        ],
+        false,
+        true,
+    );
+    dev_virt.borrow_mut().config_mut().serial_number = None;
+    let fp_virt = dev_virt.borrow().compute_live_inspection().fingerprint;
+    let jrn_v = tmp.path().join("nosn_virt.rslim-shiftjournal");
+    let bak_v = tmp.path().join("nosn_virt.rslim-diskbak");
+    let virt_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "nosn_virt_shift".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp_virt,
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 2,
+            expected_starting_offset: 17 * MIB,
+            expected_partition_length: 32 * MIB,
+            new_starting_offset: 19 * MIB,
+            journal_path: jrn_v.to_string_lossy().into_owned(),
+            backup_path: bak_v.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_virt = execute_plan_streaming_full(
+        &virt_plan,
+        &mut SharedMemDev(Rc::clone(&dev_virt)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_virt)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_virt)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_virt)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace_virt)),
+        &ProgressReporter::noop(&virt_plan.op_id),
+    );
+    assert!(rcpt_virt.ok, "virtual disk without serial failed: {}", rcpt_virt.message);
+}
+
+#[test]
+fn mbr_primary_shift_protects_extended_container_and_ebr() {
+    let sec = 512u32;
+    let disk_bytes = 120 * MIB;
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let volumes = vec![
+        LiveVolumeInfo {
+            volume_guid_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000011}\".to_string(),
+            device_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000011}".to_string(),
+            starting_offset: MIB,
+            extent_length: 100 * MIB,
+            extent_count: 1,
+            filesystem: Some("NTFS".to_string()),
+            mount_points: vec!["D:\\".to_string()],
+            is_system_volume: false,
+            bitlocker_probe: BitLockerProbeStatus::NotEncrypted,
+            bitlocker_diag: None,
+        },
+        LiveVolumeInfo {
+            volume_guid_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000012}\".to_string(),
+            device_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000012}".to_string(),
+            starting_offset: 103 * MIB,
+            extent_length: 10 * MIB,
+            extent_count: 1,
+            filesystem: Some("NTFS".to_string()),
+            mount_points: vec!["E:\\".to_string()],
+            is_system_volume: false,
+            bitlocker_probe: BitLockerProbeStatus::NotEncrypted,
+            bitlocker_diag: None,
+        },
+    ];
+    let cfg = MemoryDiskConfig {
+        disk_number: 5,
+        serial_number: Some("VHDX-MBR-EBR".to_string()),
+        logical_sector_size: sec,
+        physical_sector_size: 512,
+        is_virtual_disk: true,
+        wmi_available: true,
+        wmi_total_volumes: volumes.len() as u32,
+        volumes,
+        ..MemoryDiskConfig::default()
+    };
+    let mut dev = MemoryBlockDevice::new(disk_bytes as usize, cfg)
+        .unwrap()
+        .with_shared_trace(Arc::clone(&trace));
+    {
+        let raw = dev.raw_bytes_mut();
+        raw[440..444].copy_from_slice(&0x5678_1234u32.to_le_bytes());
+        // Primary #1: [1, 101) MiB
+        raw[446 + 4] = 0x07;
+        raw[446 + 8..446 + 12].copy_from_slice(&((MIB / 512) as u32).to_le_bytes());
+        raw[446 + 12..446 + 16].copy_from_slice(&(((100 * MIB) / 512) as u32).to_le_bytes());
+        // Extended container (0x0F): [102, 118) MiB, first EBR at 102 MiB
+        raw[462 + 4] = 0x0F;
+        raw[462 + 8..462 + 12].copy_from_slice(&(((102 * MIB) / 512) as u32).to_le_bytes());
+        raw[462 + 12..462 + 16].copy_from_slice(&(((16 * MIB) / 512) as u32).to_le_bytes());
+        raw[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let ebr_off = (102 * MIB) as usize;
+        raw[ebr_off + 446 + 4] = 0x07;
+        raw[ebr_off + 446 + 8..ebr_off + 446 + 12]
+            .copy_from_slice(&((MIB / 512) as u32).to_le_bytes());
+        raw[ebr_off + 446 + 12..ebr_off + 446 + 16]
+            .copy_from_slice(&(((10 * MIB) / 512) as u32).to_le_bytes());
+        raw[ebr_off + 510..ebr_off + 512].copy_from_slice(&[0x55, 0xAA]);
+
+        write_ntfs_primary_and_backup_vbr(raw, MIB, 100 * MIB, sec);
+        write_ntfs_primary_and_backup_vbr(raw, 103 * MIB, 10 * MIB, sec);
+    }
+    let ebr_before = dev.raw_bytes()[(102 * MIB) as usize..(102 * MIB) as usize + 512].to_vec();
+    let dev_rc = Rc::new(RefCell::new(dev));
+    let live = dev_rc.borrow().compute_live_inspection();
+    let fp = live.fingerprint.clone();
+
+    let tmp = TempDir::new().unwrap();
+    let bak = tmp.path().join("ebr.rslim-diskbak");
+    let jrn = tmp.path().join("ebr.rslim-shiftjournal");
+
+    // 1. Shift right 2 MiB -> [3, 103) MiB crosses EBR at 102 MiB -> hard blocked, zero writes
+    let plan_2m = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "mbr_shift_2m_ebr".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp.clone(),
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 1,
+            expected_starting_offset: MIB,
+            expected_partition_length: 100 * MIB,
+            new_starting_offset: 3 * MIB,
+            journal_path: jrn.to_string_lossy().into_owned(),
+            backup_path: bak.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_2m = execute_plan_streaming_full(
+        &plan_2m,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &ProgressReporter::noop(&plan_2m.op_id),
+    );
+    assert!(!rcpt_2m.ok);
+    assert_eq!(rcpt_2m.error_code.as_deref(), Some("SHIFT_OUT_OF_BOUNDS"));
+    assert_eq!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        &dev_rc.borrow().raw_bytes()[(102 * MIB) as usize..(102 * MIB) as usize + 512],
+        ebr_before.as_slice()
+    );
+
+    // 2. Shift right 1 MiB -> [2, 102) MiB stops right before EBR at 102 MiB -> passes bounds & preflight
+    assert!(validate_shift_geometry_bounds(&live, 1, MIB, 2 * MIB, 100 * MIB).is_ok());
+    let plan_1m = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "mbr_shift_1m_ok".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 1,
+            expected_starting_offset: MIB,
+            expected_partition_length: 100 * MIB,
+            new_starting_offset: 2 * MIB,
+            journal_path: jrn.to_string_lossy().into_owned(),
+            backup_path: bak.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    assert!(
+        run_preflight_guards_stage3b(&plan_1m, &mut SharedMemDev(Rc::clone(&dev_rc)), None).is_ok()
+    );
+
+    // 3. C <- D with an MBR extended container/EBR between primary #1 and primary #2 -> blocked
+    let trace_c = Arc::new(Mutex::new(Vec::new()));
+    let vols_c = vec![
+        LiveVolumeInfo {
+            volume_guid_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000021}\".to_string(),
+            device_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000021}".to_string(),
+            starting_offset: MIB,
+            extent_length: 10 * MIB,
+            extent_count: 1,
+            filesystem: Some("NTFS".to_string()),
+            mount_points: vec!["D:\\".to_string()],
+            is_system_volume: false,
+            bitlocker_probe: BitLockerProbeStatus::NotEncrypted,
+            bitlocker_diag: None,
+        },
+        LiveVolumeInfo {
+            volume_guid_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000022}\".to_string(),
+            device_path: r"\\?\Volume{AAAA0000-0000-0000-0000-000000000022}".to_string(),
+            starting_offset: 22 * MIB,
+            extent_length: 10 * MIB,
+            extent_count: 1,
+            filesystem: Some("NTFS".to_string()),
+            mount_points: vec!["E:\\".to_string()],
+            is_system_volume: false,
+            bitlocker_probe: BitLockerProbeStatus::NotEncrypted,
+            bitlocker_diag: None,
+        },
+    ];
+    let cfg_c = MemoryDiskConfig {
+        disk_number: 5,
+        serial_number: Some("VHDX-MBR-GAP".to_string()),
+        logical_sector_size: sec,
+        physical_sector_size: 512,
+        is_virtual_disk: true,
+        wmi_available: true,
+        wmi_total_volumes: vols_c.len() as u32,
+        volumes: vols_c,
+        ..MemoryDiskConfig::default()
+    };
+    let mut dev_c = MemoryBlockDevice::new((40 * MIB) as usize, cfg_c)
+        .unwrap()
+        .with_shared_trace(Arc::clone(&trace_c));
+    {
+        let raw = dev_c.raw_bytes_mut();
+        raw[440..444].copy_from_slice(&0x9988_7766u32.to_le_bytes());
+        // Primary #1: [1, 11) MiB
+        raw[446 + 4] = 0x07;
+        raw[446 + 8..446 + 12].copy_from_slice(&((MIB / 512) as u32).to_le_bytes());
+        raw[446 + 12..446 + 16].copy_from_slice(&(((10 * MIB) / 512) as u32).to_le_bytes());
+        // Extended container (0x0F): [12, 22) MiB
+        raw[462 + 4] = 0x0F;
+        raw[462 + 8..462 + 12].copy_from_slice(&(((12 * MIB) / 512) as u32).to_le_bytes());
+        raw[462 + 12..462 + 16].copy_from_slice(&(((10 * MIB) / 512) as u32).to_le_bytes());
+        // Primary #2: [22, 32) MiB
+        raw[478 + 4] = 0x07;
+        raw[478 + 8..478 + 12].copy_from_slice(&(((22 * MIB) / 512) as u32).to_le_bytes());
+        raw[478 + 12..478 + 16].copy_from_slice(&(((10 * MIB) / 512) as u32).to_le_bytes());
+        raw[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let ebr_off = (12 * MIB) as usize;
+        raw[ebr_off + 446 + 4] = 0x07;
+        raw[ebr_off + 446 + 8..ebr_off + 446 + 12]
+            .copy_from_slice(&((MIB / 512) as u32).to_le_bytes());
+        raw[ebr_off + 446 + 12..ebr_off + 446 + 16]
+            .copy_from_slice(&(((4 * MIB) / 512) as u32).to_le_bytes());
+        raw[ebr_off + 510..ebr_off + 512].copy_from_slice(&[0x55, 0xAA]);
+
+        write_ntfs_primary_and_backup_vbr(raw, MIB, 10 * MIB, sec);
+        write_ntfs_primary_and_backup_vbr(raw, 22 * MIB, 10 * MIB, sec);
+    }
+    let dev_c_rc = Rc::new(RefCell::new(dev_c));
+    let fp_c = dev_c_rc.borrow().compute_live_inspection().fingerprint;
+    let plan_c = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "mbr_reclaim_ebr_gap".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp_c,
+        operation: DiskOpKind::ReclaimRightPartitionToLeft {
+            left_partition: PartitionLocator {
+                partition_number: 1,
+                expected_starting_offset: MIB,
+                expected_partition_length: 10 * MIB,
+            },
+            right_partition: PartitionLocator {
+                partition_number: 2,
+                expected_starting_offset: 22 * MIB,
+                expected_partition_length: 10 * MIB,
+            },
+            transfer_bytes: 2 * MIB,
+            sandwiched_winre_partition: None,
+            backup_path: bak.to_string_lossy().into_owned(),
+            journal_path: jrn.to_string_lossy().into_owned(),
+            winre_journal_path: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_c = execute_plan_streaming_full(
+        &plan_c,
+        &mut SharedMemDev(Rc::clone(&dev_c_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_c)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_c_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_c_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace_c)),
+        &ProgressReporter::noop(&plan_c.op_id),
+    );
+    assert!(!rcpt_c.ok);
+    assert_eq!(rcpt_c.error_code.as_deref(), Some("ADJACENCY_OBSTACLE_BLOCKED"));
+    assert_eq!(
+        trace_c
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0
+    );
 }

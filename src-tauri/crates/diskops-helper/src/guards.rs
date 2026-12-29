@@ -27,7 +27,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use diskops_proto::{
-    crc32_ieee, verify_journal_hardware_compat, BitLockerDiagnostics, BitLockerVolumeDiag,
+    crc32_ieee, validate_shift_disk_serial_requirement, verify_journal_hardware_compat,
+    BitLockerDiagnostics, BitLockerVolumeDiag,
     DiskOpDiagnostics, DiskOpKind, DiskOpPlan, HelperBitLockerStatus, MetadataSnapshot,
     PartitionStyle, RollbackScope, SegmentKind, ShiftJournalPhase, VerifiedShiftJournal,
     MIN_SHIFT_DISTANCE_BYTES,
@@ -1477,6 +1478,15 @@ pub fn validate_shift_geometry_bounds(
             None,
         ));
     }
+    let Some(old_end) = old_starting_offset.checked_add(partition_length) else {
+        return Err(reject_stage3b(
+            "geometry",
+            "SHIFT_OUT_OF_BOUNDS",
+            "右移源分区末尾偏移溢出",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    };
     let Some(new_end) = new_starting_offset.checked_add(partition_length) else {
         return Err(reject_stage3b(
             "geometry",
@@ -1511,17 +1521,33 @@ pub fn validate_shift_geometry_bounds(
     }
 
     for other in &live.partitions {
-        if other.partition_number == partition_number
+        // Skip ONLY the target partition itself (extended containers & EBR links are never valid
+        // shift targets and often share partition_number == 0, so never skip them).
+        if !other.is_mbr_extended_container
+            && !other.is_mbr_ebr_link
+            && other.partition_number == partition_number
             && (other.starting_offset == old_starting_offset
                 || other.starting_offset == new_starting_offset)
         {
             continue;
         }
-        if other.is_mbr_extended_container || other.is_mbr_ebr_link {
-            continue;
+        let other_start = other.starting_offset;
+        // Protect at least one sector (e.g., EBR sector) even if partition_length were minimal.
+        let other_end = other_start.saturating_add(other.partition_length.max(sec));
+
+        if other_start >= old_end && other_start < right_bound {
+            right_bound = other_start;
         }
-        if other.starting_offset > old_starting_offset && other.starting_offset < right_bound {
-            right_bound = other.starting_offset;
+        if other_start < new_end && other_end > new_starting_offset {
+            return Err(reject_stage3b(
+                "geometry",
+                "SHIFT_OUT_OF_BOUNDS",
+                format!(
+                    "右移目标区间 [0x{new_starting_offset:X}, 0x{new_end:X}) 与受保护分区/MBR扩展容器/EBR区间 [0x{other_start:X}, 0x{other_end:X}) 存在重叠，已硬拦截零写入"
+                ),
+                HelperBitLockerStatus::Unknown,
+                None,
+            ));
         }
     }
 
@@ -1609,6 +1635,19 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
                     None,
                 ));
             }
+            validate_shift_disk_serial_requirement(
+                live.fingerprint.serial_number.as_deref(),
+                live.is_virtual_disk,
+            )
+            .map_err(|_| {
+                reject_stage3b(
+                    "identity",
+                    "MISSING_SERIAL_ON_PHYSICAL_DISK",
+                    "非虚拟物理盘缺少硬件序列号，断电后无法安全绑定续传日志，已拒绝启动分区右移（零写入）",
+                    HelperBitLockerStatus::Unknown,
+                    None,
+                )
+            })?;
             let Some(part) = live.partitions.iter().find(|p| {
                 p.partition_number == *partition_number
                     && p.starting_offset == *expected_starting_offset
@@ -1745,6 +1784,19 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
             sandwiched_winre_partition,
             ..
         } => {
+            validate_shift_disk_serial_requirement(
+                live.fingerprint.serial_number.as_deref(),
+                live.is_virtual_disk,
+            )
+            .map_err(|_| {
+                reject_stage3b(
+                    "identity",
+                    "MISSING_SERIAL_ON_PHYSICAL_DISK",
+                    "非虚拟物理盘缺少硬件序列号，断电后无法安全绑定续传日志，已拒绝启动 C ← D 空间回收（零写入）",
+                    HelperBitLockerStatus::Unknown,
+                    None,
+                )
+            })?;
             let Some(left_part) = live.partitions.iter().find(|p| {
                 p.partition_number == left_partition.partition_number
                     && p.starting_offset == left_partition.expected_starting_offset
@@ -1851,6 +1903,18 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
                 }
             }
 
+            let overlaps_gap = |p: &crate::block_device::LivePartitionInfo, allowed_ids: &[u32]| -> bool {
+                if !p.is_mbr_extended_container
+                    && !p.is_mbr_ebr_link
+                    && allowed_ids.contains(&p.partition_number)
+                {
+                    return false;
+                }
+                let p_start = p.starting_offset;
+                let p_end = p_start.saturating_add(p.partition_length.max(sec_u64));
+                p_start < right_start && p_end > left_end
+            };
+
             if let Some(winre_loc) = sandwiched_winre_partition {
                 let Some(winre_part) = live.partitions.iter().find(|p| {
                     p.partition_number == winre_loc.partition_number
@@ -1885,19 +1949,12 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
 
                 let winre_end =
                     winre_loc.expected_starting_offset + winre_loc.expected_partition_length;
-                let has_obstacle = live.partitions.iter().any(|p| {
-                    if p.is_mbr_extended_container || p.is_mbr_ebr_link {
-                        return false;
-                    }
-                    let id = p.partition_number;
-                    if id == left_partition.partition_number
-                        || id == winre_loc.partition_number
-                        || id == right_partition.partition_number
-                    {
-                        return false;
-                    }
-                    p.starting_offset >= left_end && p.starting_offset < right_start
-                });
+                let allowed_ids = [
+                    left_partition.partition_number,
+                    winre_loc.partition_number,
+                    right_partition.partition_number,
+                ];
+                let has_obstacle = live.partitions.iter().any(|p| overlaps_gap(p, &allowed_ids));
                 if has_obstacle
                     || winre_loc.expected_starting_offset < left_end
                     || right_start < winre_end
@@ -1911,17 +1968,11 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
                     ));
                 }
             } else {
-                let has_obstacle = live.partitions.iter().any(|p| {
-                    if p.is_mbr_extended_container || p.is_mbr_ebr_link {
-                        return false;
-                    }
-                    let id = p.partition_number;
-                    if id == left_partition.partition_number || id == right_partition.partition_number
-                    {
-                        return false;
-                    }
-                    p.starting_offset >= left_end && p.starting_offset < right_start
-                });
+                let allowed_ids = [
+                    left_partition.partition_number,
+                    right_partition.partition_number,
+                ];
+                let has_obstacle = live.partitions.iter().any(|p| overlaps_gap(p, &allowed_ids));
                 if has_obstacle || right_start < left_end {
                     return Err(reject_stage3b(
                         "topology",

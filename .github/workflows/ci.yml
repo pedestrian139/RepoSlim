@@ -74,3 +74,10 @@ jobs:
 
       - name: Run Rust unit, property, and isolation contract tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib --test property_invariants --test diskops_isolation_contract
+
+      - name: Run diskops-proto integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p diskops-proto --tests
+
+      - name: Run diskops-helper integration tests
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p diskops-helper --tests

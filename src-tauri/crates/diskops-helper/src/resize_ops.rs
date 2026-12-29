@@ -1834,9 +1834,37 @@ where
     if let Err(e) = device.update_properties() {
         warnings.push(format!("IOCTL_DISK_UPDATE_PROPERTIES 返回告警：{e}"));
     }
-    let verified_part_len = backend
-        .query_partition_length(partition_number)
-        .unwrap_or(final_partition_length);
+    let verified_part_len = match backend.query_partition_length(partition_number) {
+        Ok(len) => len,
+        Err(e) => {
+            return make_resize_error_receipt(
+                plan,
+                "verify",
+                "POST_SHRINK_LENGTH_QUERY_FAILED",
+                format!("收缩后回读分区长度失败，拒绝假定为目标长度（{e}）"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(snapshot_sha256),
+                Some(ResizeOpResult {
+                    partition_number,
+                    starting_offset: expected_starting_offset,
+                    partition_length_before: expected_partition_length,
+                    partition_length_after: final_partition_length,
+                    ntfs_sectors_before: pre_ntfs.number_sectors,
+                    ntfs_sectors_after: after_ntfs.number_sectors,
+                    bytes_per_sector: pre_ntfs.bytes_per_sector,
+                    bytes_per_cluster: pre_ntfs.bytes_per_cluster,
+                    moved_clusters: total_moved_clusters,
+                    shrink_path,
+                    compensation: CompensationStatus::None,
+                    compensation_detail: None,
+                    blockers: Vec::new(),
+                    conservative_min_partition_length: None,
+                }),
+            );
+        }
+    };
     if verified_part_len != final_partition_length {
         return make_resize_error_receipt(
             plan,
@@ -2323,16 +2351,18 @@ where
         warnings.push(format!("IOCTL_DISK_UPDATE_PROPERTIES 返回告警：{e}"));
     }
 
-    // Step 3: Extend NTFS volume online via FSCTL_EXTEND_VOLUME.
+    // Step 3a: Extend NTFS volume online via FSCTL_EXTEND_VOLUME.
+    // Partition-table shrink compensation is ONLY safe if open_volume_online or extend_volume
+    // failed (i.e. NTFS volume extension has NOT committed).
     progress.report("extending_filesystem", 70.0, grow_bytes / 2, grow_bytes, 0, "正在在线扩展 NTFS 文件系统…");
-    let extend_res = (|| -> Result<NtfsVolumeGeometry, BackendIoError> {
+    let extend_committed = (|| -> Result<Box<dyn OnlineVolumeHandle>, BackendIoError> {
         let mut vh = backend.open_volume_online(&target_vol_cloned)?;
         backend.extend_volume(vh.as_mut(), new_ntfs_sectors)?;
-        backend.get_ntfs_volume_data(vh.as_mut())
+        Ok(vh)
     })();
 
-    let after_ntfs = match extend_res {
-        Ok(g) => g,
+    let mut vh = match extend_committed {
+        Ok(h) => h,
         Err(ext_err) => {
             // Auto-compensation: shrink partition table slot back to original length!
             let (comp_status, comp_detail) =
@@ -2384,12 +2414,92 @@ where
         }
     };
 
+    // Step 3b: Post-extend readback. `extend_volume()` already returned Ok — NEVER call
+    // negative `grow_partition` beyond this point to avoid truncating a live extended NTFS.
+    let after_ntfs = match backend.get_ntfs_volume_data(vh.as_mut()) {
+        Ok(g) => g,
+        Err(readback_err) => {
+            drop(vh);
+            if let Err(e) = device.update_properties() {
+                warnings.push(format!("IOCTL_DISK_UPDATE_PROPERTIES 返回告警：{e}"));
+            }
+            let observed_part_len = backend
+                .query_partition_length(partition_number)
+                .unwrap_or(target_partition_length);
+            return make_resize_error_receipt(
+                plan,
+                "verify",
+                "POST_GROW_VERIFY_FAILED",
+                format!(
+                    "分区表与 NTFS 扩容（FSCTL_EXTEND_VOLUME）已提交，但扩容后回读 NTFS 几何信息失败（{readback_err}）；为防止截断已扩容活体 NTFS，已保留扩大后的安全分区边界且未执行负增量回缩，请联机核验卷状态"
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(snapshot_sha256),
+                Some(ResizeOpResult {
+                    partition_number,
+                    starting_offset: expected_starting_offset,
+                    partition_length_before: expected_partition_length,
+                    partition_length_after: observed_part_len,
+                    ntfs_sectors_before: pre_ntfs.number_sectors,
+                    ntfs_sectors_after: new_ntfs_sectors,
+                    bytes_per_sector: pre_ntfs.bytes_per_sector,
+                    bytes_per_cluster: pre_ntfs.bytes_per_cluster,
+                    moved_clusters: 0,
+                    shrink_path: PartitionShrinkPath::NotApplicable,
+                    compensation: CompensationStatus::None,
+                    compensation_detail: Some(
+                        "FSCTL_EXTEND_VOLUME 已提交成功，严禁执行负增量缩分区回滚，已保留扩大后的安全分区边界待核验"
+                            .to_string(),
+                    ),
+                    blockers: Vec::new(),
+                    conservative_min_partition_length: None,
+                }),
+            );
+        }
+    };
+    drop(vh);
+
     if let Err(e) = device.update_properties() {
         warnings.push(format!("IOCTL_DISK_UPDATE_PROPERTIES 返回告警：{e}"));
     }
-    let verified_part_len = backend
-        .query_partition_length(partition_number)
-        .unwrap_or(target_partition_length);
+    let verified_part_len = match backend.query_partition_length(partition_number) {
+        Ok(len) => len,
+        Err(e) => {
+            return make_resize_error_receipt(
+                plan,
+                "verify",
+                "POST_GROW_VERIFY_FAILED",
+                format!(
+                    "分区表与 NTFS 扩容已提交，但扩容后回读分区长度失败（{e}）；已保留扩大后的安全分区边界且未执行负增量回缩"
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(snapshot_sha256),
+                Some(ResizeOpResult {
+                    partition_number,
+                    starting_offset: expected_starting_offset,
+                    partition_length_before: expected_partition_length,
+                    partition_length_after: target_partition_length,
+                    ntfs_sectors_before: pre_ntfs.number_sectors,
+                    ntfs_sectors_after: after_ntfs.number_sectors,
+                    bytes_per_sector: pre_ntfs.bytes_per_sector,
+                    bytes_per_cluster: pre_ntfs.bytes_per_cluster,
+                    moved_clusters: 0,
+                    shrink_path: PartitionShrinkPath::NotApplicable,
+                    compensation: CompensationStatus::None,
+                    compensation_detail: Some(
+                        "FSCTL_EXTEND_VOLUME 已提交成功，严禁执行负增量缩分区回滚，已保留扩大后的安全分区边界待核验"
+                            .to_string(),
+                    ),
+                    blockers: Vec::new(),
+                    conservative_min_partition_length: None,
+                }),
+            );
+        }
+    };
     let min_needed = after_ntfs
         .number_sectors
         .checked_add(1)
@@ -2496,8 +2606,12 @@ pub struct MemoryVolumeResizeBackend {
     pub inject_grow_partition_err_on_call: Option<usize>,
     pub inject_legacy_layout_err: Option<BackendIoError>,
     pub inject_extend_volume_err: Option<BackendIoError>,
+    pub inject_get_ntfs_volume_data_err: Option<BackendIoError>,
+    pub inject_get_ntfs_volume_data_err_on_call: Option<usize>,
     pub inject_move_file_always_fail: bool,
+    pub grow_partition_deltas: Vec<i64>,
     grow_partition_calls: usize,
+    get_ntfs_volume_data_calls: usize,
 }
 
 struct MockVolHandle(String);
@@ -2530,8 +2644,12 @@ impl MemoryVolumeResizeBackend {
             inject_grow_partition_err_on_call: None,
             inject_legacy_layout_err: None,
             inject_extend_volume_err: None,
+            inject_get_ntfs_volume_data_err: None,
+            inject_get_ntfs_volume_data_err_on_call: None,
             inject_move_file_always_fail: false,
+            grow_partition_deltas: Vec::new(),
             grow_partition_calls: 0,
+            get_ntfs_volume_data_calls: 0,
         }
     }
 
@@ -2582,6 +2700,16 @@ impl VolumeResizeBackend for MemoryVolumeResizeBackend {
         &mut self,
         _vol: &mut dyn OnlineVolumeHandle,
     ) -> Result<NtfsVolumeGeometry, BackendIoError> {
+        self.get_ntfs_volume_data_calls += 1;
+        if self.inject_get_ntfs_volume_data_err_on_call == Some(self.get_ntfs_volume_data_calls)
+            || (self.inject_get_ntfs_volume_data_err_on_call.is_none()
+                && self.inject_get_ntfs_volume_data_err.is_some())
+        {
+            if let Some(ref e) = self.inject_get_ntfs_volume_data_err {
+                self.log("get_ntfs_volume_data_err");
+                return Err(e.clone());
+            }
+        }
         Ok(self.geometry)
     }
 
@@ -2767,6 +2895,7 @@ impl VolumeResizeBackend for MemoryVolumeResizeBackend {
         bytes_to_grow: i64,
     ) -> Result<(), BackendIoError> {
         self.grow_partition_calls += 1;
+        self.grow_partition_deltas.push(bytes_to_grow);
         if self.inject_grow_partition_err_on_call == Some(self.grow_partition_calls)
             || (self.inject_grow_partition_err_on_call.is_none()
                 && self.inject_grow_partition_err.is_some())

@@ -748,6 +748,78 @@ fn grow_happy_path_boundaries_and_extend_failure_compensation() {
 }
 
 #[test]
+fn online_grow_post_extend_readback_failure_never_shrinks_partition_table() {
+    let tmp = TempDir::new().expect("tempdir");
+    let p1_off = MIB;
+    let p1_len = 48 * MIB;
+    let p2_off = 65 * MIB;
+    let p2_len = 32 * MIB;
+
+    let (mut dev, trace) = build_gpt_disk(
+        &[
+            (p1_off, p1_len, GPT_BASIC_DATA_LE),
+            (p2_off, p2_len, GPT_BASIC_DATA_LE),
+        ],
+        None,
+        false,
+        None,
+    );
+    let fp = dev.query_live_inspection().expect("inspect").fingerprint;
+    let mut backend =
+        MemoryVolumeResizeBackend::new(ntfs_geom_for_len(p1_len), p1_len, Arc::clone(&trace));
+    // Call #1 reads pre_ntfs; call #2 is immediately after extend_volume() returned Ok.
+    backend.inject_get_ntfs_volume_data_err = Some(BackendIoError::new(
+        Some(1117),
+        "mock post-extend readback I/O error",
+    ));
+    backend.inject_get_ntfs_volume_data_err_on_call = Some(2);
+
+    let bak = tmp.path().join("grow_readback_fail.rslim-diskbak");
+    let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "grow_readback_fail_01".to_string(),
+        target_disk_number: 9,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::OnlineGrowPartition {
+            partition_number: 1,
+            expected_starting_offset: p1_off,
+            expected_partition_length: p1_len,
+            target_partition_length: 56 * MIB,
+        },
+        backup_path: Some(bak.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::OnlinePartitionResize,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal");
+
+    let rcpt = execute_plan_streaming(
+        &plan,
+        &mut dev,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &clean_resolver(0, false),
+        &mut backend,
+        &ProgressReporter::noop(&plan.op_id),
+    );
+    assert!(!rcpt.ok);
+    assert_eq!(rcpt.error_code.as_deref(), Some("POST_GROW_VERIFY_FAILED"));
+    assert_eq!(
+        backend.grow_partition_deltas.iter().filter(|&&d| d < 0).count(),
+        0,
+        "must never call negative grow_partition after extend_volume committed"
+    );
+    assert_eq!(backend.grow_partition_deltas, vec![(8 * MIB) as i64]);
+    assert_eq!(backend.partition_length, 56 * MIB);
+
+    let rr = rcpt.resize_result.expect("resize_result");
+    assert_eq!(rr.compensation, CompensationStatus::None);
+    assert_eq!(rr.partition_length_after, 56 * MIB);
+
+    let log = trace.lock().unwrap();
+    assert!(log.iter().any(|e| e.starts_with("extend_volume:")));
+    assert!(!log.iter().any(|e| e.starts_with("grow_partition:1:-")));
+}
+
+#[test]
 fn guards_block_self_backup_and_protected_partition_types() {
     let tmp = TempDir::new().expect("tempdir");
     let p1_off = MIB;

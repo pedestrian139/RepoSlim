@@ -99,6 +99,9 @@ const DISK_ATTR_OFFLINE_BIT: u64 = 0x0000_0000_0000_0001;
 const DISK_ATTR_READ_ONLY_BIT: u64 = 0x0000_0000_0000_0002;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
+const GPT_MSR_GUID_LOWER: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
 const MAX_VOLUME_DISK_EXTENTS: usize = 64;
 const MAX_DRIVE_LAYOUT_PARTITIONS: usize = 256;
 const MAX_MOUNT_PATH_CHARS: usize = 32_768;
@@ -900,8 +903,29 @@ fn query_volume_filesystem(volume_guid_path: &str) -> Option<String> {
     }
 }
 
+fn is_benign_non_disk_volume_error(code: u32) -> bool {
+    matches!(
+        code,
+        1      // ERROR_INVALID_FUNCTION (non-disk volume)
+        | 2    // ERROR_FILE_NOT_FOUND (transient/detached volume)
+        | 3    // ERROR_PATH_NOT_FOUND
+        | 21   // ERROR_NOT_READY (empty optical/removable drive)
+        | 50   // ERROR_NOT_SUPPORTED (non-disk volume)
+        | 55   // ERROR_DEV_NOT_EXIST
+        | 1112 // ERROR_NO_MEDIA_IN_DRIVE
+    )
+}
+
+fn is_non_local_disk_drive_type(vol_guid_path: &str) -> bool {
+    let wide = to_wide_null(vol_guid_path);
+    // SAFETY: wide is NUL-terminated.
+    let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    matches!(dtype, DRIVE_REMOTE | DRIVE_CDROM | DRIVE_RAMDISK)
+}
+
 fn enumerate_volumes_on_disk(
     target_disk_number: u32,
+    partitions: &[LivePartitionInfo],
     wmi_snap: &WmiBitLockerSnapshot,
 ) -> Result<Vec<LiveVolumeInfo>, String> {
     let sys_root = system_drive_root_upper();
@@ -919,35 +943,54 @@ fn enumerate_volumes_on_disk(
     };
 
     let mut volumes = Vec::new();
+    let mut probe_failures = Vec::new();
     loop {
         if let Some(vol_guid_path) = wide_buf_to_opt_string(&buf) {
-            let device_path = vol_guid_path.trim_end_matches('\\').to_string();
-            if let Ok(h) = open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
-                if let Ok(extents) = query_volume_disk_extents(h.raw()) {
-                    let extent_count = extents.len() as u32;
-                    for (disk_num, start_off, ext_len) in extents {
-                        if disk_num == target_disk_number {
-                            let mount_points = query_volume_mount_points(&vol_guid_path);
-                            let filesystem = query_volume_filesystem(&vol_guid_path);
-                            let is_system_volume = mount_points.iter().any(|mp| {
-                                let up = mp.trim().to_ascii_uppercase();
-                                up == "C:\\" || up == "C:" || up == sys_root
-                            });
-                            let (bitlocker_probe, bitlocker_diag) =
-                                wmi_snap.classify_volume(&vol_guid_path, &mount_points);
-                            volumes.push(LiveVolumeInfo {
-                                volume_guid_path: vol_guid_path.clone(),
-                                device_path: device_path.clone(),
-                                starting_offset: start_off,
-                                extent_length: ext_len,
-                                extent_count,
-                                filesystem,
-                                mount_points,
-                                is_system_volume,
-                                bitlocker_probe,
-                                bitlocker_diag: Some(bitlocker_diag),
-                            });
-                            break;
+            if !is_non_local_disk_drive_type(&vol_guid_path) {
+                let device_path = vol_guid_path.trim_end_matches('\\').to_string();
+                match open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
+                    Ok(h) => match query_volume_disk_extents(h.raw()) {
+                        Ok(extents) => {
+                            let extent_count = extents.len() as u32;
+                            for (disk_num, start_off, ext_len) in extents {
+                                if disk_num == target_disk_number {
+                                    let mount_points = query_volume_mount_points(&vol_guid_path);
+                                    let filesystem = query_volume_filesystem(&vol_guid_path);
+                                    let is_system_volume = mount_points.iter().any(|mp| {
+                                        let up = mp.trim().to_ascii_uppercase();
+                                        up == "C:\\" || up == "C:" || up == sys_root
+                                    });
+                                    let (bitlocker_probe, bitlocker_diag) =
+                                        wmi_snap.classify_volume(&vol_guid_path, &mount_points);
+                                    volumes.push(LiveVolumeInfo {
+                                        volume_guid_path: vol_guid_path.clone(),
+                                        device_path: device_path.clone(),
+                                        starting_offset: start_off,
+                                        extent_length: ext_len,
+                                        extent_count,
+                                        filesystem,
+                                        mount_points,
+                                        is_system_volume,
+                                        bitlocker_probe,
+                                        bitlocker_diag: Some(bitlocker_diag),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        Err(code) => {
+                            if !is_benign_non_disk_volume_error(code) {
+                                probe_failures.push(format!(
+                                    "查询卷 {vol_guid_path} 盘区失败（Win32 错误码 {code}）"
+                                ));
+                            }
+                        }
+                    },
+                    Err(code) => {
+                        if !is_benign_non_disk_volume_error(code) {
+                            probe_failures.push(format!(
+                                "打开卷 {vol_guid_path} 失败（Win32 错误码 {code}）"
+                            ));
                         }
                     }
                 }
@@ -964,6 +1007,27 @@ fn enumerate_volumes_on_disk(
                 break;
             }
             return Err(format!("FindNextVolumeW 失败（Win32 错误码 {err}）"));
+        }
+    }
+    if !probe_failures.is_empty() {
+        let has_unmatched_partition = partitions.iter().any(|p| {
+            if p.is_mbr_extended_container || p.is_mbr_ebr_link {
+                return false;
+            }
+            if p.gpt_type_guid
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(GPT_MSR_GUID_LOWER))
+            {
+                return false;
+            }
+            !volumes.iter().any(|v| v.starting_offset == p.starting_offset)
+        });
+        if has_unmatched_partition {
+            return Err(format!(
+                "目标磁盘 #{target_disk_number} 卷枚举不完整（存在未匹配分区且 {} 个卷查询失败，示例：{}）；拒绝将未枚举卷视为无卷",
+                probe_failures.len(),
+                probe_failures[0]
+            ));
         }
     }
     volumes.sort_by_key(|v| (v.starting_offset, v.device_path.clone()));
@@ -1589,7 +1653,7 @@ impl BlockDevice for WinBlockDevice {
         }
 
         let wmi_snap = WmiBitLockerClient::query_all_volumes();
-        let volumes = enumerate_volumes_on_disk(self.disk_number, &wmi_snap)?;
+        let volumes = enumerate_volumes_on_disk(self.disk_number, &partitions, &wmi_snap)?;
 
         let sys_root = system_drive_root_upper();
         let mut sys_disks = BTreeSet::new();
@@ -2799,7 +2863,9 @@ impl VolumeResizeBackend for WinVolumeResizeBackend {
     }
 }
 
-fn enumerate_disk_volumes_basic(target_disk_number: u32) -> Result<Vec<LiveVolumeInfo>, String> {
+fn enumerate_disk_volumes_basic(
+    target_disk_number: u32,
+) -> Result<(Vec<LiveVolumeInfo>, Vec<String>), String> {
     let sys_root = system_drive_root_upper();
     let mut buf = [0u16; 260];
     // SAFETY: buf holds 260 writable u16s.
@@ -2815,33 +2881,52 @@ fn enumerate_disk_volumes_basic(target_disk_number: u32) -> Result<Vec<LiveVolum
     };
 
     let mut volumes = Vec::new();
+    let mut probe_failures = Vec::new();
     loop {
         if let Some(vol_guid_path) = wide_buf_to_opt_string(&buf) {
-            let device_path = vol_guid_path.trim_end_matches('\\').to_string();
-            if let Ok(h) = open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
-                if let Ok(extents) = query_volume_disk_extents(h.raw()) {
-                    let extent_count = extents.len() as u32;
-                    for (disk_num, start_off, ext_len) in extents {
-                        if disk_num == target_disk_number {
-                            let mount_points = query_volume_mount_points(&vol_guid_path);
-                            let filesystem = query_volume_filesystem(&vol_guid_path);
-                            let is_system_volume = mount_points.iter().any(|mp| {
-                                let up = mp.trim().to_ascii_uppercase();
-                                up == "C:\\" || up == "C:" || up == sys_root
-                            });
-                            volumes.push(LiveVolumeInfo {
-                                volume_guid_path: vol_guid_path.clone(),
-                                device_path: device_path.clone(),
-                                starting_offset: start_off,
-                                extent_length: ext_len,
-                                extent_count,
-                                filesystem,
-                                mount_points,
-                                is_system_volume,
-                                bitlocker_probe: BitLockerProbeStatus::Unknown,
-                                bitlocker_diag: None,
-                            });
-                            break;
+            if !is_non_local_disk_drive_type(&vol_guid_path) {
+                let device_path = vol_guid_path.trim_end_matches('\\').to_string();
+                match open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
+                    Ok(h) => match query_volume_disk_extents(h.raw()) {
+                        Ok(extents) => {
+                            let extent_count = extents.len() as u32;
+                            for (disk_num, start_off, ext_len) in extents {
+                                if disk_num == target_disk_number {
+                                    let mount_points = query_volume_mount_points(&vol_guid_path);
+                                    let filesystem = query_volume_filesystem(&vol_guid_path);
+                                    let is_system_volume = mount_points.iter().any(|mp| {
+                                        let up = mp.trim().to_ascii_uppercase();
+                                        up == "C:\\" || up == "C:" || up == sys_root
+                                    });
+                                    volumes.push(LiveVolumeInfo {
+                                        volume_guid_path: vol_guid_path.clone(),
+                                        device_path: device_path.clone(),
+                                        starting_offset: start_off,
+                                        extent_length: ext_len,
+                                        extent_count,
+                                        filesystem,
+                                        mount_points,
+                                        is_system_volume,
+                                        bitlocker_probe: BitLockerProbeStatus::Unknown,
+                                        bitlocker_diag: None,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        Err(code) => {
+                            if !is_benign_non_disk_volume_error(code) {
+                                probe_failures.push(format!(
+                                    "查询卷 {vol_guid_path} 盘区失败（Win32 错误码 {code}）"
+                                ));
+                            }
+                        }
+                    },
+                    Err(code) => {
+                        if !is_benign_non_disk_volume_error(code) {
+                            probe_failures.push(format!(
+                                "打开卷 {vol_guid_path} 失败（Win32 错误码 {code}）"
+                            ));
                         }
                     }
                 }
@@ -2859,7 +2944,7 @@ fn enumerate_disk_volumes_basic(target_disk_number: u32) -> Result<Vec<LiveVolum
         }
     }
     volumes.sort_by_key(|v| (v.starting_offset, v.device_path.clone()));
-    Ok(volumes)
+    Ok((volumes, probe_failures))
 }
 
 struct WinPartitionShiftBackend {
@@ -2972,11 +3057,24 @@ impl PartitionShiftBackend for WinPartitionShiftBackend {
         starting_offset: u64,
         partition_length: u64,
     ) -> Result<Option<LiveVolumeInfo>, BackendIoError> {
-        let vols = enumerate_disk_volumes_basic(disk_number)
+        let (vols, probe_failures) = enumerate_disk_volumes_basic(disk_number)
             .map_err(|m| BackendIoError::new(None, m))?;
-        Ok(vols.into_iter().find(|v| {
+        if let Some(v) = vols.into_iter().find(|v| {
             v.starting_offset == starting_offset && v.extent_length == partition_length
-        }))
+        }) {
+            return Ok(Some(v));
+        }
+        if !probe_failures.is_empty() {
+            return Err(BackendIoError::new(
+                None,
+                format!(
+                    "未能定位偏移 0x{starting_offset:X} 的目标卷，且卷枚举存在 {} 个失败（示例：{}）",
+                    probe_failures.len(),
+                    probe_failures[0]
+                ),
+            ));
+        }
+        Ok(None)
     }
 
     fn restore_mount_point(

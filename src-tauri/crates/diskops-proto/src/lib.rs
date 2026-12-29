@@ -24,7 +24,8 @@ pub use ipc::{
 };
 pub use journal::{
     compute_shift_chunk_size, decode_and_verify_shift_journal, encode_shift_journal,
-    validate_shift_journal_record, verify_journal_hardware_compat, ShiftJournalError,
+    validate_shift_disk_serial_requirement, validate_shift_journal_record,
+    verify_journal_hardware_compat, ShiftJournalError,
     ShiftJournalPhase, ShiftJournalRecord, VerifiedShiftJournal, MAX_SHIFT_CHUNK_BYTES,
     MAX_SHIFT_JOURNAL_BYTES, MIN_SHIFT_DISTANCE_BYTES, SHIFT_JOURNAL_EXTENSION,
     SHIFT_JOURNAL_FORMAT_VERSION, SHIFT_JOURNAL_HEADER_LEN, SHIFT_JOURNAL_MAGIC,
