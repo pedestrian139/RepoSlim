@@ -663,6 +663,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskops-helper"
+version = "0.1.0"
+dependencies = [
+ "diskops-proto",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows",
+ "windows-core",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "diskops-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2764,6 +2789,7 @@ name = "reposlim"
 version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
+ "diskops-proto",
  "futures-util",
  "getrandom 0.3.4",
  "junction",

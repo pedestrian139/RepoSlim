@@ -2,6 +2,8 @@ pub mod audit;
 pub mod cleaner;
 pub mod cli_paths;
 pub mod commands;
+pub mod disk_gate;
+pub mod disk_ops;
 pub mod disk_smart;
 pub mod duplicate_finder;
 pub mod fs_browser;
@@ -53,6 +55,7 @@ pub fn run() {
         .manage(migrator::MigrationState::default())
         .manage(space_analyzer::SpaceAnalyzerState::default())
         .manage(duplicate_finder::DuplicateScanState::default())
+        .manage(disk_gate::DiskTaskGate::default())
         .manage(disk_smart::surface_scan::SurfaceScanState::default())
         .manage(recovery::RecoveryState::default())
         .manage(shredder::ShredderState::default())
@@ -94,6 +97,7 @@ pub fn run() {
             commands::migrator_ipc::run_directory_migration,
             commands::migrator_ipc::cancel_active_migration,
             commands::migrator_ipc::list_migrated_records,
+            commands::migrator_ipc::audit_migration_drive_dependencies,
             commands::migrator_ipc::restore_migrated_record,
             commands::migrator_ipc::remove_orphan_migration_record,
             commands::migrator_ipc::check_and_recover_migration_journal,
@@ -120,8 +124,15 @@ pub fn run() {
             commands::cli_paths_ipc::rollback_cli_path,
             cli_paths::old_cache_cleaner::trash_cli_old_cache,
             disk_smart::scan_disk_smart_health,
+            disk_smart::shrink_inspector::inspect_volume_shrink_blockers,
+            disk_smart::mbr2gpt_audit::audit_mbr2gpt_compliance,
             disk_smart::surface_scan::start_disk_surface_scan,
             disk_smart::surface_scan::cancel_disk_surface_scan,
+            disk_ops::commands::diskops_preflight_plan,
+            disk_ops::commands::diskops_execute_plan_streaming,
+            disk_ops::commands::diskops_scan_recovery_artifacts,
+            disk_ops::commands::diskops_resume_shift_journal,
+            disk_ops::commands::diskops_restore_disk_snapshot,
             recovery::list_recovery_volumes,
             recovery::inspect_recovery_image,
             recovery::start_recovery_scan,

@@ -59,6 +59,10 @@ pub struct ImagePartitionInfo {
     pub partition_scheme: String,
     pub quick_scan_supported: bool,
     pub deep_scan_supported: bool,
+    #[serde(default)]
+    pub is_hybrid_mbr: bool,
+    #[serde(default)]
+    pub is_ldm_dynamic: bool,
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
@@ -140,14 +144,36 @@ fn known_gpt_type_label(type_guid: &[u8; 16]) -> Option<&'static str> {
         0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
         0xAC,
     ];
+    const LDM_METADATA: [u8; 16] = [
+        0xAA, 0xC8, 0x08, 0x58, 0x8F, 0x7E, 0xE0, 0x42, 0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF,
+        0xB3,
+    ];
+    const LDM_DATA: [u8; 16] = [
+        0xA0, 0x60, 0x9B, 0xAF, 0x31, 0x14, 0x62, 0x4F, 0xBC, 0x68, 0x33, 0x11, 0x71, 0x4A, 0x69,
+        0xAD,
+    ];
     match *type_guid {
         BASIC_DATA => Some("Basic Data"),
         EFI_SYSTEM => Some("EFI System"),
         MS_RESERVED => Some("Microsoft Reserved"),
         LINUX_FS => Some("Linux Filesystem"),
         APPLE_APFS => Some("Apple APFS"),
+        LDM_METADATA => Some("LDM Metadata"),
+        LDM_DATA => Some("LDM Dynamic Data"),
         _ => None,
     }
+}
+
+fn is_gpt_ldm_guid(type_guid: &[u8; 16]) -> bool {
+    const LDM_METADATA: [u8; 16] = [
+        0xAA, 0xC8, 0x08, 0x58, 0x8F, 0x7E, 0xE0, 0x42, 0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF,
+        0xB3,
+    ];
+    const LDM_DATA: [u8; 16] = [
+        0xA0, 0x60, 0x9B, 0xAF, 0x31, 0x14, 0x62, 0x4F, 0xBC, 0x68, 0x33, 0x11, 0x71, 0x4A, 0x69,
+        0xAD,
+    ];
+    *type_guid == LDM_METADATA || *type_guid == LDM_DATA
 }
 
 fn known_mbr_type_label(part_type: u8) -> Option<&'static str> {
@@ -155,6 +181,7 @@ fn known_mbr_type_label(part_type: u8) -> Option<&'static str> {
         0x07 => Some("NTFS / exFAT"),
         0x0B | 0x0C => Some("FAT32"),
         0x06 | 0x0E => Some("FAT16"),
+        0x42 => Some("LDM 动态磁盘"),
         0x83 => Some("Linux"),
         0x82 => Some("Linux Swap"),
         0xEF => Some("EFI System"),
@@ -162,11 +189,40 @@ fn known_mbr_type_label(part_type: u8) -> Option<&'static str> {
     }
 }
 
+/// Returns `true` when LBA 0 has a valid MBR signature (`0x55 0xAA`) containing BOTH a `0xEE`
+/// protective entry and at least one other non-zero partition entry.
+fn lba0_has_hybrid_mbr_entries(reader: &mut dyn VolumeReader, disk_size: u64) -> bool {
+    if disk_size < 512 {
+        return false;
+    }
+    let mut mbr = [0u8; 512];
+    if read_exact_unaligned(reader, 0, &mut mbr).is_err() || mbr[510..512] != MBR_SIGNATURE {
+        return false;
+    }
+    let mut has_ee = false;
+    let mut has_other = false;
+    for slot in 0..4usize {
+        if let Some((part_type, _, _)) = parse_mbr_entry(&mbr, 446 + slot * 16) {
+            if part_type == 0xEE {
+                has_ee = true;
+            } else if part_type != 0x00 {
+                has_other = true;
+            }
+        }
+    }
+    has_ee && has_other
+}
+
+type RawPartitionTuple = (u64, u64, Option<String>, bool);
+
 fn try_parse_gpt_with_lba(
     reader: &mut dyn VolumeReader,
     disk_size: u64,
     lba_size: u64,
-) -> Option<Vec<(u64, u64, Option<String>)>> {
+) -> Option<Vec<RawPartitionTuple>> {
+    if lba_size == 0 || !lba_size.is_power_of_two() || !(512..=4096).contains(&lba_size) {
+        return None;
+    }
     let hdr_len_usize = usize::try_from(lba_size).ok()?;
     let hdr_end = lba_size.checked_add(lba_size)?;
     if hdr_end > disk_size {
@@ -243,11 +299,12 @@ fn try_parse_gpt_with_lba(
             continue;
         }
 
+        let is_ldm = is_gpt_ldm_guid(&type_guid);
         let name = entry
             .get(56..128)
             .and_then(decode_gpt_name_utf16le)
             .or_else(|| known_gpt_type_label(&type_guid).map(str::to_string));
-        results.push((start_offset, length, name));
+        results.push((start_offset, length, name, is_ldm));
     }
 
     if results.is_empty() {
@@ -258,7 +315,7 @@ fn try_parse_gpt_with_lba(
 }
 
 fn is_extended_mbr_type(part_type: u8) -> bool {
-    matches!(part_type, 0x05 | 0x0F)
+    matches!(part_type, 0x05 | 0x0F | 0x85)
 }
 
 fn parse_mbr_entry(sector: &[u8], off: usize) -> Option<(u8, u64, u64)> {
@@ -269,8 +326,20 @@ fn parse_mbr_entry(sector: &[u8], off: usize) -> Option<(u8, u64, u64)> {
     Some((part_type, start_lba, num_sectors))
 }
 
-fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u64, u64, Option<String>)>> {
-    if disk_size < 512 {
+/// Parses MBR + EBR chain using the caller-provided `logical_sector_size` (512 or 4096) with
+/// strictly checked arithmetic and zero-sector protection.
+fn try_parse_mbr(
+    reader: &mut dyn VolumeReader,
+    disk_size: u64,
+    logical_sector_size: u64,
+) -> Option<Vec<RawPartitionTuple>> {
+    if logical_sector_size == 0
+        || !logical_sector_size.is_power_of_two()
+        || !(512..=4096).contains(&logical_sector_size)
+    {
+        return None;
+    }
+    if disk_size < logical_sector_size {
         return None;
     }
     let mut mbr = [0u8; 512];
@@ -298,10 +367,13 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
                 if !seen_ebrs.insert(cur_ebr_lba) {
                     break;
                 }
-                let Some(ebr_off) = cur_ebr_lba.checked_mul(512) else {
+                let Some(ebr_off) = cur_ebr_lba.checked_mul(logical_sector_size) else {
                     break;
                 };
-                if ebr_off.checked_add(512).is_none_or(|end| end > disk_size) {
+                if ebr_off
+                    .checked_add(512)
+                    .is_none_or(|end| end > disk_size)
+                {
                     break;
                 }
                 let mut ebr = [0u8; 512];
@@ -322,9 +394,9 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
                     {
                         if let (Some(abs_lba), Some(length)) = (
                             cur_ebr_lba.checked_add(l_rel_lba),
-                            l_sectors.checked_mul(512),
+                            l_sectors.checked_mul(logical_sector_size),
                         ) {
-                            if let Some(start_offset) = abs_lba.checked_mul(512) {
+                            if let Some(start_offset) = abs_lba.checked_mul(logical_sector_size) {
                                 if start_offset
                                     .checked_add(length)
                                     .is_some_and(|end| end <= disk_size)
@@ -334,6 +406,7 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
                                         length,
                                         known_mbr_type_label(l_type)
                                             .map(|s| format!("{s}（逻辑分区）")),
+                                        l_type == 0x42,
                                     ));
                                 }
                             }
@@ -352,9 +425,10 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
                     _ => break,
                 }
             }
-        } else if let (Some(start_offset), Some(length)) =
-            (start_lba.checked_mul(512), num_sectors.checked_mul(512))
-        {
+        } else if let (Some(start_offset), Some(length)) = (
+            start_lba.checked_mul(logical_sector_size),
+            num_sectors.checked_mul(logical_sector_size),
+        ) {
             if start_offset
                 .checked_add(length)
                 .is_some_and(|end| end <= disk_size)
@@ -363,6 +437,7 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
                     start_offset,
                     length,
                     known_mbr_type_label(part_type).map(str::to_string),
+                    part_type == 0x42,
                 ));
             }
         }
@@ -377,14 +452,19 @@ fn try_parse_mbr(reader: &mut dyn VolumeReader, disk_size: u64) -> Option<Vec<(u
 
 /// Enumerates partitions in priority order:
 /// 1. Direct filesystem BPB at offset 0 (`RAW_VOLUME`)
-/// 2. GPT (512B LBA then 4Kn LBA)
-/// 3. MBR + EBR chain (max 64 hops + cycle guard, skips 0xEE protective MBR)
+/// 2. GPT (512B LBA then 4Kn LBA, with explicit Hybrid MBR & LDM tagging)
+/// 3. MBR + EBR chain (sector-size aware 512/4096, max 64 hops + cycle guard, LDM `0x42` tagging)
 /// 4. Whole-disk `RAW` fallback (`RAW_DISK`) for Deep Scan signature carving
 ///
 /// Returns `(partitions, detected_sector_size)`.
 pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitionInfo>, u32) {
     let disk_size = reader.volume_size();
-    let default_sector = reader.sector_size().max(512);
+    let raw_sector = reader.sector_size();
+    let default_sector = if raw_sector.is_power_of_two() && (512..=4096).contains(&raw_sector) {
+        raw_sector
+    } else {
+        512
+    };
     if disk_size == 0 {
         return (Vec::new(), default_sector);
     }
@@ -404,6 +484,8 @@ pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitio
                         partition_scheme: "RAW_VOLUME".to_string(),
                         quick_scan_supported: true,
                         deep_scan_supported: true,
+                        is_hybrid_mbr: false,
+                        is_ldm_dynamic: false,
                     }],
                     bpb_sector.max(512),
                 );
@@ -411,11 +493,20 @@ pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitio
         }
     }
 
-    // 2. GPT (LBA 512 first, then 4Kn 4096).
-    for lba_size in [512u64, 4096u64] {
+    // 2. GPT (prefer reader's reported sector size first, then probe the other standard LBA size).
+    let gpt_probe_order: [u64; 2] = if default_sector == 4096 {
+        [4096, 512]
+    } else {
+        [512, 4096]
+    };
+    for lba_size in gpt_probe_order {
         if let Some(raw_parts) = try_parse_gpt_with_lba(reader, disk_size, lba_size) {
+            let is_hybrid_mbr = lba0_has_hybrid_mbr_entries(reader, disk_size);
+            let scheme = if is_hybrid_mbr { "HYBRID_MBR" } else { "GPT" };
             let mut parts = Vec::with_capacity(raw_parts.len());
-            for (idx, (start_offset, length, label)) in raw_parts.into_iter().enumerate() {
+            for (idx, (start_offset, length, label, is_ldm_dynamic)) in
+                raw_parts.into_iter().enumerate()
+            {
                 let filesystem = probe_filesystem_at(reader, start_offset, length);
                 let quick = filesystem != "RAW";
                 parts.push(ImagePartitionInfo {
@@ -424,19 +515,28 @@ pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitio
                     length,
                     filesystem,
                     label,
-                    partition_scheme: "GPT".to_string(),
+                    partition_scheme: scheme.to_string(),
                     quick_scan_supported: quick,
                     deep_scan_supported: length >= 512,
+                    is_hybrid_mbr,
+                    is_ldm_dynamic,
                 });
             }
             return (parts, lba_size as u32);
         }
     }
 
-    // 3. MBR + EBR.
-    if let Some(raw_parts) = try_parse_mbr(reader, disk_size) {
+    // 3. MBR + EBR (respect actual logical sector size; for 512-default raw images also probe 4Kn
+    // if 512 yields no recognized filesystem while 4096 locates a valid BPB).
+    let primary_lba = u64::from(default_sector);
+    let primary_mbr = try_parse_mbr(reader, disk_size, primary_lba);
+    let build_mbr_infos = |reader: &mut dyn VolumeReader,
+                           raw_parts: Vec<RawPartitionTuple>|
+     -> Vec<ImagePartitionInfo> {
         let mut parts = Vec::with_capacity(raw_parts.len());
-        for (idx, (start_offset, length, label)) in raw_parts.into_iter().enumerate() {
+        for (idx, (start_offset, length, label, is_ldm_dynamic)) in
+            raw_parts.into_iter().enumerate()
+        {
             let filesystem = probe_filesystem_at(reader, start_offset, length);
             let quick = filesystem != "RAW";
             parts.push(ImagePartitionInfo {
@@ -448,9 +548,32 @@ pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitio
                 partition_scheme: "MBR".to_string(),
                 quick_scan_supported: quick,
                 deep_scan_supported: length >= 512,
+                is_hybrid_mbr: false,
+                is_ldm_dynamic,
             });
         }
-        return (parts, default_sector);
+        parts
+    };
+
+    if let Some(raw_parts) = primary_mbr {
+        let primary_infos = build_mbr_infos(reader, raw_parts);
+        let primary_has_known_fs = primary_infos.iter().any(|p| p.filesystem != "RAW");
+        if !primary_has_known_fs && primary_lba == 512 {
+            if let Some(alt_raw) = try_parse_mbr(reader, disk_size, 4096) {
+                let alt_infos = build_mbr_infos(reader, alt_raw);
+                if alt_infos.iter().any(|p| p.filesystem != "RAW") {
+                    return (alt_infos, 4096);
+                }
+            }
+        }
+        return (primary_infos, default_sector);
+    }
+
+    if primary_lba != 4096 {
+        if let Some(alt_raw) = try_parse_mbr(reader, disk_size, 4096) {
+            let alt_infos = build_mbr_infos(reader, alt_raw);
+            return (alt_infos, 4096);
+        }
     }
 
     // 4. Whole-disk RAW fallback (enables Deep Scan signature carving).
@@ -464,7 +587,131 @@ pub fn enumerate_partitions(reader: &mut dyn VolumeReader) -> (Vec<ImagePartitio
             partition_scheme: "RAW_DISK".to_string(),
             quick_scan_supported: false,
             deep_scan_supported: disk_size >= 512,
+            is_hybrid_mbr: false,
+            is_ldm_dynamic: false,
         }],
         default_sector,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::reader::SliceVolumeReader;
+
+    fn write_mbr_entry(buf: &mut [u8], slot: usize, part_type: u8, start_lba: u32, sectors: u32) {
+        let base = 446 + slot * 16;
+        buf[base + 4] = part_type;
+        buf[base + 8..base + 12].copy_from_slice(&start_lba.to_le_bytes());
+        buf[base + 12..base + 16].copy_from_slice(&sectors.to_le_bytes());
+    }
+
+    fn write_minimal_ntfs_bpb(buf: &mut [u8], offset: usize, bytes_per_sector: u16) {
+        let b = &mut buf[offset..offset + 512];
+        b[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        b[3..11].copy_from_slice(b"NTFS    ");
+        b[11..13].copy_from_slice(&bytes_per_sector.to_le_bytes());
+        b[13] = 1; // sectors per cluster
+        b[40..48].copy_from_slice(&2048u64.to_le_bytes()); // total sectors
+        b[48..56].copy_from_slice(&4u64.to_le_bytes()); // MFT LCN
+        b[56..64].copy_from_slice(&8u64.to_le_bytes()); // MFTMirr LCN
+        b[64] = 0xF6; // -10 => 1024 byte MFT record
+        b[68] = 1; // index block clusters
+        b[510] = 0x55;
+        b[511] = 0xAA;
+    }
+
+    #[test]
+    fn mbr_4kn_primary_and_ebr_use_4096_sector_size() {
+        // 4Kn disk: 256 logical sectors * 4096 = 1 MiB.
+        let sector_size = 4096usize;
+        let mut disk = vec![0u8; 256 * sector_size];
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+
+        // Primary partition: LBA 8..40 (32 sectors * 4096 = 131072 bytes).
+        write_mbr_entry(&mut disk, 0, 0x07, 8, 32);
+        write_minimal_ntfs_bpb(&mut disk, 8 * sector_size, 4096);
+
+        // Extended container at LBA 48 (size 100 sectors).
+        write_mbr_entry(&mut disk, 1, 0x0F, 48, 100);
+        // EBR at LBA 48 * 4096 with logical partition at relative LBA 4 (abs LBA 52), len 20.
+        let ebr_off = 48 * sector_size;
+        disk[ebr_off + 510] = 0x55;
+        disk[ebr_off + 511] = 0xAA;
+        write_mbr_entry(&mut disk[ebr_off..ebr_off + 512], 0, 0x42, 4, 20);
+
+        let mut reader = SliceVolumeReader::new(&disk, 4096).expect("4Kn reader");
+        let (parts, detected_sector) = enumerate_partitions(&mut reader);
+        assert_eq!(detected_sector, 4096);
+        assert_eq!(parts.len(), 2);
+
+        assert_eq!(parts[0].partition_scheme, "MBR");
+        assert_eq!(parts[0].start_offset, 8 * 4096);
+        assert_eq!(parts[0].length, 32 * 4096);
+        assert_eq!(parts[0].filesystem, "NTFS");
+        assert!(!parts[0].is_ldm_dynamic);
+
+        assert_eq!(parts[1].start_offset, 52 * 4096);
+        assert_eq!(parts[1].length, 20 * 4096);
+        assert!(parts[1].is_ldm_dynamic);
+    }
+
+    #[test]
+    fn hybrid_mbr_and_gpt_ldm_are_explicitly_flagged() {
+        let sector = 512usize;
+        let mut disk = vec![0u8; 256 * sector];
+
+        // Hybrid LBA 0: 0xEE protective + 0x07 extra MBR entry.
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        write_mbr_entry(&mut disk, 0, 0xEE, 1, 255);
+        write_mbr_entry(&mut disk, 1, 0x07, 40, 100);
+
+        // GPT partition entry array at LBA 2: 4 entries * 128 bytes = 512 bytes.
+        let mut entries = vec![0u8; 4 * 128];
+        // Entry 0: LDM Metadata GUID (5808C8AA-7E8F-42E0-85D2-E1E90434CFB3), LBA 40..=139
+        let ldm_guid: [u8; 16] = [
+            0xAA, 0xC8, 0x08, 0x58, 0x8F, 0x7E, 0xE0, 0x42, 0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34,
+            0xCF, 0xB3,
+        ];
+        entries[0..16].copy_from_slice(&ldm_guid);
+        entries[32..40].copy_from_slice(&40u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&139u64.to_le_bytes());
+        let array_crc = crc32_ieee(&entries);
+        disk[2 * sector..2 * sector + entries.len()].copy_from_slice(&entries);
+
+        // Primary GPT header at LBA 1.
+        let hdr = &mut disk[sector..2 * sector];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes()); // current LBA = 1
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes()); // entry array LBA = 2
+        hdr[80..84].copy_from_slice(&4u32.to_le_bytes()); // num entries
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes()); // entry size
+        hdr[88..92].copy_from_slice(&array_crc.to_le_bytes());
+        let hdr_crc = crc32_ieee(&hdr[..92]);
+        hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+
+        let mut reader = SliceVolumeReader::new(&disk, 512).expect("512 reader");
+        let (parts, detected_sector) = enumerate_partitions(&mut reader);
+        assert_eq!(detected_sector, 512);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].partition_scheme, "HYBRID_MBR");
+        assert!(parts[0].is_hybrid_mbr);
+        assert!(parts[0].is_ldm_dynamic);
+        assert_eq!(parts[0].label.as_deref(), Some("LDM Metadata"));
+    }
+
+    #[test]
+    fn try_parse_mbr_rejects_zero_sector_size_and_overflow_lba() {
+        let mut disk = vec![0u8; 4096];
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        write_mbr_entry(&mut disk, 0, 0x07, u32::MAX, u32::MAX);
+        let mut reader = SliceVolumeReader::new(&disk, 512).expect("reader");
+        assert!(try_parse_mbr(&mut reader, disk.len() as u64, 0).is_none());
+        assert!(try_parse_mbr(&mut reader, disk.len() as u64, 512).is_none());
+        assert!(try_parse_mbr(&mut reader, disk.len() as u64, 4096).is_none());
+    }
 }

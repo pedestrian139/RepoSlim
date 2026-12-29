@@ -1,0 +1,1829 @@
+//! Thin, `DiskTaskGate`-guarded Tauri IPC commands for Stage 3C-2 DiskOps.
+//!
+//! Security & isolation invariants:
+//! - ZERO `unsafe`, ZERO direct disk handles, ZERO write primitives.
+//! - Every command acquires `DiskTaskGate` (both target physical disk AND global DiskOps key)
+//!   before performing work, failing immediately with `DISK_TASK_GATE_BUSY` on conflict.
+//! - Non-Windows platforms return `UNSUPPORTED_PLATFORM` cleanly without side effects.
+//! - Window close / event listener teardown only flips `emit_disconnected`; it never aborts
+//!   or prematurely drops the `DiskTaskGuard` RAII lease before helper completion.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use tauri::{Emitter, Manager};
+
+use diskops_proto::plan::MAX_OP_ID_LEN;
+use diskops_proto::{
+    constant_time_eq, decode_and_verify_shift_journal, decode_and_verify_snapshot,
+    BitLockerDiagnostics, DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
+    DiskOpProgress, DiskOpReceipt, HelperBitLockerStatus, PartitionStyle, RollbackScope,
+    ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
+};
+#[cfg(windows)]
+use diskops_proto::{MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES};
+
+use crate::disk_gate::{DiskTaskGate, DiskTaskKind};
+#[cfg(windows)]
+use crate::disk_gate::DiskTaskGuard;
+use crate::disk_ops::artifacts::{
+    validate_safe_artifact_file_path, RecoveryArtifactsScanResult,
+};
+#[cfg(windows)]
+use crate::disk_ops::artifacts::{
+    scan_recovery_artifacts_in_dir, validate_safe_directory_path, LiveDiskMatchTarget,
+    DEFAULT_RECOVERY_SUBDIR,
+};
+#[cfg(not(windows))]
+use crate::disk_ops::ERR_UNSUPPORTED_PLATFORM;
+#[cfg(windows)]
+use crate::disk_ops::{
+    diskops_lock_keys, execute_sealed_plan_streaming_with_lease, fingerprint_from_stage1,
+    key_for_diskops_global, resolve_diskops_helper_path, ERR_DISK_TASK_GATE_BUSY,
+};
+use crate::disk_smart::mbr2gpt_audit::{evaluate_mbr2gpt_compliance, Mbr2GptAuditInput};
+use crate::disk_smart::partition::{
+    BitLockerStatus, DirtyBitStatus, DiskPartitionEntry, DiskPartitionLayout,
+    ParsedRawDriveLayout, PartitionTableStyle,
+};
+use crate::disk_smart::shrink_inspector::{ShrinkBlockerEntry, VolumeShrinkInspectReport};
+
+/// Tauri event emitted for live DiskOps progress and keepalive heartbeat frames.
+pub const DISKOPS_PROGRESS_EVENT: &str = "diskops://progress";
+
+/// Warning code emitted by local read-only preflight when BitLocker status could not be
+/// confirmed without elevation. Pruned once an elevated `VerifyPlanDryRun` resolves the status.
+pub const WARN_CODE_BITLOCKER_UNKNOWN: &str = "BITLOCKER_UNKNOWN";
+
+/// High-level risk classification returned by `diskops_preflight_plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskOpsRiskLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// Single preflight finding (blocking or advisory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsPreflightIssue {
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+    pub blocking: bool,
+}
+
+/// WinRE detection summary attached to `DiskOpsPreflightReport`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinRePreflightInfo {
+    pub detected: bool,
+    pub sandwiched: bool,
+    pub partition_number: Option<u32>,
+    pub starting_offset: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub summary: String,
+}
+
+/// Request payload for `diskops_preflight_plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsPreflightRequest {
+    pub draft: DiskOpPlanDraft,
+    #[serde(default)]
+    pub run_elevated_dry_run: bool,
+    #[serde(default)]
+    pub inspect_drive_letter: Option<String>,
+}
+
+/// Consolidated preflight report returned by `diskops_preflight_plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsPreflightReport {
+    pub op_id: String,
+    pub plan_sha256: String,
+    pub target_disk_number: u32,
+    pub risk_level: DiskOpsRiskLevel,
+    pub can_proceed: bool,
+    pub is_system_disk: bool,
+    pub recommend_official_mbr2gpt: bool,
+    #[serde(default)]
+    pub official_mbr2gpt_guidance: Vec<String>,
+    pub bitlocker_status: HelperBitLockerStatus,
+    #[serde(default)]
+    pub bitlocker_diagnostics: Option<BitLockerDiagnostics>,
+    pub winre: WinRePreflightInfo,
+    #[serde(default)]
+    pub blockers: Vec<DiskOpsPreflightIssue>,
+    #[serde(default)]
+    pub warnings: Vec<DiskOpsPreflightIssue>,
+    #[serde(default)]
+    pub shrink_blockers: Vec<ShrinkBlockerInfo>,
+    #[serde(default)]
+    pub conservative_shrinkable_bytes: Option<u64>,
+    pub elevated_dry_run_executed: bool,
+    #[serde(default)]
+    pub dry_run_receipt: Option<DiskOpReceipt>,
+    pub helper_available: bool,
+    #[serde(default)]
+    pub helper_status_note: Option<String>,
+    pub checked_at_ms: u64,
+}
+
+/// Event payload pushed on [`DISKOPS_PROGRESS_EVENT`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsProgressEvent {
+    pub request_id: String,
+    pub op_id: String,
+    pub stage: String,
+    pub percent: f32,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub moved_clusters: u64,
+    pub message: String,
+    pub heartbeat_seq: u64,
+    pub is_heartbeat_only: bool,
+    pub emitted_at_ms: u64,
+}
+
+/// Request payload for `diskops_execute_plan_streaming`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsExecuteRequest {
+    pub request_id: String,
+    pub draft: DiskOpPlanDraft,
+    pub expected_plan_sha256: String,
+    pub confirmed_disk_number: u32,
+}
+
+/// Request payload for `diskops_scan_recovery_artifacts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanRecoveryArtifactsRequest {
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub target_disk_number: Option<u32>,
+}
+
+/// Request payload for `diskops_resume_shift_journal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeShiftJournalRequest {
+    pub request_id: String,
+    pub journal_path: String,
+    #[serde(default)]
+    pub expected_journal_sha256: Option<String>,
+    pub target_disk_number: u32,
+    pub expected_fingerprint: DiskFingerprint,
+    pub rollback_scope: RollbackScope,
+    pub require_virtual_disk_only: bool,
+    pub confirmed_disk_number: u32,
+}
+
+/// Request payload for `diskops_restore_disk_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreDiskSnapshotRequest {
+    pub request_id: String,
+    pub backup_path: String,
+    #[serde(default)]
+    pub expected_snapshot_sha256: Option<String>,
+    pub target_disk_number: u32,
+    pub expected_fingerprint: DiskFingerprint,
+    pub require_virtual_disk_only: bool,
+    pub confirmed_disk_number: u32,
+}
+
+/// Pure snapshot of live physical disk state fed into [`evaluate_local_preflight`].
+#[derive(Debug, Clone)]
+pub struct LocalDiskPreflightSnapshot {
+    pub physical_index: u32,
+    pub disk_model: String,
+    pub disk_length_bytes: u64,
+    pub logical_sector_size: Option<u32>,
+    pub physical_sector_size: Option<u32>,
+    pub layout: DiskPartitionLayout,
+    pub raw_layout: Option<ParsedRawDriveLayout>,
+    pub partition_free_bytes: std::collections::BTreeMap<u64, u64>,
+    pub requires_elevation: bool,
+    pub fingerprint: Option<DiskFingerprint>,
+    /// Optional physical disk numbers backing the plan's backup path (for cross-disk check).
+    pub backup_physical_disks: Option<Vec<u32>>,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub fn validate_request_id(request_id: &str) -> Result<String, String> {
+    let trimmed = request_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_OP_ID_LEN
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("INVALID_REQUEST_ID: request_id 为空、过长或包含非法字符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn make_progress_event(request_id: &str, p: DiskOpProgress) -> DiskOpsProgressEvent {
+    DiskOpsProgressEvent {
+        request_id: request_id.to_string(),
+        op_id: p.op_id,
+        stage: p.stage,
+        percent: if p.percent.is_finite() {
+            p.percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        },
+        processed_bytes: p.processed_bytes,
+        total_bytes: p.total_bytes,
+        moved_clusters: p.moved_clusters,
+        message: p.message,
+        heartbeat_seq: p.heartbeat_seq,
+        is_heartbeat_only: p.is_heartbeat_only,
+        emitted_at_ms: current_unix_ms(),
+    }
+}
+
+fn validate_plan_paths(plan: &DiskOpPlan) -> Result<(), String> {
+    if let Some(ref p) = plan.backup_path {
+        validate_safe_artifact_file_path(p, SNAPSHOT_EXTENSION, false)?;
+    }
+    match &plan.operation {
+        DiskOpKind::OnlineShiftPartitionRight {
+            journal_path,
+            backup_path,
+            ..
+        } => {
+            validate_safe_artifact_file_path(journal_path, SHIFT_JOURNAL_EXTENSION, false)?;
+            validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
+        }
+        DiskOpKind::ResumePartitionShift {
+            journal_path,
+            backup_path,
+            ..
+        } => {
+            validate_safe_artifact_file_path(journal_path, SHIFT_JOURNAL_EXTENSION, true)?;
+            validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, true)?;
+        }
+        DiskOpKind::ReclaimRightPartitionToLeft {
+            backup_path,
+            journal_path,
+            winre_journal_path,
+            ..
+        } => {
+            validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
+            validate_safe_artifact_file_path(journal_path, SHIFT_JOURNAL_EXTENSION, false)?;
+            if let Some(ref wj) = winre_journal_path {
+                validate_safe_artifact_file_path(wj, SHIFT_JOURNAL_EXTENSION, false)?;
+            }
+        }
+        DiskOpKind::ConvertMbrToGpt { backup_path }
+        | DiskOpKind::ConvertGptToMbr { backup_path } => {
+            validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
+        }
+        DiskOpKind::VerifyMetadataSnapshot | DiskOpKind::RestoreMetadataSnapshot => {
+            if let Some(ref p) = plan.backup_path {
+                validate_safe_artifact_file_path(p, SNAPSHOT_EXTENSION, true)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
+    match op {
+        DiskOpKind::VerifyPlanDryRun
+        | DiskOpKind::CreateMetadataSnapshot
+        | DiskOpKind::VerifyMetadataSnapshot => DiskOpsRiskLevel::Low,
+        DiskOpKind::OnlineGrowPartition { .. } => DiskOpsRiskLevel::Medium,
+        DiskOpKind::OnlineShrinkPartition { .. } => DiskOpsRiskLevel::High,
+        DiskOpKind::OnlineShiftPartitionRight { .. }
+        | DiskOpKind::ResumePartitionShift { .. }
+        | DiskOpKind::ReclaimRightPartitionToLeft { .. }
+        | DiskOpKind::ConvertMbrToGpt { .. }
+        | DiskOpKind::ConvertGptToMbr { .. }
+        | DiskOpKind::RestoreMetadataSnapshot => DiskOpsRiskLevel::Critical,
+    }
+}
+
+fn is_winre_partition_entry(part: &DiskPartitionEntry) -> bool {
+    if part.mbr_type == Some(0x27) {
+        return true;
+    }
+    let lower = part.type_label.to_ascii_lowercase();
+    lower.contains("winre") || lower.contains("recovery") || part.type_label.contains("恢复")
+}
+
+fn is_system_disk_layout(layout: &DiskPartitionLayout) -> bool {
+    let has_c_drive = layout.volumes.iter().any(|v| {
+        v.drive_letter
+            .trim()
+            .to_ascii_uppercase()
+            .starts_with("C:")
+    }) || layout.partitions.iter().any(|p| {
+        p.drive_letter
+            .as_deref()
+            .is_some_and(|d| d.trim().to_ascii_uppercase().starts_with("C:"))
+    });
+    let has_efi = layout.partitions.iter().any(|p| {
+        let lower = p.type_label.to_ascii_lowercase();
+        lower.contains("efi") || lower.contains("esp") || p.mbr_type == Some(0xEF)
+    });
+    let has_active_boot = layout.partitions.iter().any(|p| p.mbr_boot_indicator);
+    has_c_drive || (has_efi && has_active_boot) || (has_efi && layout.table_style == PartitionTableStyle::Gpt)
+}
+
+fn map_shrink_blocker(entry: &ShrinkBlockerEntry) -> ShrinkBlockerInfo {
+    ShrinkBlockerInfo {
+        path: entry.path.clone(),
+        highest_lcn: entry.highest_lcn,
+        flags: entry.flags,
+        is_immovable_system: entry.is_immovable_hint,
+        reason: entry.reason.clone(),
+    }
+}
+
+fn find_next_partition_start(partitions: &[DiskPartitionEntry], start_offset: u64, disk_len: u64) -> u64 {
+    partitions
+        .iter()
+        .map(|p| p.starting_offset)
+        .filter(|&off| off > start_offset)
+        .min()
+        .unwrap_or(disk_len)
+}
+
+fn merge_bitlocker_status(layout: &DiskPartitionLayout) -> HelperBitLockerStatus {
+    let mut saw_unknown = false;
+    let mut saw_not_encrypted = false;
+    for vol in &layout.volumes {
+        match vol.bitlocker_status {
+            BitLockerStatus::Locked => return HelperBitLockerStatus::Locked,
+            BitLockerStatus::Unlocked => return HelperBitLockerStatus::EncryptedOrUnlocked,
+            BitLockerStatus::Unknown => saw_unknown = true,
+            BitLockerStatus::NotEncrypted => saw_not_encrypted = true,
+        }
+    }
+    for part in &layout.partitions {
+        match part.bitlocker_status {
+            BitLockerStatus::Locked => return HelperBitLockerStatus::Locked,
+            BitLockerStatus::Unlocked => return HelperBitLockerStatus::EncryptedOrUnlocked,
+            BitLockerStatus::Unknown => saw_unknown = true,
+            BitLockerStatus::NotEncrypted => saw_not_encrypted = true,
+        }
+    }
+    if saw_unknown {
+        HelperBitLockerStatus::Unknown
+    } else if saw_not_encrypted {
+        HelperBitLockerStatus::NotEncrypted
+    } else {
+        HelperBitLockerStatus::Unknown
+    }
+}
+
+/// Pure, cross-platform local preflight evaluator (zero I/O, zero `unsafe`).
+pub fn evaluate_local_preflight(
+    plan: &DiskOpPlan,
+    live: Option<&LocalDiskPreflightSnapshot>,
+    helper_check: Result<&Path, &str>,
+    shrink_report: Option<&VolumeShrinkInspectReport>,
+) -> DiskOpsPreflightReport {
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+    let mut risk_level = base_risk_level(&plan.operation);
+    let mut is_system_disk = false;
+    let mut recommend_official_mbr2gpt = false;
+    let mut official_mbr2gpt_guidance = Vec::new();
+    let mut bitlocker_status = HelperBitLockerStatus::Unknown;
+    let mut winre = WinRePreflightInfo {
+        summary: "未检测到 WinRE 恢复分区".to_string(),
+        ..WinRePreflightInfo::default()
+    };
+
+    let (helper_available, helper_status_note) = match helper_check {
+        Ok(path) => (true, Some(format!("已定位写盘助手：{}", path.display()))),
+        Err(msg) => (false, Some(msg.to_string())),
+    };
+    if !helper_available {
+        warnings.push(DiskOpsPreflightIssue {
+            code: "HELPER_NOT_FOUND".to_string(),
+            title: "未找到独立写盘底座".to_string(),
+            detail: helper_status_note
+                .clone()
+                .unwrap_or_else(|| "缺少 reposlim-diskops.exe".to_string()),
+            blocking: false,
+        });
+    }
+
+    if let Err(err) = validate_plan_paths(plan) {
+        blockers.push(DiskOpsPreflightIssue {
+            code: "UNSAFE_ARTIFACT_PATH".to_string(),
+            title: "快照或日志路径未通过安全校验".to_string(),
+            detail: err,
+            blocking: true,
+        });
+    }
+
+    if let Some(snap) = live {
+        let layout = &snap.layout;
+        is_system_disk = is_system_disk_layout(layout);
+        bitlocker_status = merge_bitlocker_status(layout);
+
+        if snap.requires_elevation {
+            warnings.push(DiskOpsPreflightIssue {
+                code: "ELEVATION_REQUIRED_FOR_LOCAL_AUDIT".to_string(),
+                title: "当前非管理员权限，部分本地预检信息受限".to_string(),
+                detail: "无法读取完整分区布局与原始引导扇区，建议勾选「提权 DryRun」进行双保险核验。"
+                    .to_string(),
+                blocking: false,
+            });
+        } else {
+            // 1. 5-tuple fingerprint drift check
+            if let Some(ref actual_fp) = snap.fingerprint {
+                if let Err(mismatch) = plan.expected_fingerprint.verify_against(actual_fp) {
+                    blockers.push(DiskOpsPreflightIssue {
+                        code: "FINGERPRINT_MISMATCH".to_string(),
+                        title: "目标磁盘 5 元组指纹已变化".to_string(),
+                        detail: mismatch.to_string(),
+                        blocking: true,
+                    });
+                }
+            }
+
+            // 2. Hard disk topology & attribute guards
+            if layout.is_hybrid_mbr {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "HYBRID_MBR_FORBIDDEN".to_string(),
+                    title: "检测到 Hybrid MBR 混合分区表".to_string(),
+                    detail: "Hybrid MBR 存在双重分区表一致性风险，禁止执行写盘操作。".to_string(),
+                    blocking: true,
+                });
+            }
+            if layout.is_ldm_dynamic {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "LDM_DYNAMIC_FORBIDDEN".to_string(),
+                    title: "检测到动态磁盘（LDM）".to_string(),
+                    detail: "动态磁盘暂不支持安全分区操作。".to_string(),
+                    blocking: true,
+                });
+            }
+            if layout.disk_attributes.is_storage_spaces {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "STORAGE_SPACES_FORBIDDEN".to_string(),
+                    title: "检测到存储空间（Storage Spaces）虚拟卷".to_string(),
+                    detail: "存储空间由驱动层聚合管理，禁止直接修改分区表。".to_string(),
+                    blocking: true,
+                });
+            }
+            if layout.has_spanned_volume {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "SPANNED_VOLUME_FORBIDDEN".to_string(),
+                    title: "检测到跨盘/跨区卷".to_string(),
+                    detail: "跨区卷涉及多个物理磁盘，已触发安全阻断。".to_string(),
+                    blocking: true,
+                });
+            }
+            if plan.operation.is_disk_write() && layout.disk_attributes.is_read_only {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "DISK_READ_ONLY".to_string(),
+                    title: "目标磁盘处于只读状态".to_string(),
+                    detail: "请先确认硬件只读开关或策略后再试。".to_string(),
+                    blocking: true,
+                });
+            }
+            if plan.operation.is_disk_write() && layout.disk_attributes.is_offline {
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "DISK_OFFLINE".to_string(),
+                    title: "目标磁盘处于脱机状态".to_string(),
+                    detail: "本底座仅支持联机锁卷写入模型，拒绝操作脱机盘。".to_string(),
+                    blocking: true,
+                });
+            }
+
+            // 3. Cross-disk rollback requirement for whole-disk table operations
+            if plan.rollback_scope == RollbackScope::WholeDiskTableChange {
+                if let Some(ref backup_disks) = snap.backup_physical_disks {
+                    if backup_disks.contains(&plan.target_disk_number) {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "CROSS_DISK_BACKUP_REQUIRED".to_string(),
+                            title: "整盘操作强制要求异盘备份".to_string(),
+                            detail: format!(
+                                "当前快照位于目标物理磁盘 PhysicalDrive{} 上，请改为存放在另一块独立物理磁盘。",
+                                plan.target_disk_number
+                            ),
+                            blocking: true,
+                        });
+                    }
+                }
+            }
+
+            // 4. Dirty volume check
+            for vol in &layout.volumes {
+                if vol.dirty_bit == DirtyBitStatus::Dirty {
+                    let cmd_hint = vol
+                        .chkdsk_command
+                        .as_deref()
+                        .unwrap_or("chkdsk <盘符> /scan");
+                    let issue = DiskOpsPreflightIssue {
+                        code: "DIRTY_VOLUME".to_string(),
+                        title: format!("检测到脏卷（Dirty Bit）：{}", vol.drive_letter),
+                        detail: format!("写盘前请先排查并修复文件系统异常（建议命令：{cmd_hint}）。"),
+                        blocking: plan.operation.is_disk_write(),
+                    };
+                    if issue.blocking {
+                        blockers.push(issue);
+                    } else {
+                        warnings.push(issue);
+                    }
+                }
+            }
+
+            // 5. BitLocker check
+            if plan.operation.is_disk_write() {
+                match bitlocker_status {
+                    HelperBitLockerStatus::Locked => blockers.push(DiskOpsPreflightIssue {
+                        code: "BITLOCKER_LOCKED".to_string(),
+                        title: "检测到已锁定的 BitLocker 加密卷".to_string(),
+                        detail: "严禁对已锁定 BitLocker 卷执行写盘操作。".to_string(),
+                        blocking: true,
+                    }),
+                    HelperBitLockerStatus::EncryptedOrUnlocked => {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "BITLOCKER_ENCRYPTED".to_string(),
+                            title: "检测到已启用或已解锁的 BitLocker / 设备加密卷".to_string(),
+                            detail: "写盘底座严禁直接改动 BitLocker 加密卷；请先保存恢复密钥并确认解密后再操作。".to_string(),
+                            blocking: true,
+                        });
+                    }
+                    HelperBitLockerStatus::Unknown => warnings.push(DiskOpsPreflightIssue {
+                        code: WARN_CODE_BITLOCKER_UNKNOWN.to_string(),
+                        title: "本地只读预检尚未确认 BitLocker 状态".to_string(),
+                        detail: "执行前写盘底座会通过双保险（原始扇区 + WMI Win32_EncryptableVolume）再次核验，建议勾选「提权 DryRun」提前探查。".to_string(),
+                        blocking: false,
+                    }),
+                    HelperBitLockerStatus::NotEncrypted => {}
+                }
+            }
+
+            // 6. System disk MBR <-> GPT rule (always point users to official mbr2gpt.exe!)
+            if is_system_disk && matches!(plan.operation, DiskOpKind::ConvertMbrToGpt { .. }) {
+                recommend_official_mbr2gpt = true;
+                risk_level = DiskOpsRiskLevel::Critical;
+                let audit = evaluate_mbr2gpt_compliance(&Mbr2GptAuditInput {
+                    physical_index: snap.physical_index,
+                    disk_model: snap.disk_model.clone(),
+                    disk_length_bytes: snap.disk_length_bytes,
+                    logical_sector_size: snap.logical_sector_size,
+                    physical_sector_size: snap.physical_sector_size,
+                    layout: snap.layout.clone(),
+                    raw_layout: snap.raw_layout.clone(),
+                    partition_free_bytes: snap.partition_free_bytes.clone(),
+                    requires_elevation: snap.requires_elevation,
+                    hardware_fingerprint: snap.layout.hardware_fingerprint.clone(),
+                });
+                official_mbr2gpt_guidance = audit.official_guidance;
+                if official_mbr2gpt_guidance.is_empty() {
+                    official_mbr2gpt_guidance = vec![
+                        format!(
+                            "只读校验命令：mbr2gpt /validate /disk:{} /allowFullOS",
+                            snap.physical_index
+                        ),
+                        format!(
+                            "WinRE 转换命令：mbr2gpt /convert /disk:{}（完成后切换 BIOS 为 UEFI 启动）",
+                            snap.physical_index
+                        ),
+                    ];
+                }
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "SYSTEM_DISK_USE_MBR2GPT".to_string(),
+                    title: "系统盘 MBR → GPT 必须使用微软官方 mbr2gpt.exe".to_string(),
+                    detail: "RepoSlim 的 MBR ↔ GPT 互转仅限非系统数据盘。请使用下方微软官方 mbr2gpt.exe 流程安全转换系统盘并切换 UEFI 启动。".to_string(),
+                    blocking: true,
+                });
+            } else if is_system_disk && matches!(plan.operation, DiskOpKind::ConvertGptToMbr { .. }) {
+                risk_level = DiskOpsRiskLevel::Critical;
+                blockers.push(DiskOpsPreflightIssue {
+                    code: "SYSTEM_DISK_CONVERT_FORBIDDEN".to_string(),
+                    title: "严禁对系统盘执行 GPT → MBR 转换".to_string(),
+                    detail: "转换系统盘分区表会导致系统无法启动，RepoSlim 已永久阻断此路径。".to_string(),
+                    blocking: true,
+                });
+            }
+
+            // 7. WinRE detection & sandwiched WinRE enforcement
+            if let Some(winre_part) = layout.partitions.iter().find(|p| is_winre_partition_entry(p)) {
+                winre.detected = true;
+                winre.partition_number = Some(winre_part.partition_number);
+                winre.starting_offset = Some(winre_part.starting_offset);
+                winre.size_bytes = Some(winre_part.size_bytes);
+                winre.summary = format!(
+                    "检测到 WinRE 恢复分区 #{}（偏移 0x{:X}）",
+                    winre_part.partition_number, winre_part.starting_offset
+                );
+            }
+
+            // 8. Partition boundary & gap checks
+            match &plan.operation {
+                DiskOpKind::OnlineGrowPartition {
+                    expected_starting_offset,
+                    target_partition_length,
+                    ..
+                } => {
+                    let next_start = find_next_partition_start(
+                        &layout.partitions,
+                        *expected_starting_offset,
+                        snap.disk_length_bytes,
+                    );
+                    let target_end = expected_starting_offset.saturating_add(*target_partition_length);
+                    if target_end > next_start {
+                        let gap = next_start.saturating_sub(*expected_starting_offset);
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "RIGHT_GAP_INSUFFICIENT".to_string(),
+                            title: "目标分区右侧未分配空间不足".to_string(),
+                            detail: format!(
+                                "目标结束位置超出右侧相邻边界，当前最大可用总长度约为 {gap} 字节。"
+                            ),
+                            blocking: true,
+                        });
+                    }
+                }
+                DiskOpKind::OnlineShiftPartitionRight {
+                    expected_starting_offset,
+                    expected_partition_length,
+                    new_starting_offset,
+                    ..
+                } => {
+                    let next_start = find_next_partition_start(
+                        &layout.partitions,
+                        *expected_starting_offset,
+                        snap.disk_length_bytes,
+                    );
+                    let new_end = new_starting_offset.saturating_add(*expected_partition_length);
+                    if new_end > next_start {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "SHIFT_GAP_INSUFFICIENT".to_string(),
+                            title: "右移后分区将与右侧分区重叠或越界".to_string(),
+                            detail: "请缩小右移距离，确保右侧有足够未分配空间。".to_string(),
+                            blocking: true,
+                        });
+                    }
+                }
+                DiskOpKind::ReclaimRightPartitionToLeft {
+                    left_partition,
+                    right_partition,
+                    sandwiched_winre_partition,
+                    ..
+                } => {
+                    let left_end = left_partition
+                        .expected_starting_offset
+                        .saturating_add(left_partition.expected_partition_length);
+                    let between_winre = layout.partitions.iter().find(|p| {
+                        is_winre_partition_entry(p)
+                            && p.starting_offset >= left_end
+                            && p.starting_offset.saturating_add(p.size_bytes)
+                                <= right_partition.expected_starting_offset
+                    });
+                    if let Some(w) = between_winre {
+                        winre.detected = true;
+                        winre.sandwiched = true;
+                        winre.partition_number = Some(w.partition_number);
+                        winre.starting_offset = Some(w.starting_offset);
+                        winre.size_bytes = Some(w.size_bytes);
+                        winre.summary = format!(
+                            "检测到夹心 WinRE 分区 #{}（位于左分区 #{} 与右分区 #{} 之间），需同步右移",
+                            w.partition_number,
+                            left_partition.partition_number,
+                            right_partition.partition_number
+                        );
+                        if sandwiched_winre_partition.is_none() {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "SANDWICHED_WINRE_OMITTED".to_string(),
+                                title: "检测到夹心 WinRE 恢复分区未纳入平移计划".to_string(),
+                                detail: "请在向导中保留夹心 WinRE 选项并提供独立的 winreJournalPath 后重新预检。".to_string(),
+                                blocking: true,
+                            });
+                        } else {
+                            warnings.push(DiskOpsPreflightIssue {
+                                code: "SANDWICHED_WINRE_SHIFT".to_string(),
+                                title: "将同步右移夹心 WinRE 恢复分区".to_string(),
+                                detail: "写盘底座将先核验 WinRE 非活动态，再使用独立 Journal 平移；操作后请核验恢复环境状态。".to_string(),
+                                blocking: false,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        warnings.push(DiskOpsPreflightIssue {
+            code: "NO_LIVE_LAYOUT".to_string(),
+            title: "未获取到目标磁盘实时布局快照".to_string(),
+            detail: "将在提权执行前由独立写盘底座再次校验 5 元组指纹与拓扑约束。".to_string(),
+            blocking: false,
+        });
+    }
+
+    let mut shrink_blockers = Vec::new();
+    let mut conservative_shrinkable_bytes = None;
+    if let Some(sr) = shrink_report {
+        conservative_shrinkable_bytes = sr.conservative_shrinkable_bytes;
+        shrink_blockers = sr.blockers.iter().map(map_shrink_blocker).collect();
+        if let (
+            Some(avail),
+            DiskOpKind::OnlineShrinkPartition {
+                expected_partition_length,
+                target_partition_length,
+                ..
+            },
+        ) = (sr.conservative_shrinkable_bytes, &plan.operation)
+        {
+            let requested = expected_partition_length.saturating_sub(*target_partition_length);
+            if requested > avail {
+                warnings.push(DiskOpsPreflightIssue {
+                    code: "TAIL_BLOCKERS_EXCEED_REQUEST".to_string(),
+                    title: "卷尾存在不可移动或未搬移文件".to_string(),
+                    detail: format!(
+                        "当前保守可缩空间约 {avail} 字节，小于请求收缩量 {requested} 字节；执行前将尝试搬移可移动簇，但系统锁定文件可能触发拒绝。"
+                    ),
+                    blocking: false,
+                });
+            }
+        }
+    }
+
+    let can_proceed = blockers.is_empty();
+    DiskOpsPreflightReport {
+        op_id: plan.op_id.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        target_disk_number: plan.target_disk_number,
+        risk_level,
+        can_proceed,
+        is_system_disk,
+        recommend_official_mbr2gpt,
+        official_mbr2gpt_guidance,
+        bitlocker_status,
+        bitlocker_diagnostics: None,
+        winre,
+        blockers,
+        warnings,
+        shrink_blockers,
+        conservative_shrinkable_bytes,
+        elevated_dry_run_executed: false,
+        dry_run_receipt: None,
+        helper_available,
+        helper_status_note,
+        checked_at_ms: current_unix_ms(),
+    }
+}
+
+/// Validates and builds a sealed `ResumePartitionShift` draft from a verified `.rslim-shiftjournal`.
+pub fn build_resume_draft_from_verified_journal(
+    journal_bytes: &[u8],
+    journal_path: &str,
+    expected_journal_sha256: Option<&str>,
+    target_disk_number: u32,
+    expected_fingerprint: DiskFingerprint,
+    rollback_scope: RollbackScope,
+    require_virtual_disk_only: bool,
+) -> Result<DiskOpPlan, String> {
+    let verified = decode_and_verify_shift_journal(journal_bytes)
+        .map_err(|e| format!("JOURNAL_INVALID: {e}"))?;
+    if let Some(expected) = expected_journal_sha256 {
+        let norm = expected.trim().to_ascii_lowercase();
+        if !constant_time_eq(verified.journal_sha256.as_bytes(), norm.as_bytes()) {
+            return Err("JOURNAL_HASH_MISMATCH: 续传日志 SHA-256 与用户确认值不一致".to_string());
+        }
+    }
+    if matches!(verified.record.phase, ShiftJournalPhase::Completed) {
+        return Err("JOURNAL_ALREADY_COMPLETED: 该续传日志已处于完成态，无需再次续传".to_string());
+    }
+    if verified.record.target_disk_number != target_disk_number {
+        return Err(format!(
+            "TARGET_DISK_MISMATCH: 续传日志记录磁盘 {} 与请求目标磁盘 {} 不一致",
+            verified.record.target_disk_number, target_disk_number
+        ));
+    }
+    validate_safe_artifact_file_path(&verified.record.backup_path, SNAPSHOT_EXTENSION, true)?;
+
+    let raw_op_id = format!("resume-{}", verified.record.op_id);
+    let op_id = raw_op_id.chars().take(MAX_OP_ID_LEN).collect::<String>();
+    let draft = DiskOpPlanDraft {
+        op_id,
+        target_disk_number,
+        expected_fingerprint,
+        operation: DiskOpKind::ResumePartitionShift {
+            journal_path: journal_path.to_string(),
+            expected_journal_sha256: Some(verified.journal_sha256),
+            backup_path: verified.record.backup_path.clone(),
+        },
+        backup_path: Some(verified.record.backup_path),
+        expected_snapshot_sha256: Some(verified.record.snapshot_sha256),
+        rollback_scope,
+        require_virtual_disk_only,
+    };
+    DiskOpPlan::seal(draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))
+}
+
+/// Validates and builds a sealed `RestoreMetadataSnapshot` draft from a verified `.rslim-diskbak`.
+pub fn build_restore_draft_from_verified_snapshot(
+    snapshot_bytes: &[u8],
+    backup_path: &str,
+    expected_snapshot_sha256: Option<&str>,
+    target_disk_number: u32,
+    expected_fingerprint: DiskFingerprint,
+    require_virtual_disk_only: bool,
+) -> Result<DiskOpPlan, String> {
+    let verified = decode_and_verify_snapshot(snapshot_bytes)
+        .map_err(|e| format!("SNAPSHOT_INVALID: {e}"))?;
+    if let Some(expected) = expected_snapshot_sha256 {
+        let norm = expected.trim().to_ascii_lowercase();
+        if !constant_time_eq(verified.file_sha256.as_bytes(), norm.as_bytes()) {
+            return Err("SNAPSHOT_HASH_MISMATCH: 快照文件 SHA-256 与用户确认值不一致".to_string());
+        }
+    }
+    if verified.manifest.target_disk_number != target_disk_number {
+        return Err(format!(
+            "TARGET_DISK_MISMATCH: 快照记录磁盘 {} 与请求目标磁盘 {} 不一致",
+            verified.manifest.target_disk_number, target_disk_number
+        ));
+    }
+
+    let raw_op_id = format!("restore-{}", verified.manifest.op_id);
+    let op_id = raw_op_id.chars().take(MAX_OP_ID_LEN).collect::<String>();
+    let draft = DiskOpPlanDraft {
+        op_id,
+        target_disk_number,
+        expected_fingerprint,
+        operation: DiskOpKind::RestoreMetadataSnapshot,
+        backup_path: Some(backup_path.to_string()),
+        expected_snapshot_sha256: Some(verified.file_sha256),
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only,
+    };
+    DiskOpPlan::seal(draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))
+}
+
+#[cfg(windows)]
+fn acquire_diskops_lease(
+    gate: &DiskTaskGate,
+    target_disk_number: u32,
+    detail: impl Into<String>,
+) -> Result<DiskTaskGuard, String> {
+    gate.try_acquire(
+        diskops_lock_keys(target_disk_number),
+        DiskTaskKind::DiskOpsHelper,
+        detail,
+    )
+    .map_err(|conflict| format!("{ERR_DISK_TASK_GATE_BUSY}: {conflict}"))
+}
+
+#[cfg(windows)]
+fn emit_streaming_plan_with_lease(
+    lease: &DiskTaskGuard,
+    plan: &DiskOpPlan,
+    app: &tauri::AppHandle,
+    request_id: &str,
+) -> Result<DiskOpReceipt, String> {
+    let mut emit_disconnected = false;
+    let req_id = request_id.to_string();
+    execute_sealed_plan_streaming_with_lease(lease, plan, None, move |progress| {
+        if emit_disconnected {
+            return;
+        }
+        let evt = make_progress_event(&req_id, progress);
+        if app.emit(DISKOPS_PROGRESS_EVENT, evt).is_err() {
+            // Window closed or listener gone: stop forwarding events without disturbing lease/helper.
+            emit_disconnected = true;
+        }
+    })
+}
+
+#[cfg(windows)]
+fn default_recovery_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法解析应用数据目录：{e}"))?;
+    Ok(app_data.join(DEFAULT_RECOVERY_SUBDIR))
+}
+
+#[cfg(windows)]
+fn collect_local_preflight_snapshot(
+    physical_index: u32,
+    plan: &DiskOpPlan,
+) -> Option<LocalDiskPreflightSnapshot> {
+    let snap = crate::disk_smart::win_ioctl::collect_physical_disk_audit_snapshot(physical_index).ok()?;
+    let backup_path = plan
+        .operation
+        .embedded_backup_path()
+        .or(plan.backup_path.as_deref());
+    let backup_physical_disks = backup_path.and_then(|raw| {
+        let disks = crate::disk_smart::win_ioctl::resolve_physical_disks_for_mount_path(Path::new(raw));
+        (!disks.is_empty()).then_some(disks)
+    });
+    let fingerprint = snap.hardware_fingerprint.as_ref().map(fingerprint_from_stage1);
+    Some(LocalDiskPreflightSnapshot {
+        physical_index: snap.physical_index,
+        disk_model: snap.disk_model,
+        disk_length_bytes: snap.disk_length_bytes,
+        logical_sector_size: snap.logical_sector_size,
+        physical_sector_size: snap.physical_sector_size,
+        layout: snap.layout,
+        raw_layout: snap.raw_layout,
+        partition_free_bytes: snap.partition_free_bytes,
+        requires_elevation: snap.requires_elevation,
+        fingerprint,
+        backup_physical_disks,
+    })
+}
+
+#[cfg(windows)]
+fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTarget> {
+    let snap = crate::disk_smart::win_ioctl::collect_physical_disk_audit_snapshot(physical_index).ok()?;
+    let logical_sector_size = snap.logical_sector_size?;
+    let fp = snap.hardware_fingerprint.as_ref().map(fingerprint_from_stage1)?;
+    let exact_disk_length_bytes = fp.disk_length_bytes;
+    let partition_style = match snap.layout.table_style {
+        PartitionTableStyle::Gpt => PartitionStyle::Gpt,
+        PartitionTableStyle::Mbr => PartitionStyle::Mbr,
+        PartitionTableStyle::Raw => PartitionStyle::Raw,
+        PartitionTableStyle::Unknown => PartitionStyle::Unknown,
+    };
+    let serial_number = fp.serial_number.clone();
+    let is_virtual_disk = snap.disk_model.to_ascii_lowercase().contains("virtual");
+    Some(LiveDiskMatchTarget {
+        physical_index,
+        disk_length_bytes: exact_disk_length_bytes,
+        logical_sector_size,
+        partition_style,
+        serial_number,
+        is_virtual_disk,
+        fingerprint: Some(fp),
+    })
+}
+
+/// Merges an elevated `VerifyPlanDryRun` receipt into a local preflight report.
+/// Once the authoritative BitLocker probe resolves to any non-`Unknown` status, prunes the
+/// stale `BITLOCKER_UNKNOWN` warning produced during non-elevated local preflight.
+pub fn apply_elevated_dry_run_receipt(
+    report: &mut DiskOpsPreflightReport,
+    receipt: DiskOpReceipt,
+) {
+    report.elevated_dry_run_executed = true;
+    report.bitlocker_status = receipt.bitlocker_status;
+    report.bitlocker_diagnostics = receipt.diagnostics.as_ref().map(|d| d.bitlocker.clone());
+    if report.bitlocker_status != HelperBitLockerStatus::Unknown {
+        report
+            .warnings
+            .retain(|w| w.code != WARN_CODE_BITLOCKER_UNKNOWN);
+    }
+    if !receipt.ok {
+        report.blockers.push(DiskOpsPreflightIssue {
+            code: receipt
+                .error_code
+                .clone()
+                .unwrap_or_else(|| "DRY_RUN_BLOCKED".to_string()),
+            title: "提权只读预检未通过".to_string(),
+            detail: receipt.message.clone(),
+            blocking: true,
+        });
+    }
+    report.dry_run_receipt = Some(receipt);
+    report.can_proceed = report.blockers.is_empty();
+}
+
+/// Seals a draft plan, runs read-only local preflight (and optional elevated `VerifyPlanDryRun`),
+/// and returns risk level, BitLocker/WinRE status, blockers, and `plan_sha256`.
+#[tauri::command]
+pub async fn diskops_preflight_plan(
+    request: DiskOpsPreflightRequest,
+    gate: tauri::State<'_, DiskTaskGate>,
+) -> Result<DiskOpsPreflightReport, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (request, gate);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 底层写盘预检"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let sealed = DiskOpPlan::seal(request.draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))?;
+        let lease = acquire_diskops_lease(
+            gate.inner(),
+            sealed.target_disk_number,
+            format!("Preflight PhysicalDrive{}", sealed.target_disk_number),
+        )?;
+        let run_dry_run = request.run_elevated_dry_run;
+        let inspect_drive = request.inspect_drive_letter;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let live = collect_local_preflight_snapshot(sealed.target_disk_number, &sealed);
+            let helper_res = resolve_diskops_helper_path(None);
+            let shrink_report = inspect_drive.as_deref().and_then(|drv| {
+                let trimmed = drv.trim();
+                (!trimmed.is_empty()).then(|| {
+                    crate::disk_smart::shrink_inspector::inspect_volume_shrink_blockers_sync(trimmed)
+                })
+            }).and_then(Result::ok);
+
+            let mut report = evaluate_local_preflight(
+                &sealed,
+                live.as_ref(),
+                helper_res.as_deref().map_err(String::as_str),
+                shrink_report.as_ref(),
+            );
+
+            if run_dry_run && helper_res.is_ok() {
+                let dry_op_id = format!("dry-{}", sealed.op_id)
+                    .chars()
+                    .take(MAX_OP_ID_LEN)
+                    .collect::<String>();
+                let dry_draft = DiskOpPlanDraft {
+                    op_id: dry_op_id,
+                    target_disk_number: sealed.target_disk_number,
+                    expected_fingerprint: sealed.expected_fingerprint.clone(),
+                    operation: DiskOpKind::VerifyPlanDryRun,
+                    backup_path: None,
+                    expected_snapshot_sha256: None,
+                    rollback_scope: RollbackScope::WholeDiskTableChange,
+                    require_virtual_disk_only: sealed.require_virtual_disk_only,
+                };
+                if let Ok(dry_plan) = DiskOpPlan::seal(dry_draft) {
+                    report.elevated_dry_run_executed = true;
+                    match execute_sealed_plan_streaming_with_lease(&lease, &dry_plan, None, |_| {}) {
+                        Ok(receipt) => {
+                            apply_elevated_dry_run_receipt(&mut report, receipt);
+                        }
+                        Err(err) => {
+                            report.blockers.push(DiskOpsPreflightIssue {
+                                code: "DRY_RUN_FAILED".to_string(),
+                                title: "提权只读 DryRun 执行失败".to_string(),
+                                detail: err,
+                                blocking: true,
+                            });
+                            report.can_proceed = report.blockers.is_empty();
+                        }
+                    }
+                }
+            }
+            drop(lease);
+            Ok(report)
+        })
+        .await
+        .map_err(|e| format!("写盘预检任务异常终止：{e}"))?
+    }
+}
+
+/// Executes a user-confirmed sealed DiskOps plan under `DiskTaskGate`, streaming
+/// `diskops://progress` events and returning the verified terminal `DiskOpReceipt`.
+#[tauri::command]
+pub async fn diskops_execute_plan_streaming(
+    request: DiskOpsExecuteRequest,
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, DiskTaskGate>,
+) -> Result<DiskOpReceipt, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (request, app, gate);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 底层写盘执行"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let request_id = validate_request_id(&request.request_id)?;
+        let sealed = DiskOpPlan::seal(request.draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))?;
+        let expected_hash = request.expected_plan_sha256.trim().to_ascii_lowercase();
+        if !constant_time_eq(sealed.plan_sha256.as_bytes(), expected_hash.as_bytes()) {
+            return Err("PLAN_HASH_MISMATCH: 计划参数与预检确认的 planSha256 不一致，请重新预检".to_string());
+        }
+        if request.confirmed_disk_number != sealed.target_disk_number {
+            return Err(format!(
+                "CONFIRMATION_MISMATCH: 二次确认磁盘号（{}）与目标磁盘（{}）不一致",
+                request.confirmed_disk_number, sealed.target_disk_number
+            ));
+        }
+        validate_plan_paths(&sealed)?;
+        let lease = acquire_diskops_lease(
+            gate.inner(),
+            sealed.target_disk_number,
+            format!("Execute PhysicalDrive{} ({})", sealed.target_disk_number, sealed.op_id),
+        )?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let res = emit_streaming_plan_with_lease(&lease, &sealed, &app, &request_id);
+            drop(lease);
+            res
+        })
+        .await
+        .map_err(|e| format!("写盘执行任务异常终止：{e}"))?
+    }
+}
+
+/// Flat-scans a safe local directory (default `<AppData>/diskops-recovery`) for
+/// `.rslim-diskbak` snapshots and `.rslim-shiftjournal` crash-resume journals.
+#[tauri::command]
+pub async fn diskops_scan_recovery_artifacts(
+    request: ScanRecoveryArtifactsRequest,
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, DiskTaskGate>,
+) -> Result<RecoveryArtifactsScanResult, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (request, app, gate);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持扫描 Windows 磁盘灾备制品"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let default_dir = default_recovery_dir(&app)?;
+        let scan_dir = match request.directory.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => validate_safe_directory_path(raw)?,
+            _ => validate_safe_directory_path(&default_dir.to_string_lossy())?,
+        };
+        let lease = gate
+            .try_acquire(
+                [key_for_diskops_global()],
+                DiskTaskKind::DiskOpsHelper,
+                "ScanRecoveryArtifacts",
+            )
+            .map_err(|conflict| format!("{ERR_DISK_TASK_GATE_BUSY}: {conflict}"))?;
+        let filter = request.target_disk_number;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut cache: std::collections::HashMap<u32, Option<LiveDiskMatchTarget>> =
+                std::collections::HashMap::new();
+            let res = scan_recovery_artifacts_in_dir(&scan_dir, &default_dir, filter, |disk| {
+                cache
+                    .entry(disk)
+                    .or_insert_with(|| resolve_live_disk_match_target(disk))
+                    .clone()
+            });
+            drop(lease);
+            res
+        })
+        .await
+        .map_err(|e| format!("扫描灾备制品任务异常终止：{e}"))?
+    }
+}
+
+/// Resumes a half-shifted partition from a verified `.rslim-shiftjournal` under `DiskTaskGate`.
+#[tauri::command]
+pub async fn diskops_resume_shift_journal(
+    request: ResumeShiftJournalRequest,
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, DiskTaskGate>,
+) -> Result<DiskOpReceipt, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (request, app, gate);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 分区平移断点续传"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let request_id = validate_request_id(&request.request_id)?;
+        if request.confirmed_disk_number != request.target_disk_number {
+            return Err("CONFIRMATION_MISMATCH: 二次确认磁盘号与目标磁盘不一致".to_string());
+        }
+        let journal_path = validate_safe_artifact_file_path(
+            &request.journal_path,
+            SHIFT_JOURNAL_EXTENSION,
+            true,
+        )?;
+        let meta = std::fs::symlink_metadata(&journal_path)
+            .map_err(|e| format!("无法访问续传日志：{e}"))?;
+        if meta.len() > MAX_SHIFT_JOURNAL_BYTES as u64 {
+            return Err("JOURNAL_TOO_LARGE: 续传日志文件超出安全上限".to_string());
+        }
+        let lease = acquire_diskops_lease(
+            gate.inner(),
+            request.target_disk_number,
+            format!("ResumeShiftJournal PhysicalDrive{}", request.target_disk_number),
+        )?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let bytes =
+                std::fs::read(&journal_path).map_err(|e| format!("读取续传日志失败：{e}"))?;
+            let plan = build_resume_draft_from_verified_journal(
+                &bytes,
+                &journal_path.to_string_lossy(),
+                request.expected_journal_sha256.as_deref(),
+                request.target_disk_number,
+                request.expected_fingerprint,
+                request.rollback_scope,
+                request.require_virtual_disk_only,
+            )?;
+            let res = emit_streaming_plan_with_lease(&lease, &plan, &app, &request_id);
+            drop(lease);
+            res
+        })
+        .await
+        .map_err(|e| format!("断点续传任务异常终止：{e}"))?
+    }
+}
+
+/// Restores a verified `.rslim-diskbak` raw-sector snapshot under `DiskTaskGate`.
+#[tauri::command]
+pub async fn diskops_restore_disk_snapshot(
+    request: RestoreDiskSnapshotRequest,
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, DiskTaskGate>,
+) -> Result<DiskOpReceipt, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (request, app, gate);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 磁盘元数据快照恢复"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let request_id = validate_request_id(&request.request_id)?;
+        if request.confirmed_disk_number != request.target_disk_number {
+            return Err("CONFIRMATION_MISMATCH: 二次确认磁盘号与目标磁盘不一致".to_string());
+        }
+        let backup_path = validate_safe_artifact_file_path(
+            &request.backup_path,
+            SNAPSHOT_EXTENSION,
+            true,
+        )?;
+        let meta = std::fs::symlink_metadata(&backup_path)
+            .map_err(|e| format!("无法访问快照文件：{e}"))?;
+        if meta.len() > MAX_SNAPSHOT_TOTAL_BYTES as u64 {
+            return Err("SNAPSHOT_TOO_LARGE: 快照文件超出安全上限".to_string());
+        }
+        let lease = acquire_diskops_lease(
+            gate.inner(),
+            request.target_disk_number,
+            format!("RestoreSnapshot PhysicalDrive{}", request.target_disk_number),
+        )?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let bytes =
+                std::fs::read(&backup_path).map_err(|e| format!("读取快照文件失败：{e}"))?;
+            let plan = build_restore_draft_from_verified_snapshot(
+                &bytes,
+                &backup_path.to_string_lossy(),
+                request.expected_snapshot_sha256.as_deref(),
+                request.target_disk_number,
+                request.expected_fingerprint,
+                request.require_virtual_disk_only,
+            )?;
+            let res = emit_streaming_plan_with_lease(&lease, &plan, &app, &request_id);
+            drop(lease);
+            res
+        })
+        .await
+        .map_err(|e| format!("快照恢复任务异常终止：{e}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk_smart::partition::{
+        AlignmentStatus, DiskAttributesInfo, MountedVolumeInfo, PartitionLayoutStatus,
+    };
+    use diskops_proto::snapshot::{build_and_encode_snapshot, SegmentKind, SnapshotBuildInput};
+    use diskops_proto::{
+        encode_shift_journal, PartitionLocator, ShiftJournalRecord, SHIFT_JOURNAL_FORMAT_VERSION,
+    };
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    fn sample_fp() -> DiskFingerprint {
+        DiskFingerprint {
+            serial_number: Some("SN-123".to_string()),
+            disk_length_bytes: 200 * 1024 * 1024,
+            partition_style: PartitionStyle::Mbr,
+            disk_id: Some("0xAABBCCDD".to_string()),
+            raw_layout_sha256: "b".repeat(64),
+        }
+    }
+
+    fn sample_layout(
+        style: PartitionTableStyle,
+        partitions: Vec<DiskPartitionEntry>,
+        volumes: Vec<MountedVolumeInfo>,
+    ) -> DiskPartitionLayout {
+        DiskPartitionLayout {
+            status: PartitionLayoutStatus::Available,
+            table_style: style,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            alignment_unit_bytes: 4096,
+            status_note: None,
+            partitions,
+            volumes,
+            is_hybrid_mbr: false,
+            is_ldm_dynamic: false,
+            has_spanned_volume: false,
+            disk_attributes: DiskAttributesInfo::default(),
+            hardware_fingerprint: None,
+        }
+    }
+
+    fn sample_part(
+        num: u32,
+        start: u64,
+        len: u64,
+        type_label: &str,
+        drive: Option<&str>,
+        mbr_type: Option<u8>,
+        bl: BitLockerStatus,
+    ) -> DiskPartitionEntry {
+        DiskPartitionEntry {
+            partition_number: num,
+            starting_offset: start,
+            size_bytes: len,
+            type_label: type_label.to_string(),
+            drive_letter: drive.map(ToString::to_string),
+            volume_label: None,
+            filesystem: Some("NTFS".to_string()),
+            alignment_status: AlignmentStatus::Aligned,
+            alignment_unit_bytes: 4096,
+            dirty_bit: DirtyBitStatus::Clean,
+            dirty_note: None,
+            chkdsk_command: None,
+            volume_guid: None,
+            mount_points: Vec::new(),
+            is_spanned: false,
+            bitlocker_status: bl,
+            is_ldm_dynamic: false,
+            mbr_type,
+            mbr_boot_indicator: drive == Some("C:"),
+        }
+    }
+
+    #[test]
+    fn request_id_validation_and_dto_serialization_round_trip() {
+        assert!(validate_request_id("req-2026_01").is_ok());
+        assert!(validate_request_id("").is_err());
+        assert!(validate_request_id("bad id with spaces").is_err());
+        assert!(validate_request_id(&"a".repeat(MAX_OP_ID_LEN + 1)).is_err());
+
+        let evt = make_progress_event(
+            "req-1",
+            DiskOpProgress {
+                op_id: "op-1".to_string(),
+                stage: "shifting".to_string(),
+                percent: 150.0,
+                processed_bytes: 4096,
+                total_bytes: 8192,
+                moved_clusters: 1,
+                message: "moving".to_string(),
+                heartbeat_seq: 7,
+                is_heartbeat_only: false,
+            },
+        );
+        assert_eq!(evt.percent, 100.0);
+        let json = serde_json::to_string(&evt).expect("serialize event");
+        assert!(json.contains("\"requestId\":\"req-1\""));
+        assert!(json.contains("\"heartbeatSeq\":7"));
+        assert!(json.contains("\"isHeartbeatOnly\":false"));
+    }
+
+    #[test]
+    fn preflight_blocks_system_disk_mbr2gpt_and_points_to_official_tool() {
+        let draft = DiskOpPlanDraft {
+            op_id: "convert-sys-01".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: sample_fp(),
+            operation: DiskOpKind::ConvertMbrToGpt {
+                backup_path: r"E:\bak\disk0.rslim-diskbak".to_string(),
+            },
+            backup_path: Some(r"E:\bak\disk0.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::WholeDiskTableChange,
+            require_virtual_disk_only: false,
+        };
+        let plan = DiskOpPlan::seal(draft).expect("seal");
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 0,
+            disk_model: "System SSD".to_string(),
+            disk_length_bytes: 200 * 1024 * 1024,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Mbr,
+                vec![sample_part(
+                    1,
+                    1024 * 1024,
+                    100 * 1024 * 1024,
+                    "Basic Data",
+                    Some("C:"),
+                    Some(0x07),
+                    BitLockerStatus::NotEncrypted,
+                )],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(sample_fp()),
+            backup_physical_disks: Some(vec![1]),
+        };
+
+        let report = evaluate_local_preflight(&plan, Some(&snap), Ok(Path::new("helper.exe")), None);
+        assert!(report.is_system_disk);
+        assert!(report.recommend_official_mbr2gpt);
+        assert!(!report.can_proceed);
+        assert!(!report.official_mbr2gpt_guidance.is_empty());
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "SYSTEM_DISK_USE_MBR2GPT"));
+    }
+
+    #[test]
+    fn preflight_detects_omitted_sandwiched_winre_and_unlocked_bitlocker() {
+        let draft = DiskOpPlanDraft {
+            op_id: "reclaim-01".to_string(),
+            target_disk_number: 2,
+            expected_fingerprint: sample_fp(),
+            operation: DiskOpKind::ReclaimRightPartitionToLeft {
+                left_partition: PartitionLocator {
+                    partition_number: 1,
+                    expected_starting_offset: 1024 * 1024,
+                    expected_partition_length: 40 * 1024 * 1024,
+                },
+                right_partition: PartitionLocator {
+                    partition_number: 3,
+                    expected_starting_offset: 60 * 1024 * 1024,
+                    expected_partition_length: 80 * 1024 * 1024,
+                },
+                transfer_bytes: 16 * 1024 * 1024,
+                sandwiched_winre_partition: None,
+                backup_path: r"E:\bak\d2.rslim-diskbak".to_string(),
+                journal_path: r"E:\bak\d2.rslim-shiftjournal".to_string(),
+                winre_journal_path: None,
+            },
+            backup_path: Some(r"E:\bak\d2.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NonSystemPartitionShift,
+            require_virtual_disk_only: true,
+        };
+        let plan = DiskOpPlan::seal(draft).expect("seal");
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 2,
+            disk_model: "Virtual Disk".to_string(),
+            disk_length_bytes: 200 * 1024 * 1024,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Mbr,
+                vec![
+                    sample_part(
+                        1,
+                        1024 * 1024,
+                        40 * 1024 * 1024,
+                        "Basic Data",
+                        Some("F:"),
+                        Some(0x07),
+                        BitLockerStatus::Unlocked,
+                    ),
+                    sample_part(
+                        2,
+                        42 * 1024 * 1024,
+                        10 * 1024 * 1024,
+                        "Windows Recovery Environment",
+                        None,
+                        Some(0x27),
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                    sample_part(
+                        3,
+                        60 * 1024 * 1024,
+                        80 * 1024 * 1024,
+                        "Basic Data",
+                        Some("G:"),
+                        Some(0x07),
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                ],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(sample_fp()),
+            backup_physical_disks: Some(vec![1]),
+        };
+
+        let report = evaluate_local_preflight(&plan, Some(&snap), Ok(Path::new("helper.exe")), None);
+        assert!(!report.can_proceed);
+        assert!(report.winre.sandwiched);
+        assert_eq!(report.bitlocker_status, HelperBitLockerStatus::EncryptedOrUnlocked);
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "SANDWICHED_WINRE_OMITTED"));
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "BITLOCKER_ENCRYPTED"));
+    }
+
+    #[test]
+    fn resume_and_restore_builders_reject_completed_or_mismatched_artifacts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let fp = DiskFingerprint {
+            serial_number: Some("VHD-9".to_string()),
+            disk_length_bytes: 128 * 1024 * 1024,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            raw_layout_sha256: "c".repeat(64),
+        };
+        let (snap_bytes, snap) = build_and_encode_snapshot(SnapshotBuildInput {
+            created_at_unix_ms: 100,
+            op_id: "s1".to_string(),
+            target_disk_number: 4,
+            disk_length_bytes: 128 * 1024 * 1024,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            partition_style: PartitionStyle::Gpt,
+            fingerprint: fp.clone(),
+            is_virtual_disk: true,
+            partition_offsets: vec![1024 * 1024],
+            raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
+        })
+        .expect("snap");
+        let snap_path = tmp.path().join("s1.rslim-diskbak");
+        std::fs::write(&snap_path, &snap_bytes).expect("write snap");
+
+        let ok_restore = build_restore_draft_from_verified_snapshot(
+            &snap_bytes,
+            &snap_path.to_string_lossy(),
+            Some(&snap.file_sha256),
+            4,
+            fp.clone(),
+            true,
+        );
+        assert!(ok_restore.is_ok());
+
+        let bad_disk = build_restore_draft_from_verified_snapshot(
+            &snap_bytes,
+            &snap_path.to_string_lossy(),
+            Some(&snap.file_sha256),
+            9,
+            fp.clone(),
+            true,
+        );
+        assert!(bad_disk.unwrap_err().contains("TARGET_DISK_MISMATCH"));
+
+        let rec = ShiftJournalRecord {
+            format_version: SHIFT_JOURNAL_FORMAT_VERSION,
+            created_at_unix_ms: 10,
+            updated_at_unix_ms: 20,
+            op_id: "sh1".to_string(),
+            target_disk_number: 4,
+            serial_number: Some("VHD-9".to_string()),
+            disk_length_bytes: 128 * 1024 * 1024,
+            logical_sector_size: 512,
+            partition_style: PartitionStyle::Gpt,
+            partition_number: 2,
+            old_starting_offset: 16 * 1024 * 1024,
+            new_starting_offset: 20 * 1024 * 1024,
+            partition_length: 8 * 1024 * 1024,
+            shift_distance_bytes: 4 * 1024 * 1024,
+            chunk_size_bytes: 4 * 1024 * 1024,
+            phase: ShiftJournalPhase::Completed,
+            backup_path: snap_path.to_string_lossy().to_string(),
+            snapshot_sha256: snap.file_sha256.clone(),
+            original_volume_guid_path: None,
+            original_drive_letter: None,
+            original_mount_points: Vec::new(),
+            was_winre_partition: false,
+            winre_disabled_by_us: false,
+        };
+        let (j_bytes, j_hash) = encode_shift_journal(&rec).expect("encode");
+        let done_err = build_resume_draft_from_verified_journal(
+            &j_bytes,
+            &tmp.path().join("sh1.rslim-shiftjournal").to_string_lossy(),
+            Some(&j_hash),
+            4,
+            fp,
+            RollbackScope::NonSystemPartitionShift,
+            true,
+        )
+        .unwrap_err();
+        assert!(done_err.contains("JOURNAL_ALREADY_COMPLETED"));
+    }
+
+    #[test]
+    fn preflight_and_seal_accept_4gib_gpt_last_partition_at_last_usable_lba() {
+        const DISK_4GIB: u64 = 4_294_967_296;
+        const LAST_USABLE_END: u64 = DISK_4GIB - 16_896;
+        const MSR_START: u64 = 17_408;
+        const MSR_LEN: u64 = 16_759_808;
+        const E_START: u64 = 16 * 1024 * 1024;
+        const E_LEN: u64 = 1_536 * 1024 * 1024;
+        const F_START: u64 = E_START + E_LEN;
+        const F_LEN: u64 = LAST_USABLE_END - F_START;
+        const MIB: u64 = 1024 * 1024;
+
+        let fp = DiskFingerprint {
+            serial_number: Some("VHDX-4G-TEST".to_string()),
+            disk_length_bytes: DISK_4GIB,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("aabbccdd-1122-3344-5566-778899aabbcc".to_string()),
+            raw_layout_sha256: "d".repeat(64),
+        };
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 3,
+            disk_model: "Msft Virtual Disk".to_string(),
+            disk_length_bytes: DISK_4GIB,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Gpt,
+                vec![
+                    sample_part(
+                        1,
+                        MSR_START,
+                        MSR_LEN,
+                        "MSR",
+                        None,
+                        None,
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                    sample_part(
+                        2,
+                        E_START,
+                        E_LEN,
+                        "Basic Data",
+                        Some("E:"),
+                        None,
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                    sample_part(
+                        3,
+                        F_START,
+                        F_LEN,
+                        "Basic Data",
+                        Some("F:"),
+                        None,
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                ],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp.clone()),
+            backup_physical_disks: Some(vec![1]),
+        };
+
+        for delta in [1024 * MIB, 512 * MIB, MIB] {
+            let draft = DiskOpPlanDraft {
+                op_id: format!("shrink-4g-{delta}"),
+                target_disk_number: 3,
+                expected_fingerprint: fp.clone(),
+                operation: DiskOpKind::OnlineShrinkPartition {
+                    partition_number: 3,
+                    expected_starting_offset: F_START,
+                    expected_partition_length: F_LEN,
+                    target_partition_length: F_LEN - delta,
+                    max_move_clusters_budget: None,
+                    allow_legacy_layout_fallback: false,
+                },
+                backup_path: Some(r"D:\bak\vhdx3.rslim-diskbak".to_string()),
+                expected_snapshot_sha256: None,
+                rollback_scope: RollbackScope::OnlinePartitionResize,
+                require_virtual_disk_only: true,
+            };
+            let plan = DiskOpPlan::seal(draft).expect("4GiB last partition must seal cleanly");
+            let report =
+                evaluate_local_preflight(&plan, Some(&snap), Ok(Path::new("helper.exe")), None);
+            assert!(
+                report.can_proceed,
+                "preflight must pass for shrink delta={delta}; blockers={:?}",
+                report.blockers
+            );
+        }
+    }
+
+    #[test]
+    fn elevated_dry_run_prunes_bitlocker_unknown_warning_when_resolved_and_keeps_others() {
+        let fp = sample_fp();
+        let draft = DiskOpPlanDraft {
+            op_id: "shrink-bl-prune".to_string(),
+            target_disk_number: 2,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::OnlineShrinkPartition {
+                partition_number: 1,
+                expected_starting_offset: 1024 * 1024,
+                expected_partition_length: 100 * 1024 * 1024,
+                target_partition_length: 80 * 1024 * 1024,
+                max_move_clusters_budget: None,
+                allow_legacy_layout_fallback: false,
+            },
+            backup_path: Some(r"E:\bak\d2.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::OnlinePartitionResize,
+            require_virtual_disk_only: true,
+        };
+        let plan = DiskOpPlan::seal(draft).expect("seal");
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 2,
+            disk_model: "Virtual Disk".to_string(),
+            disk_length_bytes: fp.disk_length_bytes,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Mbr,
+                vec![sample_part(
+                    1,
+                    1024 * 1024,
+                    100 * 1024 * 1024,
+                    "Basic Data",
+                    Some("F:"),
+                    Some(0x07),
+                    BitLockerStatus::Unknown,
+                )],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp),
+            backup_physical_disks: Some(vec![1]),
+        };
+
+        // Case 1: No elevated DryRun yet -> BITLOCKER_UNKNOWN + HELPER_NOT_FOUND are both kept.
+        let mut report = evaluate_local_preflight(&plan, Some(&snap), Err("missing"), None);
+        assert_eq!(report.bitlocker_status, HelperBitLockerStatus::Unknown);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_CODE_BITLOCKER_UNKNOWN));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.code == "HELPER_NOT_FOUND"));
+
+        let make_receipt = |status: HelperBitLockerStatus| DiskOpReceipt {
+            plan_version: diskops_proto::PLAN_VERSION,
+            op_id: "dry-shrink-bl-prune".to_string(),
+            plan_sha256: plan.plan_sha256.clone(),
+            ok: true,
+            stage: "completed".to_string(),
+            error_code: None,
+            message: "ok".to_string(),
+            warnings: Vec::new(),
+            bitlocker_status: status,
+            snapshot_sha256: None,
+            snapshot_matches_live_layout: None,
+            restored_segment_count: None,
+            verified_virtual_disk: Some(true),
+            diagnostics: None,
+            resize_result: None,
+            shift_result: None,
+            convert_result: None,
+        };
+
+        // Case 2: DryRun still reports Unknown -> warning remains.
+        apply_elevated_dry_run_receipt(&mut report, make_receipt(HelperBitLockerStatus::Unknown));
+        assert!(report.elevated_dry_run_executed);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.code == WARN_CODE_BITLOCKER_UNKNOWN));
+
+        // Case 3: DryRun confirms NotEncrypted -> stale BITLOCKER_UNKNOWN removed, other warnings kept.
+        apply_elevated_dry_run_receipt(
+            &mut report,
+            make_receipt(HelperBitLockerStatus::NotEncrypted),
+        );
+        assert_eq!(report.bitlocker_status, HelperBitLockerStatus::NotEncrypted);
+        assert!(report
+            .warnings
+            .iter()
+            .all(|w| w.code != WARN_CODE_BITLOCKER_UNKNOWN));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.code == "HELPER_NOT_FOUND"));
+        assert!(report.can_proceed);
+    }
+}

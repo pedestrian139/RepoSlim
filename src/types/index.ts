@@ -7,3 +7,4 @@ export type {
   Ecosystem,
   TargetMatch,
 } from './cleaner';
+export * from './diskOps';

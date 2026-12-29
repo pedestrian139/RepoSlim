@@ -71,6 +71,23 @@ export type AlignmentStatus = 'aligned' | 'misaligned' | 'unknown';
 
 export type DirtyBitStatus = 'clean' | 'dirty' | 'unknown';
 
+export type BitLockerStatus = 'not_encrypted' | 'unlocked' | 'locked' | 'unknown';
+
+export interface DiskAttributesInfo {
+  isReadOnly?: boolean;
+  isOffline?: boolean;
+  isStorageSpaces?: boolean;
+  rawAttributes?: number | null;
+}
+
+export interface DiskHardwareFingerprint {
+  serialNumber: string | null;
+  diskLengthBytes: number;
+  partitionStyle: PartitionTableStyle;
+  diskId: string | null;
+  rawLayoutSha256: string;
+}
+
 export interface MountedVolumeInfo {
   driveLetter: string;
   volumeLabel: string | null;
@@ -93,6 +110,13 @@ export interface DiskPartitionEntry {
   dirtyBit: DirtyBitStatus;
   dirtyNote: string | null;
   chkdskCommand: string | null;
+  volumeGuid?: string | null;
+  mountPoints?: string[];
+  isSpanned?: boolean;
+  bitlockerStatus?: BitLockerStatus;
+  isLdmDynamic?: boolean;
+  mbrType?: number | null;
+  mbrBootIndicator?: boolean;
 }
 
 export interface DiskPartitionLayout {
@@ -104,6 +128,11 @@ export interface DiskPartitionLayout {
   statusNote: string | null;
   partitions: DiskPartitionEntry[];
   volumes: MountedVolumeInfo[];
+  isHybridMbr?: boolean;
+  isLdmDynamic?: boolean;
+  hasSpannedVolume?: boolean;
+  diskAttributes?: DiskAttributesInfo;
+  hardwareFingerprint?: DiskHardwareFingerprint | null;
 }
 
 export interface DiskPartitionSignals {

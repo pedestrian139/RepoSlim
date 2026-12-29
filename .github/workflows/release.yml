@@ -86,7 +86,16 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Stage, sign, and upload RepoSlim.exe
+      - name: Build isolated reposlim-diskops.exe helper
+        shell: pwsh
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --bin reposlim-diskops
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to build reposlim-diskops.exe"
+            exit $LASTEXITCODE
+          }
+
+      - name: Stage, sign, and upload RepoSlim.exe and reposlim-diskops.exe
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -98,21 +107,28 @@ jobs:
           $bin = Get-Item -LiteralPath "src-tauri\target\release\reposlim.exe" -ErrorAction SilentlyContinue
           if (-not $bin) {
             $bin = Get-ChildItem "src-tauri\target\release\*.exe" |
-              Where-Object { $_.Name -notlike "*setup*" } |
+              Where-Object { $_.Name -notlike "*setup*" -and $_.Name -ne "reposlim-diskops.exe" } |
               Select-Object -First 1
           }
           if (-not $bin) {
             Write-Error "Portable .exe not found in src-tauri\target\release"
             exit 1
           }
+          $helperBin = Get-Item -LiteralPath "src-tauri\target\release\reposlim-diskops.exe" -ErrorAction SilentlyContinue
+          if (-not $helperBin) {
+            Write-Error "reposlim-diskops.exe not found in src-tauri\target\release"
+            exit 1
+          }
           $stageDir = Join-Path $env:RUNNER_TEMP "reposlim-win-release"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           $portable = Join-Path $stageDir "RepoSlim.exe"
+          $stagedHelper = Join-Path $stageDir "reposlim-diskops.exe"
           $sigPath = "$portable.sig"
           if (Test-Path -LiteralPath $sigPath) {
             Remove-Item -LiteralPath $sigPath -Force
           }
           Copy-Item -LiteralPath $bin.FullName -Destination $portable -Force
+          Copy-Item -LiteralPath $helperBin.FullName -Destination $stagedHelper -Force
 
           $appVersion = $env:TAG -replace '^v', ''
           npx tauri signer sign --app-version $appVersion "$portable"
@@ -124,9 +140,9 @@ jobs:
             Write-Error "Missing signature file after signing: $sigPath"
             exit 1
           }
-          gh release upload "$env:TAG" "$portable" "$sigPath" --clobber
+          gh release upload "$env:TAG" "$portable" "$sigPath" "$stagedHelper" --clobber
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to upload RepoSlim.exe and RepoSlim.exe.sig"
+            Write-Error "Failed to upload RepoSlim.exe, RepoSlim.exe.sig, and reposlim-diskops.exe"
             exit $LASTEXITCODE
           }
 

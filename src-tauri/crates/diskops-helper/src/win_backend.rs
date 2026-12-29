@@ -1,0 +1,3393 @@
+//! Windows-only Win32 implementation for `reposlim-diskops.exe`.
+//!
+//! Security & crash-safety invariants:
+//! - Strictly `#[cfg(windows)]` isolated.
+//! - ZERO calls to `IOCTL_DISK_SET_DISK_ATTRIBUTES` / `DISK_ATTRIBUTE_OFFLINE` (Stage 0 proved
+//!   Win11 `0x0000000A` BSOD on offline-disk write). Only read-only `IOCTL_DISK_GET_DISK_ATTRIBUTES`
+//!   is used to detect read-only / already-offline disks.
+//! - Layer 2 BitLocker status queries official WMI `Win32_EncryptableVolume` via type-safe
+//!   `windows` crate COM bindings (`RPC_C_AUTHN_LEVEL_PKT_PRIVACY` on both `IWbemServices` and
+//!   `IEnumWbemClassObject`), with ZERO undocumented DLL FFI or raw vtable offsets.
+//! - Overlapped Named Pipe client enforces 30s handshake/IO timeout, `GetNamedPipeServerProcessId`
+//!   match, `CancelIoEx` + blocking `GetOverlappedResult` IRP drain, and strictly One-Shot exit.
+
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{c_void, OsString};
+use std::io::{self, Read, Write};
+use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetLastError, BOOL, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BusTypeFileBackedVirtual, BusTypeSpaces, BusTypeVirtual, CreateFileW, DeleteVolumeMountPointW,
+    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetDriveTypeW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    GetVolumePathNamesForVolumeNameW, ReadFile, SetFilePointerEx, SetVolumeMountPointW, WriteFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageAccessAlignmentProperty, StorageDeviceProperty, DISK_EXTENT,
+    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_EXTEND_VOLUME,
+    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_GET_VOLUME_BITMAP,
+    FSCTL_LOCK_VOLUME, FSCTL_LOOKUP_STREAM_FROM_CLUSTER, FSCTL_MOVE_FILE, FSCTL_SHRINK_VOLUME,
+    FSCTL_UNLOCK_VOLUME, GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_GROW_PARTITION,
+    IOCTL_DISK_SET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_QUERY_PROPERTY,
+    NTFS_VOLUME_DATA_BUFFER, PARTITION_INFORMATION_EX, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT,
+    RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Rpc::{RPC_C_AUTHZ_NONE, RPC_C_AUTHN_WINNT};
+use windows::Win32::System::Variant::{
+    VariantClear, VARIANT, VT_BSTR, VT_EMPTY, VT_I2, VT_I4, VT_INT, VT_NULL, VT_UI1, VT_UI2,
+    VT_UI4, VT_UINT,
+};
+use windows::Win32::System::Wmi::{
+    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_NO_ERROR,
+};
+use windows_core::{w, BSTR, PCWSTR};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, ResetEvent, WaitForSingleObject,
+};
+
+use diskops_proto::{
+    crc32_ieee, is_valid_diskops_pipe_name, is_valid_session_nonce, run_helper_streaming,
+    sanitize_sector_size, sha256_hex, BitLockerVolumeDiag, DiskFingerprint, DiskOpPlan,
+    DiskOpReceipt, HelperBitLockerStatus, PartitionStyle, ProgressReporter, RollbackPathContext,
+    IPC_HANDSHAKE_TIMEOUT_MS, PLAN_VERSION,
+};
+
+use crate::block_device::{
+    bitlocker_probe_label, classify_wmi_volume_record, normalize_volume_device_id,
+    BitLockerProbeStatus, BlockDevice, LiveDiskInspection, LivePartitionInfo, LiveVolumeInfo,
+    LockedVolumesToken, RollbackPathResolver, VolumeLocker, WmiEncryptableVolumeRecord,
+};
+use crate::resize_ops::{
+    parse_lookup_stream_output, BackendIoError, BitmapWindow, FileClusterExtent,
+    NtfsVolumeGeometry, OnlineVolumeHandle, StreamClusterMatch, VolumeResizeBackend,
+    MAX_LCN_LOOKUP_BATCH, MAX_LOOKUP_OUTPUT_BYTES,
+};
+use crate::shift_ops::{
+    parse_reagentc_info_output, PartitionShiftBackend, PartitionTableUpdateOutcome,
+    WinReController,
+};
+use crate::snapshot_ops::{execute_plan_streaming_full, path_contains_symlink_or_reparse};
+
+const DISK_ATTR_OFFLINE_BIT: u64 = 0x0000_0000_0000_0001;
+const DISK_ATTR_READ_ONLY_BIT: u64 = 0x0000_0000_0000_0002;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const DRIVE_REMOTE: u32 = 4;
+const MAX_VOLUME_DISK_EXTENTS: usize = 64;
+const MAX_DRIVE_LAYOUT_PARTITIONS: usize = 256;
+const MAX_MOUNT_PATH_CHARS: usize = 32_768;
+const WMI_NEXT_TIMEOUT_MS: i32 = 15_000;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetNamedPipeServerProcessId(pipe: HANDLE, server_process_id: *mut u32) -> BOOL;
+    fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> BOOL;
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_buf_to_opt_string(buf: &[u16]) -> Option<String> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn parse_multi_sz_wide(buf: &[u16]) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < buf.len() {
+        let Some(rel_nul) = buf[cursor..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        if rel_nul == 0 {
+            break;
+        }
+        let item = String::from_utf16_lossy(&buf[cursor..cursor + rel_nul])
+            .trim()
+            .to_string();
+        if !item.is_empty() {
+            results.push(item);
+        }
+        cursor = cursor.saturating_add(rel_nul).saturating_add(1);
+    }
+    results
+}
+
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Exclusively owns a Win32 kernel handle.
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    fn from_raw(raw: HANDLE) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Exclusively owned valid kernel handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedVolumeFindHandle(HANDLE);
+
+impl Drop for OwnedVolumeFindHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: Exclusively owned FindFirstVolumeW search handle.
+            unsafe {
+                FindVolumeClose(self.0);
+            }
+        }
+    }
+}
+
+/// Sector-aligned heap buffer for direct physical disk ReadFile/WriteFile I/O.
+struct AlignedSectorBuf {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+impl AlignedSectorBuf {
+    fn new(len: usize, align: usize) -> Result<Self, String> {
+        if len == 0 || !align.is_power_of_two() {
+            return Err("非法扇区对齐缓冲区参数".to_string());
+        }
+        let layout = Layout::from_size_align(len, align)
+            .map_err(|e| format!("构造对齐内存布局失败：{e}"))?;
+        // SAFETY: layout has non-zero size and power-of-two alignment.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err("分配扇区对齐缓冲区失败（内存不足）".to_string());
+        }
+        Ok(Self { ptr, layout })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is valid for layout.size() initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is exclusively owned and valid for layout.size() bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedSectorBuf {
+    fn drop(&mut self) {
+        // SAFETY: ptr was allocated by alloc_zeroed with the exact same layout.
+        unsafe {
+            dealloc(self.ptr, self.layout);
+        }
+    }
+}
+
+// ============================================================================
+// Layer 2 BitLocker Query via Official WMI `Win32_EncryptableVolume`
+// ============================================================================
+
+const WMI_BITLOCKER_NAMESPACE: &str = r"ROOT\CIMV2\Security\MicrosoftVolumeEncryption";
+const WMI_BITLOCKER_QUERY: &str =
+    "SELECT DeviceID, DriveLetter, PersistentVolumeID, ProtectionStatus, ConversionStatus, EncryptionMethod FROM Win32_EncryptableVolume";
+
+fn fmt_hresult(hr: i32) -> String {
+    format!("0x{:08X}", hr as u32)
+}
+
+/// RAII COM apartment guard: invokes `CoUninitialize` strictly when `CoInitializeEx` succeeded.
+struct ComApartmentGuard {
+    should_uninit: bool,
+}
+
+impl ComApartmentGuard {
+    fn init_mta() -> Result<Self, (i32, String)> {
+        // SAFETY: standard COM MTA initialization on current thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self { should_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Existing apartment on thread (e.g. STA/MTA) is reused; must NOT call CoUninitialize.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err((
+                hr.0,
+                format!("CoInitializeEx(COINIT_MULTITHREADED) 失败（HRESULT {}）", fmt_hresult(hr.0)),
+            ))
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: balanced with successful CoInitializeEx on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// RAII wrapper ensuring `VariantClear` releases any BSTR/COM storage inside `VARIANT`.
+#[derive(Default)]
+struct VariantGuard(VARIANT);
+
+impl Drop for VariantGuard {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is always an initialized VARIANT returned by IWbemClassObject::Get or zeroed VT_EMPTY.
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
+}
+
+fn extract_variant_u32(v: &VARIANT, field: &str) -> Result<Option<u32>, String> {
+    // SAFETY: reading `vt` discriminant and matching active union arm from a valid VARIANT.
+    unsafe {
+        let inner = &*v.Anonymous.Anonymous;
+        let vt = inner.vt;
+        if vt == VT_NULL || vt == VT_EMPTY {
+            return Ok(None);
+        }
+        if vt == VT_UI4 {
+            return Ok(Some(inner.Anonymous.ulVal));
+        }
+        if vt == VT_UINT {
+            return Ok(Some(inner.Anonymous.uintVal));
+        }
+        if vt == VT_I4 {
+            let val = inner.Anonymous.lVal;
+            return u32::try_from(val)
+                .map(Some)
+                .map_err(|_| format!("{field} 返回负 VT_I4 值: {val}"));
+        }
+        if vt == VT_INT {
+            let val = inner.Anonymous.intVal;
+            return u32::try_from(val)
+                .map(Some)
+                .map_err(|_| format!("{field} 返回负 VT_INT 值: {val}"));
+        }
+        if vt == VT_UI2 {
+            return Ok(Some(u32::from(inner.Anonymous.uiVal)));
+        }
+        if vt == VT_I2 {
+            let val = inner.Anonymous.iVal;
+            return u32::try_from(val)
+                .map(Some)
+                .map_err(|_| format!("{field} 返回负 VT_I2 值: {val}"));
+        }
+        if vt == VT_UI1 {
+            return Ok(Some(u32::from(inner.Anonymous.bVal)));
+        }
+        Err(format!("{field} 返回非预期 VARIANT 类型 vt={}", vt.0))
+    }
+}
+
+fn extract_variant_string(v: &VARIANT, field: &str) -> Result<Option<String>, String> {
+    // SAFETY: reading `vt` discriminant and `bstrVal` strictly when `vt == VT_BSTR`.
+    unsafe {
+        let inner = &*v.Anonymous.Anonymous;
+        let vt = inner.vt;
+        if vt == VT_NULL || vt == VT_EMPTY {
+            return Ok(None);
+        }
+        if vt == VT_BSTR {
+            return Ok(Some(inner.Anonymous.bstrVal.to_string()));
+        }
+        Err(format!("{field} 返回非字符串 VARIANT 类型 vt={}", vt.0))
+    }
+}
+
+fn read_wmi_u32(
+    obj: &IWbemClassObject,
+    name: PCWSTR,
+    field: &str,
+) -> Result<Option<u32>, String> {
+    let mut vg = VariantGuard::default();
+    // SAFETY: valid IWbemClassObject and writable initialized VARIANT.
+    unsafe { obj.Get(name, 0, &mut vg.0, None, None) }
+        .map_err(|e| format!("IWbemClassObject::Get({field}) 失败（HRESULT {}）", fmt_hresult(e.code().0)))?;
+    extract_variant_u32(&vg.0, field)
+}
+
+fn read_wmi_string(
+    obj: &IWbemClassObject,
+    name: PCWSTR,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let mut vg = VariantGuard::default();
+    // SAFETY: valid IWbemClassObject and writable initialized VARIANT.
+    unsafe { obj.Get(name, 0, &mut vg.0, None, None) }
+        .map_err(|e| format!("IWbemClassObject::Get({field}) 失败（HRESULT {}）", fmt_hresult(e.code().0)))?;
+    extract_variant_string(&vg.0, field)
+}
+
+struct WmiBitLockerSnapshot {
+    wmi_available: bool,
+    wmi_connect_hr: Option<String>,
+    wmi_query_hr: Option<String>,
+    wmi_error: Option<String>,
+    wmi_total_volumes: u32,
+    by_device_id: HashMap<String, WmiEncryptableVolumeRecord>,
+}
+
+impl WmiBitLockerSnapshot {
+    fn failed(
+        wmi_connect_hr: Option<String>,
+        wmi_query_hr: Option<String>,
+        wmi_error: String,
+    ) -> Self {
+        Self {
+            wmi_available: false,
+            wmi_connect_hr,
+            wmi_query_hr,
+            wmi_error: Some(wmi_error),
+            wmi_total_volumes: 0,
+            by_device_id: HashMap::new(),
+        }
+    }
+
+    fn classify_volume(
+        &self,
+        vol_guid_path: &str,
+        mount_points: &[String],
+    ) -> (BitLockerProbeStatus, BitLockerVolumeDiag) {
+        let norm_id = normalize_volume_device_id(vol_guid_path);
+        if !self.wmi_available {
+            return (
+                BitLockerProbeStatus::Unknown,
+                BitLockerVolumeDiag {
+                    device_id: norm_id,
+                    drive_letter: None,
+                    mount_points: mount_points.to_vec(),
+                    wmi_listed: false,
+                    protection_status: None,
+                    conversion_status: None,
+                    encryption_method: None,
+                    persistent_volume_id_present: false,
+                    detail: self.wmi_error.clone(),
+                    classified_status: bitlocker_probe_label(BitLockerProbeStatus::Unknown),
+                },
+            );
+        }
+
+        if let Some(rec) = self.by_device_id.get(&norm_id) {
+            let (status, detail) = classify_wmi_volume_record(rec);
+            let persistent_present = rec
+                .persistent_volume_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            return (
+                status,
+                BitLockerVolumeDiag {
+                    device_id: norm_id,
+                    drive_letter: rec.drive_letter.clone(),
+                    mount_points: mount_points.to_vec(),
+                    wmi_listed: true,
+                    protection_status: rec.protection_status,
+                    conversion_status: rec.conversion_status,
+                    encryption_method: rec.encryption_method,
+                    persistent_volume_id_present: persistent_present,
+                    detail,
+                    classified_status: bitlocker_probe_label(status),
+                },
+            );
+        }
+
+        (
+            BitLockerProbeStatus::UnlistedInWmi,
+            BitLockerVolumeDiag {
+                device_id: norm_id,
+                drive_letter: None,
+                mount_points: mount_points.to_vec(),
+                wmi_listed: false,
+                protection_status: None,
+                conversion_status: None,
+                encryption_method: None,
+                persistent_volume_id_present: false,
+                detail: Some("未出现在 Win32_EncryptableVolume 列表中，需由 Layer 1 原始首扇区校验确认".to_string()),
+                classified_status: bitlocker_probe_label(BitLockerProbeStatus::UnlistedInWmi),
+            },
+        )
+    }
+}
+
+struct WmiBitLockerClient;
+
+impl WmiBitLockerClient {
+    /// Connects once to `ROOT\CIMV2\Security\MicrosoftVolumeEncryption` with `PktPrivacy`
+    /// proxy blankets on both `IWbemServices` and `IEnumWbemClassObject`, caching all instances.
+    fn query_all_volumes() -> WmiBitLockerSnapshot {
+        let _com = match ComApartmentGuard::init_mta() {
+            Ok(g) => g,
+            Err((hr, msg)) => {
+                return WmiBitLockerSnapshot::failed(Some(fmt_hresult(hr)), None, msg);
+            }
+        };
+
+        // Best-effort process COM security setup (RPC_E_TOO_LATE is expected if already set).
+        // SAFETY: standard CoInitializeSecurity invocation with null auth overrides.
+        let sec_res = unsafe {
+            CoInitializeSecurity(
+                None,
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        };
+        if let Err(err) = sec_res {
+            if err.code() != RPC_E_TOO_LATE {
+                let hr_hex = fmt_hresult(err.code().0);
+                return WmiBitLockerSnapshot::failed(
+                    Some(hr_hex.clone()),
+                    None,
+                    format!("CoInitializeSecurity 失败（HRESULT {hr_hex}）"),
+                );
+            }
+        }
+
+        // SAFETY: standard in-proc WbemLocator COM instantiation.
+        let locator: IWbemLocator = match unsafe {
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+        } {
+            Ok(loc) => loc,
+            Err(err) => {
+                let hr_hex = fmt_hresult(err.code().0);
+                return WmiBitLockerSnapshot::failed(
+                    Some(hr_hex.clone()),
+                    None,
+                    format!("CoCreateInstance(WbemLocator) 失败（HRESULT {hr_hex}）"),
+                );
+            }
+        };
+
+        let ns_bstr = BSTR::from(WMI_BITLOCKER_NAMESPACE);
+        let empty = BSTR::new();
+        // SAFETY: valid BSTR namespace and locator interface.
+        let services = match unsafe {
+            locator.ConnectServer(&ns_bstr, &empty, &empty, &empty, 0, &empty, None)
+        } {
+            Ok(svc) => svc,
+            Err(err) => {
+                let hr_hex = fmt_hresult(err.code().0);
+                return WmiBitLockerSnapshot::failed(
+                    Some(hr_hex.clone()),
+                    None,
+                    format!("WMI ConnectServer({WMI_BITLOCKER_NAMESPACE}) 失败（HRESULT {hr_hex}）"),
+                );
+            }
+        };
+        let connect_hr = Some("0x00000000".to_string());
+
+        // Mandatory encrypted RPC proxy blanket on IWbemServices (PktPrivacy).
+        // SAFETY: valid IWbemServices COM proxy interface.
+        if let Err(err) = unsafe {
+            CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                PCWSTR::null(),
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            )
+        } {
+            let hr_hex = fmt_hresult(err.code().0);
+            return WmiBitLockerSnapshot::failed(
+                connect_hr,
+                None,
+                format!("CoSetProxyBlanket(IWbemServices, PKT_PRIVACY) 失败（HRESULT {hr_hex}）"),
+            );
+        }
+
+        let wql = BSTR::from("WQL");
+        let query = BSTR::from(WMI_BITLOCKER_QUERY);
+        // SAFETY: valid IWbemServices proxy secured with PKT_PRIVACY.
+        let enumerator = match unsafe {
+            services.ExecQuery(
+                &wql,
+                &query,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+        } {
+            Ok(en) => en,
+            Err(err) => {
+                let hr_hex = fmt_hresult(err.code().0);
+                return WmiBitLockerSnapshot::failed(
+                    connect_hr,
+                    Some(hr_hex.clone()),
+                    format!("WMI ExecQuery(Win32_EncryptableVolume) 失败（HRESULT {hr_hex}）"),
+                );
+            }
+        };
+
+        // Mandatory encrypted RPC proxy blanket on IEnumWbemClassObject as well (COM does NOT
+        // inherit IWbemServices proxy settings onto the returned enumerator proxy).
+        // SAFETY: valid IEnumWbemClassObject COM proxy interface.
+        if let Err(err) = unsafe {
+            CoSetProxyBlanket(
+                &enumerator,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                PCWSTR::null(),
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            )
+        } {
+            let hr_hex = fmt_hresult(err.code().0);
+            return WmiBitLockerSnapshot::failed(
+                connect_hr,
+                Some(hr_hex.clone()),
+                format!(
+                    "CoSetProxyBlanket(IEnumWbemClassObject, PKT_PRIVACY) 失败（HRESULT {hr_hex}）"
+                ),
+            );
+        }
+
+        let mut by_device_id = HashMap::new();
+        loop {
+            let mut objects: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned = 0u32;
+            // SAFETY: valid secured enumerator; bounded 15s timeout avoids stalling helper.
+            let hr = unsafe { enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objects, &mut returned) };
+            // Fail-Closed on ANY status other than WBEM_S_NO_ERROR or WBEM_S_FALSE
+            // (including positive WBEM_S_TIMEDOUT = 0x00040004 where returned == 0!).
+            if hr.0 != WBEM_S_NO_ERROR.0 && hr.0 != WBEM_S_FALSE.0 {
+                let hr_hex = fmt_hresult(hr.0);
+                return WmiBitLockerSnapshot::failed(
+                    connect_hr,
+                    Some(hr_hex.clone()),
+                    format!("IEnumWbemClassObject::Next 返回异常或超时（HRESULT {hr_hex}）"),
+                );
+            }
+            if hr.0 == WBEM_S_FALSE.0 || returned == 0 {
+                break;
+            }
+            let Some(obj) = objects[0].take() else {
+                continue;
+            };
+
+            let mut parse_errors = Vec::new();
+            let device_id_raw = match read_wmi_string(&obj, w!("DeviceID"), "DeviceID") {
+                Ok(Some(s)) if !s.trim().is_empty() => s,
+                Ok(_) => {
+                    return WmiBitLockerSnapshot::failed(
+                        connect_hr,
+                        Some("0x00000000".to_string()),
+                        "Win32_EncryptableVolume 返回了空 DeviceID 记录，Fail-Closed 中止".to_string(),
+                    );
+                }
+                Err(e) => {
+                    return WmiBitLockerSnapshot::failed(
+                        connect_hr,
+                        Some("0x00000000".to_string()),
+                        e,
+                    );
+                }
+            };
+            let drive_letter = match read_wmi_string(&obj, w!("DriveLetter"), "DriveLetter") {
+                Ok(v) => v,
+                Err(e) => {
+                    parse_errors.push(e);
+                    None
+                }
+            };
+            let persistent_volume_id =
+                match read_wmi_string(&obj, w!("PersistentVolumeID"), "PersistentVolumeID") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        parse_errors.push(e);
+                        None
+                    }
+                };
+            let protection_status =
+                match read_wmi_u32(&obj, w!("ProtectionStatus"), "ProtectionStatus") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        parse_errors.push(e);
+                        None
+                    }
+                };
+            let conversion_status =
+                match read_wmi_u32(&obj, w!("ConversionStatus"), "ConversionStatus") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        parse_errors.push(e);
+                        None
+                    }
+                };
+            let encryption_method =
+                match read_wmi_u32(&obj, w!("EncryptionMethod"), "EncryptionMethod") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        parse_errors.push(e);
+                        None
+                    }
+                };
+
+            let norm_id = normalize_volume_device_id(&device_id_raw);
+            let record = WmiEncryptableVolumeRecord {
+                device_id: norm_id.clone(),
+                drive_letter,
+                protection_status,
+                conversion_status,
+                encryption_method,
+                persistent_volume_id,
+                parse_error: (!parse_errors.is_empty()).then(|| parse_errors.join("; ")),
+            };
+            by_device_id.insert(norm_id, record);
+        }
+
+        let total = u32::try_from(by_device_id.len()).unwrap_or(u32::MAX);
+        WmiBitLockerSnapshot {
+            wmi_available: true,
+            wmi_connect_hr: connect_hr,
+            wmi_query_hr: Some("0x00000000".to_string()),
+            wmi_error: None,
+            wmi_total_volumes: total,
+            by_device_id,
+        }
+    }
+}
+
+// ============================================================================
+// Physical Disk & Volume Helpers (Read-Only Metadata Queries + Online Locks)
+// ============================================================================
+
+fn open_device_raw(path: &str, desired_access: u32, flags: u32) -> Result<OwnedHandle, u32> {
+    let wide = to_wide_null(path);
+    // SAFETY: wide is NUL-terminated; CreateFileW returns INVALID_HANDLE_VALUE on failure.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    };
+    OwnedHandle::from_raw(raw).ok_or_else(|| {
+        // SAFETY: immediate call after CreateFileW failure.
+        unsafe { GetLastError() }
+    })
+}
+
+fn query_volume_disk_extents(handle: HANDLE) -> Result<Vec<(u32, u64, u64)>, u32> {
+    let header_size = offset_of!(VOLUME_DISK_EXTENTS, Extents);
+    let extent_size = size_of::<DISK_EXTENT>();
+    let mut cap = 4usize;
+
+    loop {
+        let mut buf = vec![0u8; header_size + cap * extent_size];
+        let mut returned = 0u32;
+        // SAFETY: buf matches passed length.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            let valid = (returned as usize).min(buf.len());
+            if valid < header_size {
+                return Ok(Vec::new());
+            }
+            // SAFETY: valid >= header_size >= 4.
+            let num = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let max_fit = (valid - header_size) / extent_size;
+            let count = num.min(max_fit);
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = header_size + i * extent_size;
+                // SAFETY: bounds checked by max_fit.
+                let ext =
+                    unsafe { ptr::read_unaligned(buf.as_ptr().add(off).cast::<DISK_EXTENT>()) };
+                out.push((
+                    ext.DiskNumber,
+                    u64::try_from(ext.StartingOffset).unwrap_or(0),
+                    u64::try_from(ext.ExtentLength).unwrap_or(0),
+                ));
+            }
+            return Ok(out);
+        }
+        // SAFETY: immediate call after DeviceIoControl failure.
+        let err = unsafe { GetLastError() };
+        if (err == ERROR_MORE_DATA || err == ERROR_INSUFFICIENT_BUFFER)
+            && cap < MAX_VOLUME_DISK_EXTENTS
+        {
+            cap = (cap * 2).min(MAX_VOLUME_DISK_EXTENTS);
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn query_volume_mount_points(volume_guid_root: &str) -> Vec<String> {
+    let wide_vol = to_wide_null(volume_guid_root);
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let mut returned = 0u32;
+        // SAFETY: buf holds `cap` writable u16 code units.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                wide_vol.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut returned,
+            )
+        };
+        if ok != 0 {
+            let valid = (returned as usize).min(buf.len());
+            return parse_multi_sz_wide(&buf[..valid]);
+        }
+        // SAFETY: immediate call after failure.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_MORE_DATA {
+            let next = (returned as usize).max(cap * 2);
+            if next <= MAX_MOUNT_PATH_CHARS && next > cap {
+                cap = next;
+                continue;
+            }
+        }
+        return Vec::new();
+    }
+}
+
+fn system_drive_root_upper() -> String {
+    let mut buf = [0u16; 260];
+    // SAFETY: buf holds 260 writable u16 units.
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len >= 2 {
+        let s = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+    }
+    "C:\\".to_string()
+}
+
+fn resolve_physical_disks_for_mount_root(mount_root: &str) -> Vec<u32> {
+    let mut normalized = mount_root.to_string();
+    if !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    let wide_mp = to_wide_null(&normalized);
+    let mut guid_buf = [0u16; 128];
+    // SAFETY: wide_mp is NUL-terminated; guid_buf holds 128 u16s.
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            wide_mp.as_ptr(),
+            guid_buf.as_mut_ptr(),
+            guid_buf.len() as u32,
+        )
+    };
+    let mut candidates = Vec::new();
+    if ok != 0 {
+        if let Some(g) = wide_buf_to_opt_string(&guid_buf) {
+            let dev = g.trim_end_matches('\\').to_string();
+            if !dev.is_empty() {
+                candidates.push(dev);
+            }
+        }
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let ch = (bytes[0] as char).to_ascii_uppercase();
+        candidates.push(format!(r"\\.\{ch}:"));
+    }
+
+    let mut disks = BTreeSet::new();
+    for dev in candidates {
+        if let Ok(h) = open_device_raw(&dev, 0, FILE_ATTRIBUTE_NORMAL) {
+            if let Ok(extents) = query_volume_disk_extents(h.raw()) {
+                for (disk_num, _, _) in extents {
+                    disks.insert(disk_num);
+                }
+            }
+        }
+    }
+    disks.into_iter().collect()
+}
+
+fn query_volume_filesystem(volume_guid_path: &str) -> Option<String> {
+    let wide_root = to_wide_null(volume_guid_path);
+    let mut fs_name = [0u16; 64];
+    // SAFETY: wide_root is NUL-terminated; fs_name holds 64 writable u16s.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        wide_buf_to_opt_string(&fs_name)
+    }
+}
+
+fn enumerate_volumes_on_disk(
+    target_disk_number: u32,
+    wmi_snap: &WmiBitLockerSnapshot,
+) -> Result<Vec<LiveVolumeInfo>, String> {
+    let sys_root = system_drive_root_upper();
+    let mut buf = [0u16; 260];
+    // SAFETY: buf holds 260 writable u16s.
+    let find_raw = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    let Some(_find_guard) = (!find_raw.is_null() && find_raw != INVALID_HANDLE_VALUE)
+        .then_some(OwnedVolumeFindHandle(find_raw))
+    else {
+        return Err(format!(
+            "FindFirstVolumeW 失败（Win32 错误码 {}）",
+            // SAFETY: immediate call after FindFirstVolumeW failure.
+            unsafe { GetLastError() }
+        ));
+    };
+
+    let mut volumes = Vec::new();
+    loop {
+        if let Some(vol_guid_path) = wide_buf_to_opt_string(&buf) {
+            let device_path = vol_guid_path.trim_end_matches('\\').to_string();
+            if let Ok(h) = open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
+                if let Ok(extents) = query_volume_disk_extents(h.raw()) {
+                    let extent_count = extents.len() as u32;
+                    for (disk_num, start_off, ext_len) in extents {
+                        if disk_num == target_disk_number {
+                            let mount_points = query_volume_mount_points(&vol_guid_path);
+                            let filesystem = query_volume_filesystem(&vol_guid_path);
+                            let is_system_volume = mount_points.iter().any(|mp| {
+                                let up = mp.trim().to_ascii_uppercase();
+                                up == "C:\\" || up == "C:" || up == sys_root
+                            });
+                            let (bitlocker_probe, bitlocker_diag) =
+                                wmi_snap.classify_volume(&vol_guid_path, &mount_points);
+                            volumes.push(LiveVolumeInfo {
+                                volume_guid_path: vol_guid_path.clone(),
+                                device_path: device_path.clone(),
+                                starting_offset: start_off,
+                                extent_length: ext_len,
+                                extent_count,
+                                filesystem,
+                                mount_points,
+                                is_system_volume,
+                                bitlocker_probe,
+                                bitlocker_diag: Some(bitlocker_diag),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        buf.fill(0);
+        // SAFETY: find_raw is valid until _find_guard drops.
+        let ok = unsafe { FindNextVolumeW(find_raw, buf.as_mut_ptr(), buf.len() as u32) };
+        if ok == 0 {
+            // SAFETY: immediate call after FindNextVolumeW failure.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_FILES {
+                break;
+            }
+            return Err(format!("FindNextVolumeW 失败（Win32 错误码 {err}）"));
+        }
+    }
+    volumes.sort_by_key(|v| (v.starting_offset, v.device_path.clone()));
+    Ok(volumes)
+}
+
+fn read_ascii_at(buf: &[u8], offset: u32) -> Option<String> {
+    let off = offset as usize;
+    if off == 0 || off >= buf.len() {
+        return None;
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn query_storage_device_info(handle: HANDLE) -> (Option<String>, bool, bool) {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buf = vec![0u8; 4096];
+    let mut returned = 0u32;
+    // SAFETY: input & output buffers match sizes.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return (None, false, false);
+    }
+    let valid = &buf[..(returned as usize).min(buf.len())];
+    // SAFETY: valid.len() >= size_of::<STORAGE_DEVICE_DESCRIPTOR>().
+    let desc = unsafe { ptr::read_unaligned(valid.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+    let serial = read_ascii_at(valid, desc.SerialNumberOffset);
+    let is_storage_spaces = desc.BusType == BusTypeSpaces;
+    let is_virtual = desc.BusType == BusTypeVirtual || desc.BusType == BusTypeFileBackedVirtual;
+    (serial, is_virtual, is_storage_spaces)
+}
+
+fn query_sector_sizes(handle: HANDLE) -> (u32, u32) {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageAccessAlignmentProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buf = [0u8; 256];
+    let mut returned = 0u32;
+    // SAFETY: buffers match sizes.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok != 0 && (returned as usize) >= size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() {
+        // SAFETY: length checked above.
+        let desc = unsafe {
+            ptr::read_unaligned(buf.as_ptr().cast::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>())
+        };
+        let logical = sanitize_sector_size(desc.BytesPerLogicalSector).unwrap_or(512);
+        let physical = sanitize_sector_size(desc.BytesPerPhysicalSector).unwrap_or(logical);
+        return (logical, physical);
+    }
+
+    let mut geom_buf = [0u8; 256];
+    let mut g_ret = 0u32;
+    // SAFETY: geom_buf has 256 writable bytes.
+    let g_ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            ptr::null(),
+            0,
+            geom_buf.as_mut_ptr().cast::<c_void>(),
+            geom_buf.len() as u32,
+            &mut g_ret,
+            ptr::null_mut(),
+        )
+    };
+    if g_ok != 0 && (g_ret as usize) >= size_of::<DISK_GEOMETRY_EX>() {
+        // SAFETY: length checked above.
+        let geom = unsafe { ptr::read_unaligned(geom_buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+        let logical = sanitize_sector_size(geom.Geometry.BytesPerSector).unwrap_or(512);
+        return (logical, logical);
+    }
+    (512, 512)
+}
+
+fn query_disk_length(handle: HANDLE) -> Result<u64, String> {
+    let mut info = GET_LENGTH_INFORMATION { Length: 0 };
+    let mut returned = 0u32;
+    // SAFETY: info matches GET_LENGTH_INFORMATION.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            ptr::null(),
+            0,
+            (&mut info as *mut GET_LENGTH_INFORMATION).cast::<c_void>(),
+            size_of::<GET_LENGTH_INFORMATION>() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "IOCTL_DISK_GET_LENGTH_INFO 失败（Win32 错误码 {}）",
+            // SAFETY: immediate call after failure.
+            unsafe { GetLastError() }
+        ));
+    }
+    u64::try_from(info.Length).map_err(|_| "磁盘长度返回负数".to_string())
+}
+
+/// Strictly read-only query of `DISK_ATTRIBUTE_READ_ONLY` and `DISK_ATTRIBUTE_OFFLINE`.
+fn query_disk_attributes_readonly(handle: HANDLE) -> (bool, bool) {
+    let mut attrs = GET_DISK_ATTRIBUTES {
+        Version: size_of::<GET_DISK_ATTRIBUTES>() as u32,
+        Reserved1: 0,
+        Attributes: 0,
+    };
+    let mut returned = 0u32;
+    // SAFETY: attrs matches GET_DISK_ATTRIBUTES size.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DISK_ATTRIBUTES,
+            ptr::null(),
+            0,
+            (&mut attrs as *mut GET_DISK_ATTRIBUTES).cast::<c_void>(),
+            size_of::<GET_DISK_ATTRIBUTES>() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < size_of::<GET_DISK_ATTRIBUTES>() {
+        return (false, false);
+    }
+    (
+        (attrs.Attributes & DISK_ATTR_READ_ONLY_BIT) != 0,
+        (attrs.Attributes & DISK_ATTR_OFFLINE_BIT) != 0,
+    )
+}
+
+fn query_raw_drive_layout(handle: HANDLE) -> Result<Vec<u8>, String> {
+    let header_size = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let entry_size = size_of::<PARTITION_INFORMATION_EX>();
+    let mut cap = 16usize;
+
+    loop {
+        let mut buf = vec![0u8; header_size + cap * entry_size];
+        let mut returned = 0u32;
+        // SAFETY: buf matches provided length.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            let valid = (returned as usize).min(buf.len());
+            if valid < header_size {
+                return Err("IOCTL_DISK_GET_DRIVE_LAYOUT_EX 返回数据不足".to_string());
+            }
+            buf.truncate(valid);
+            return Ok(buf);
+        }
+        // SAFETY: immediate call after failure.
+        let err = unsafe { GetLastError() };
+        if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA)
+            && cap < MAX_DRIVE_LAYOUT_PARTITIONS
+        {
+            cap = (cap * 2).min(MAX_DRIVE_LAYOUT_PARTITIONS);
+            continue;
+        }
+        return Err(format!(
+            "IOCTL_DISK_GET_DRIVE_LAYOUT_EX 失败（Win32 错误码 {err}）"
+        ));
+    }
+}
+
+struct ParsedLayoutSummary {
+    partition_style: PartitionStyle,
+    disk_id: Option<String>,
+    partition_offsets: Vec<u64>,
+    partitions: Vec<LivePartitionInfo>,
+    is_ldm_dynamic: bool,
+    has_active_boot: bool,
+}
+
+fn parse_layout_summary(raw: &[u8]) -> Result<ParsedLayoutSummary, String> {
+    const HEADER_SIZE: usize = 48;
+    const ENTRY_SIZE: usize = 144;
+    if raw.len() < HEADER_SIZE {
+        return Err("原始分区布局缓冲不足 48 字节".to_string());
+    }
+    let style_raw = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let part_count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    let style = match style_raw {
+        0 => PartitionStyle::Mbr,
+        1 => PartitionStyle::Gpt,
+        2 => PartitionStyle::Raw,
+        _ => PartitionStyle::Unknown,
+    };
+    let disk_id = match style {
+        PartitionStyle::Mbr => {
+            let sig = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            Some(format!("0x{sig:08X}"))
+        }
+        PartitionStyle::Gpt => {
+            let d1 = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let d2 = u16::from_le_bytes(raw[12..14].try_into().unwrap());
+            let d3 = u16::from_le_bytes(raw[14..16].try_into().unwrap());
+            let d4 = &raw[16..24];
+            Some(format!(
+                "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]
+            ))
+        }
+        _ => None,
+    };
+
+    let max_fit = (raw.len() - HEADER_SIZE) / ENTRY_SIZE;
+    let count = part_count.min(max_fit);
+    let mut offsets = Vec::new();
+    let mut partitions = Vec::new();
+    let mut is_ldm = false;
+    let mut has_active_boot = false;
+
+    for i in 0..count {
+        let base = HEADER_SIZE + i * ENTRY_SIZE;
+        let slice = &raw[base..base + ENTRY_SIZE];
+        let entry_style = u32::from_le_bytes(slice[0..4].try_into().unwrap());
+        let start_off = i64::from_le_bytes(slice[8..16].try_into().unwrap());
+        let part_len = i64::from_le_bytes(slice[16..24].try_into().unwrap());
+        let part_num = u32::from_le_bytes(slice[24..28].try_into().unwrap());
+        if part_len <= 0 || start_off <= 0 {
+            continue;
+        }
+        let start_u64 = start_off as u64;
+        let len_u64 = part_len as u64;
+        match entry_style {
+            0 => {
+                let pty = slice[32];
+                let boot_ind = slice[33] != 0;
+                if pty == 0x42 {
+                    is_ldm = true;
+                }
+                if boot_ind {
+                    has_active_boot = true;
+                }
+                let is_ext_type = matches!(pty, 0x05 | 0x0F | 0x85);
+                if pty != 0 {
+                    partitions.push(LivePartitionInfo {
+                        partition_number: part_num,
+                        starting_offset: start_u64,
+                        partition_length: len_u64,
+                        style: PartitionStyle::Mbr,
+                        mbr_type: Some(pty),
+                        gpt_type_guid: None,
+                        is_mbr_logical: i >= 4 && !is_ext_type,
+                        is_mbr_extended_container: i < 4 && is_ext_type,
+                        is_mbr_ebr_link: i >= 4 && is_ext_type,
+                        is_mbr_boot_active: boot_ind,
+                        gpt_attributes: 0,
+                    });
+                }
+                if pty != 0 && !is_ext_type {
+                    offsets.push(start_u64);
+                }
+            }
+            1 => {
+                let t1 = u32::from_le_bytes(slice[32..36].try_into().unwrap());
+                let t2 = u16::from_le_bytes(slice[36..38].try_into().unwrap());
+                let t3 = u16::from_le_bytes(slice[38..40].try_into().unwrap());
+                let t4: [u8; 8] = slice[40..48].try_into().unwrap();
+                let gpt_attributes = u64::from_le_bytes(slice[64..72].try_into().unwrap());
+                let type_guid = format!(
+                    "{t1:08x}-{t2:04x}-{t3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    t4[0], t4[1], t4[2], t4[3], t4[4], t4[5], t4[6], t4[7]
+                );
+                if matches!(
+                    (t1, t2, t3, t4),
+                    (
+                        0x5808_C8AA,
+                        0x7E8F,
+                        0x42E0,
+                        [0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF, 0xB3]
+                    ) | (
+                        0xAF9B_60A0,
+                        0x1431,
+                        0x4F62,
+                        [0xBC, 0x68, 0x33, 0x11, 0x71, 0x4A, 0x69, 0xAD]
+                    )
+                ) {
+                    is_ldm = true;
+                }
+                partitions.push(LivePartitionInfo {
+                    partition_number: part_num,
+                    starting_offset: start_u64,
+                    partition_length: len_u64,
+                    style: PartitionStyle::Gpt,
+                    mbr_type: None,
+                    gpt_type_guid: Some(type_guid),
+                    is_mbr_logical: false,
+                    is_mbr_extended_container: false,
+                    is_mbr_ebr_link: false,
+                    is_mbr_boot_active: false,
+                    gpt_attributes,
+                });
+                offsets.push(start_u64);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedLayoutSummary {
+        partition_style: style,
+        disk_id,
+        partition_offsets: offsets,
+        partitions,
+        is_ldm_dynamic: is_ldm,
+        has_active_boot,
+    })
+}
+
+// ============================================================================
+// WinBlockDevice, WinVolumeLocker, and WinRollbackPathResolver
+// ============================================================================
+
+pub struct WinBlockDevice {
+    disk_number: u32,
+    handle: OwnedHandle,
+    disk_length_bytes: u64,
+    logical_sector_size: u32,
+    physical_sector_size: u32,
+    is_virtual_disk: bool,
+    writable: bool,
+}
+
+impl WinBlockDevice {
+    pub fn open(disk_number: u32, writable: bool) -> Result<Self, String> {
+        let dev_path = format!(r"\\.\PhysicalDrive{disk_number}");
+        let (access, flags) = if writable {
+            (GENERIC_READ | GENERIC_WRITE, FILE_FLAG_WRITE_THROUGH)
+        } else {
+            (GENERIC_READ, FILE_ATTRIBUTE_NORMAL)
+        };
+        let handle = open_device_raw(&dev_path, access, flags)
+            .map_err(|code| format!("打开 {dev_path} 失败（Win32 错误码 {code}）"))?;
+        let disk_length_bytes = query_disk_length(handle.raw())?;
+        let (logical_sector_size, physical_sector_size) = query_sector_sizes(handle.raw());
+        let (_, is_virtual_disk, _) = query_storage_device_info(handle.raw());
+
+        Ok(Self {
+            disk_number,
+            handle,
+            disk_length_bytes,
+            logical_sector_size,
+            physical_sector_size,
+            is_virtual_disk,
+            writable,
+        })
+    }
+
+    fn duplicate_handle(&self) -> Result<OwnedHandle, String> {
+        let mut dup: HANDLE = ptr::null_mut();
+        // SAFETY: source handle is owned and valid; duplicates within current process only.
+        let ok = unsafe {
+            let cur = GetCurrentProcess();
+            DuplicateHandle(cur, self.handle.raw(), cur, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DuplicateHandle(PhysicalDrive{}) 失败（Win32 错误码 {}）",
+                self.disk_number,
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        OwnedHandle::from_raw(dup).ok_or_else(|| "DuplicateHandle 返回空句柄".to_string())
+    }
+}
+
+impl BlockDevice for WinBlockDevice {
+    fn disk_number(&self) -> u32 {
+        self.disk_number
+    }
+
+    fn disk_length_bytes(&self) -> u64 {
+        self.disk_length_bytes
+    }
+
+    fn logical_sector_size(&self) -> u32 {
+        self.logical_sector_size
+    }
+
+    fn physical_sector_size(&self) -> u32 {
+        self.physical_sector_size
+    }
+
+    fn is_virtual_disk(&self) -> bool {
+        self.is_virtual_disk
+    }
+
+    fn read_exact_at(&mut self, byte_offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        let sec = u64::from(self.logical_sector_size);
+        if !byte_offset.is_multiple_of(sec) || !(buf.len() as u64).is_multiple_of(sec) {
+            return Err("物理盘读取未按逻辑扇区对齐".to_string());
+        }
+        let end = byte_offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| "物理盘读偏移溢出".to_string())?;
+        if end > self.disk_length_bytes {
+            return Err("物理盘读取越出磁盘容量边界".to_string());
+        }
+        let off_i64 = i64::try_from(byte_offset).map_err(|_| "读偏移超出 i64 范围".to_string())?;
+        let mut new_pos = 0i64;
+        // SAFETY: handle is valid; new_pos is writable i64.
+        if unsafe { SetFilePointerEx(self.handle.raw(), off_i64, &mut new_pos, FILE_BEGIN) } == 0 {
+            return Err(format!(
+                "SetFilePointerEx 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut aligned = AlignedSectorBuf::new(buf.len(), self.logical_sector_size as usize)?;
+        let mut bytes_read = 0u32;
+        // SAFETY: aligned buffer is sector-aligned and matches buf.len().
+        let ok = unsafe {
+            ReadFile(
+                self.handle.raw(),
+                aligned.as_mut_slice().as_mut_ptr(),
+                buf.len() as u32,
+                &mut bytes_read,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "ReadFile 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        if (bytes_read as usize) != buf.len() {
+            return Err(format!(
+                "ReadFile 短读（期望 {}B，实际 {}B）",
+                buf.len(),
+                bytes_read
+            ));
+        }
+        buf.copy_from_slice(aligned.as_slice());
+        Ok(())
+    }
+
+    fn write_exact_at(&mut self, byte_offset: u64, data: &[u8]) -> Result<(), String> {
+        if !self.writable {
+            return Err("当前物理盘句柄为只读模式，禁止写入".to_string());
+        }
+        let sec = u64::from(self.logical_sector_size);
+        if !byte_offset.is_multiple_of(sec) || !(data.len() as u64).is_multiple_of(sec) {
+            return Err("物理盘写入未按逻辑扇区对齐".to_string());
+        }
+        let end = byte_offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "物理盘写偏移溢出".to_string())?;
+        if end > self.disk_length_bytes {
+            return Err("物理盘写入越出磁盘容量边界".to_string());
+        }
+        let off_i64 = i64::try_from(byte_offset).map_err(|_| "写偏移超出 i64 范围".to_string())?;
+        let mut new_pos = 0i64;
+        // SAFETY: handle is valid; new_pos is writable i64.
+        if unsafe { SetFilePointerEx(self.handle.raw(), off_i64, &mut new_pos, FILE_BEGIN) } == 0 {
+            return Err(format!(
+                "SetFilePointerEx(写) 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut aligned = AlignedSectorBuf::new(data.len(), self.logical_sector_size as usize)?;
+        aligned.as_mut_slice().copy_from_slice(data);
+        let mut bytes_written = 0u32;
+        // SAFETY: aligned buffer is sector-aligned and matches data.len().
+        let ok = unsafe {
+            WriteFile(
+                self.handle.raw(),
+                aligned.as_slice().as_ptr(),
+                data.len() as u32,
+                &mut bytes_written,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "WriteFile 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        if (bytes_written as usize) != data.len() {
+            return Err(format!(
+                "WriteFile 短写（期望 {}B，实际 {}B）",
+                data.len(),
+                bytes_written
+            ));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        // SAFETY: valid owned disk handle.
+        if unsafe { FlushFileBuffers(self.handle.raw()) } == 0 {
+            return Err(format!(
+                "FlushFileBuffers(hDisk) 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    fn update_properties(&mut self) -> Result<(), String> {
+        let mut returned = 0u32;
+        // SAFETY: IOCTL_DISK_UPDATE_PROPERTIES takes no input/output buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle.raw(),
+                IOCTL_DISK_UPDATE_PROPERTIES,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "IOCTL_DISK_UPDATE_PROPERTIES 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    fn query_live_layout_brief(
+        &mut self,
+    ) -> Result<(PartitionStyle, Option<String>, Vec<LivePartitionInfo>), String> {
+        let raw_layout = query_raw_drive_layout(self.handle.raw())?;
+        let summary = parse_layout_summary(&raw_layout)?;
+        Ok((summary.partition_style, summary.disk_id, summary.partitions))
+    }
+
+    fn query_live_inspection(&mut self) -> Result<LiveDiskInspection, String> {
+        let length = query_disk_length(self.handle.raw())?;
+        self.disk_length_bytes = length;
+        let (logical_sec, physical_sec) = query_sector_sizes(self.handle.raw());
+        self.logical_sector_size = logical_sec;
+        self.physical_sector_size = physical_sec;
+
+        let (serial_number, is_virtual_disk, is_storage_spaces) =
+            query_storage_device_info(self.handle.raw());
+        self.is_virtual_disk = is_virtual_disk;
+        let (is_read_only, is_offline) = query_disk_attributes_readonly(self.handle.raw());
+
+        let raw_layout = query_raw_drive_layout(self.handle.raw())?;
+        let raw_layout_sha256 = sha256_hex(&raw_layout);
+        let summary = parse_layout_summary(&raw_layout)?;
+        let partition_style = summary.partition_style;
+        let disk_id = summary.disk_id;
+        let partition_offsets = summary.partition_offsets;
+        let partitions = summary.partitions;
+        let is_ldm_dynamic = summary.is_ldm_dynamic;
+        let has_active_boot = summary.has_active_boot;
+
+        let mut gpt_last_usable_lba: Option<u64> = None;
+        if partition_style == PartitionStyle::Gpt && length >= u64::from(logical_sec).saturating_mul(2) {
+            let mut lba1 = vec![0u8; logical_sec as usize];
+            if self.read_exact_at(u64::from(logical_sec), &mut lba1).is_ok()
+                && lba1.len() >= 92
+                && &lba1[0..8] == b"EFI PART"
+            {
+                let hdr_sz = u32::from_le_bytes(lba1[12..16].try_into().unwrap()) as usize;
+                if (92..=lba1.len()).contains(&hdr_sz) {
+                    let stored_crc = u32::from_le_bytes(lba1[16..20].try_into().unwrap());
+                    let mut crc_buf = lba1[..hdr_sz].to_vec();
+                    crc_buf[16..20].fill(0);
+                    if crc32_ieee(&crc_buf) == stored_crc {
+                        gpt_last_usable_lba =
+                            Some(u64::from_le_bytes(lba1[48..56].try_into().unwrap()));
+                    }
+                }
+            }
+        }
+
+        let wmi_snap = WmiBitLockerClient::query_all_volumes();
+        let volumes = enumerate_volumes_on_disk(self.disk_number, &wmi_snap)?;
+
+        let sys_root = system_drive_root_upper();
+        let mut sys_disks = BTreeSet::new();
+        for d in resolve_physical_disks_for_mount_root(&sys_root) {
+            sys_disks.insert(d);
+        }
+        for d in resolve_physical_disks_for_mount_root("C:\\") {
+            sys_disks.insert(d);
+        }
+        let is_system_or_boot_disk = sys_disks.contains(&self.disk_number)
+            || volumes.iter().any(|v| v.is_system_volume)
+            || has_active_boot;
+
+        Ok(LiveDiskInspection {
+            fingerprint: DiskFingerprint {
+                serial_number,
+                disk_length_bytes: length,
+                partition_style,
+                disk_id,
+                raw_layout_sha256,
+            },
+            logical_sector_size: logical_sec,
+            physical_sector_size: physical_sec,
+            is_virtual_disk,
+            is_storage_spaces,
+            is_read_only,
+            is_offline,
+            is_ldm_dynamic,
+            is_system_or_boot_disk,
+            wmi_available: wmi_snap.wmi_available,
+            wmi_connect_hr: wmi_snap.wmi_connect_hr,
+            wmi_query_hr: wmi_snap.wmi_query_hr,
+            wmi_error: wmi_snap.wmi_error,
+            wmi_total_volumes: wmi_snap.wmi_total_volumes,
+            partition_offsets,
+            partitions,
+            gpt_last_usable_lba,
+            volumes,
+        })
+    }
+}
+
+struct WinLockedVolume {
+    handle: OwnedHandle,
+}
+
+impl Drop for WinLockedVolume {
+    fn drop(&mut self) {
+        let mut returned = 0u32;
+        // SAFETY: Best-effort FSCTL_UNLOCK_VOLUME before handle closes in OwnedHandle::drop.
+        unsafe {
+            DeviceIoControl(
+                self.handle.raw(),
+                FSCTL_UNLOCK_VOLUME,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            );
+        }
+    }
+}
+
+struct WinLockedVolumesToken {
+    _locked: Vec<WinLockedVolume>,
+}
+
+impl LockedVolumesToken for WinLockedVolumesToken {}
+
+/// Online volume locker strictly following Stage 0 validated sequence:
+/// `FSCTL_LOCK_VOLUME` -> `FlushFileBuffers` -> `FSCTL_DISMOUNT_VOLUME` (held until drop).
+/// NEVER touches `DISK_ATTRIBUTE_OFFLINE`.
+pub struct WinVolumeLocker;
+
+impl VolumeLocker for WinVolumeLocker {
+    fn lock_and_dismount_all(
+        &mut self,
+        volumes: &[LiveVolumeInfo],
+    ) -> Result<Box<dyn LockedVolumesToken>, String> {
+        let mut locked = Vec::with_capacity(volumes.len());
+
+        for vol in volumes {
+            let handle = open_device_raw(
+                &vol.device_path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_ATTRIBUTE_NORMAL,
+            )
+            .map_err(|code| format!("打开卷 {} 失败（Win32 错误码 {code}）", vol.device_path))?;
+
+            let mut lock_ok = false;
+            let mut last_err = 0u32;
+            for attempt in 0..15u32 {
+                let mut returned = 0u32;
+                // SAFETY: FSCTL_LOCK_VOLUME takes no buffers.
+                let ok = unsafe {
+                    DeviceIoControl(
+                        handle.raw(),
+                        FSCTL_LOCK_VOLUME,
+                        ptr::null(),
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    lock_ok = true;
+                    break;
+                }
+                // SAFETY: immediate call after failure.
+                last_err = unsafe { GetLastError() };
+                if matches!(
+                    last_err,
+                    ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+                ) && attempt < 14
+                {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                break;
+            }
+            if !lock_ok {
+                return Err(format!(
+                    "FSCTL_LOCK_VOLUME({}) 失败（Win32 错误码 {last_err}）",
+                    vol.device_path
+                ));
+            }
+
+            // SAFETY: valid locked volume handle.
+            if unsafe { FlushFileBuffers(handle.raw()) } == 0 {
+                // SAFETY: immediate call after failure.
+                let err = unsafe { GetLastError() };
+                // Ensure this handle is unlocked cleanly on drop before returning error.
+                locked.push(WinLockedVolume { handle });
+                return Err(format!(
+                    "FlushFileBuffers({}) 失败（Win32 错误码 {err}）",
+                    vol.device_path
+                ));
+            }
+
+            let mut dismount_ret = 0u32;
+            // SAFETY: FSCTL_DISMOUNT_VOLUME takes no buffers.
+            if unsafe {
+                DeviceIoControl(
+                    handle.raw(),
+                    FSCTL_DISMOUNT_VOLUME,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut dismount_ret,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                // SAFETY: immediate call after failure.
+                let err = unsafe { GetLastError() };
+                locked.push(WinLockedVolume { handle });
+                return Err(format!(
+                    "FSCTL_DISMOUNT_VOLUME({}) 失败（Win32 错误码 {err}）",
+                    vol.device_path
+                ));
+            }
+
+            locked.push(WinLockedVolume { handle });
+        }
+
+        Ok(Box::new(WinLockedVolumesToken { _locked: locked }))
+    }
+
+    fn probe_lock_unlock(&mut self, volumes: &[LiveVolumeInfo]) -> Result<(), String> {
+        for vol in volumes {
+            let handle = open_device_raw(
+                &vol.device_path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_ATTRIBUTE_NORMAL,
+            )
+            .map_err(|code| format!("探锁打开卷 {} 失败（Win32 错误码 {code}）", vol.device_path))?;
+
+            let mut lock_ok = false;
+            let mut last_err = 0u32;
+            for attempt in 0..3u32 {
+                let mut returned = 0u32;
+                // SAFETY: FSCTL_LOCK_VOLUME takes no buffers.
+                let ok = unsafe {
+                    DeviceIoControl(
+                        handle.raw(),
+                        FSCTL_LOCK_VOLUME,
+                        ptr::null(),
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    lock_ok = true;
+                    break;
+                }
+                // SAFETY: immediate call after failure.
+                last_err = unsafe { GetLastError() };
+                if matches!(
+                    last_err,
+                    ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+                ) && attempt < 2
+                {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                break;
+            }
+            if !lock_ok {
+                return Err(format!(
+                    "探锁 FSCTL_LOCK_VOLUME({}) 失败（Win32 错误码 {last_err}）",
+                    vol.device_path
+                ));
+            }
+            let mut unlock_ret = 0u32;
+            // SAFETY: immediate unlock without dismount; handle closes in OwnedHandle::drop.
+            unsafe {
+                DeviceIoControl(
+                    handle.raw(),
+                    FSCTL_UNLOCK_VOLUME,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut unlock_ret,
+                    ptr::null_mut(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct WinRollbackPathResolver;
+
+impl RollbackPathResolver for WinRollbackPathResolver {
+    fn resolve_backup_path(
+        &self,
+        backup_path: &Path,
+        target_disk_number: u32,
+        affected_volumes: &[LiveVolumeInfo],
+    ) -> Result<RollbackPathContext, String> {
+        let raw_str = backup_path.to_string_lossy();
+        let is_unc = raw_str.starts_with(r"\\?\UNC\")
+            || raw_str.starts_with(r"\\") && !raw_str.starts_with(r"\\?\")
+            || raw_str.starts_with("//");
+        if is_unc {
+            return Ok(RollbackPathContext {
+                target_disk_number,
+                backup_disk_numbers: Vec::new(),
+                backup_path_has_reparse_or_symlink: false,
+                backup_is_on_online_system_volume: false,
+                backup_volume_affected_by_op: false,
+                backup_is_remote_or_unc: true,
+            });
+        }
+        if !backup_path.is_absolute() {
+            return Err("备份快照路径必须为绝对路径，已拒绝相对路径".to_string());
+        }
+
+        let has_reparse = path_contains_symlink_or_reparse(backup_path)?;
+        if has_reparse {
+            return Ok(RollbackPathContext {
+                target_disk_number,
+                backup_disk_numbers: Vec::new(),
+                backup_path_has_reparse_or_symlink: true,
+                backup_is_on_online_system_volume: false,
+                backup_volume_affected_by_op: false,
+                backup_is_remote_or_unc: false,
+            });
+        }
+        let probe_path = backup_path
+            .ancestors()
+            .take(64)
+            .find(|p| p.exists())
+            .ok_or_else(|| format!("备份路径父目录不存在：{}", backup_path.display()))?;
+
+        let wide_probe: Vec<u16> = probe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut mount_buf = [0u16; 1024];
+        // SAFETY: wide_probe is NUL-terminated; mount_buf has 1024 writable u16s.
+        let got_mount = unsafe {
+            GetVolumePathNameW(
+                wide_probe.as_ptr(),
+                mount_buf.as_mut_ptr(),
+                mount_buf.len() as u32,
+            )
+        };
+        if got_mount == 0 {
+            return Err(format!(
+                "GetVolumePathNameW 无法解析备份路径卷挂载点（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            ));
+        }
+        let mount_root = wide_buf_to_opt_string(&mount_buf)
+            .ok_or_else(|| "备份路径卷挂载点为空".to_string())?;
+        let mut mount_root_slash = mount_root.clone();
+        if !mount_root_slash.ends_with('\\') {
+            mount_root_slash.push('\\');
+        }
+        let wide_root = to_wide_null(&mount_root_slash);
+        // SAFETY: wide_root is NUL-terminated.
+        let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+        if drive_type == DRIVE_REMOTE {
+            return Ok(RollbackPathContext {
+                target_disk_number,
+                backup_disk_numbers: Vec::new(),
+                backup_path_has_reparse_or_symlink: has_reparse,
+                backup_is_on_online_system_volume: false,
+                backup_volume_affected_by_op: false,
+                backup_is_remote_or_unc: true,
+            });
+        }
+
+        let mut guid_buf = [0u16; 128];
+        // SAFETY: wide_root is NUL-terminated with trailing backslash.
+        let got_guid = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                wide_root.as_ptr(),
+                guid_buf.as_mut_ptr(),
+                guid_buf.len() as u32,
+            )
+        };
+        let backup_vol_guid = if got_guid != 0 {
+            wide_buf_to_opt_string(&guid_buf)
+        } else {
+            None
+        };
+
+        let backup_disk_numbers = resolve_physical_disks_for_mount_root(&mount_root_slash);
+        if backup_vol_guid.is_none() && backup_disk_numbers.contains(&target_disk_number) {
+            return Err("无法解析同盘备份路径所属卷 GUID，Fail-Closed 拒绝执行以防自存快照".to_string());
+        }
+        let sys_root = system_drive_root_upper();
+        let backup_is_on_online_system_volume =
+            mount_root_slash.eq_ignore_ascii_case(&sys_root)
+                || mount_root_slash.eq_ignore_ascii_case("C:\\");
+
+        let backup_volume_affected_by_op = affected_volumes.iter().any(|v| {
+            backup_vol_guid
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(&v.volume_guid_path))
+        });
+
+        Ok(RollbackPathContext {
+            target_disk_number,
+            backup_disk_numbers,
+            backup_path_has_reparse_or_symlink: has_reparse,
+            backup_is_on_online_system_volume,
+            backup_volume_affected_by_op,
+            backup_is_remote_or_unc: false,
+        })
+    }
+}
+
+// ============================================================================
+// One-Shot Overlapped Named Pipe Client & CLI Entrypoint
+// ============================================================================
+
+fn create_manual_reset_event() -> Result<OwnedHandle, u32> {
+    // SAFETY: unnamed manual-reset event, initially non-signaled.
+    let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    OwnedHandle::from_raw(raw).ok_or_else(|| {
+        // SAFETY: immediate call after failure.
+        unsafe { GetLastError() }
+    })
+}
+
+fn wait_overlapped_timeout(
+    pipe: HANDLE,
+    io_event: HANDLE,
+    ov: &OVERLAPPED,
+    timeout_ms: u32,
+) -> Result<u32, u32> {
+    // SAFETY: io_event is a valid handle owned by caller.
+    let wait = unsafe { WaitForSingleObject(io_event, timeout_ms) };
+    if wait == WAIT_OBJECT_0 {
+        let mut transferred = 0u32;
+        // SAFETY: io_event signaled; ov still lives on stack.
+        if unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) } != 0 {
+            return Ok(transferred);
+        }
+        // SAFETY: immediate call after failure.
+        return Err(unsafe { GetLastError() });
+    }
+    // Mandatory CancelIoEx + blocking GetOverlappedResult drain before returning!
+    // SAFETY: pipe and ov are valid on this stack frame.
+    unsafe {
+        CancelIoEx(pipe, ov);
+    }
+    let mut drained = 0u32;
+    // SAFETY: bWait = 1 ensures kernel releases `ov` and caller buffer before stack unwinds.
+    if unsafe { GetOverlappedResult(pipe, ov, &mut drained, 1) } != 0 {
+        Ok(drained)
+    } else if wait == WAIT_TIMEOUT {
+        Err(WAIT_TIMEOUT)
+    } else {
+        // SAFETY: immediate call after failure.
+        Err(unsafe { GetLastError() })
+    }
+}
+
+struct OverlappedClientPipe {
+    pipe: OwnedHandle,
+    io_event: OwnedHandle,
+    timeout_ms: u32,
+}
+
+impl Read for OverlappedClientPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: valid manual-reset event.
+        unsafe {
+            ResetEvent(self.io_event.raw());
+        }
+        // SAFETY: OVERLAPPED is POD.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.io_event.raw();
+        let mut done = 0u32;
+        // SAFETY: overlapped pipe; buf lives until completion or blocking drain.
+        let ok = unsafe {
+            ReadFile(
+                self.pipe.raw(),
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut done,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(done as usize);
+        }
+        // SAFETY: immediate call after failure.
+        let err = unsafe { GetLastError() };
+        if matches!(
+            err,
+            ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+        ) {
+            return Ok(0);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        match wait_overlapped_timeout(self.pipe.raw(), self.io_event.raw(), &ov, self.timeout_ms) {
+            Ok(n) => Ok(n as usize),
+            Err(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
+            Err(WAIT_TIMEOUT) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DiskOps IPC 读取超时",
+            )),
+            Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+}
+
+impl Write for OverlappedClientPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: valid manual-reset event.
+        unsafe {
+            ResetEvent(self.io_event.raw());
+        }
+        // SAFETY: OVERLAPPED is POD.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.io_event.raw();
+        let mut done = 0u32;
+        // SAFETY: overlapped pipe; buf lives until completion or blocking drain.
+        let ok = unsafe {
+            WriteFile(
+                self.pipe.raw(),
+                buf.as_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut done,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(done as usize);
+        }
+        // SAFETY: immediate call after failure.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        match wait_overlapped_timeout(self.pipe.raw(), self.io_event.raw(), &ov, self.timeout_ms) {
+            Ok(n) => Ok(n as usize),
+            Err(WAIT_TIMEOUT) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DiskOps IPC 写入超时",
+            )),
+            Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn connect_client_pipe(pipe_name: &str, timeout: Duration) -> Result<OwnedHandle, u32> {
+    let wide = to_wide_null(pipe_name);
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: wide is NUL-terminated; opens existing server named pipe.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        };
+        if let Some(h) = OwnedHandle::from_raw(raw) {
+            return Ok(h);
+        }
+        // SAFETY: immediate call after failure.
+        let err = unsafe { GetLastError() };
+        if Instant::now() >= deadline {
+            return Err(err);
+        }
+        if err == ERROR_PIPE_BUSY {
+            // SAFETY: brief wait for server pipe instance.
+            unsafe {
+                WaitNamedPipeW(wide.as_ptr(), 200);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+struct CliArgs {
+    parent_pid: u32,
+    pipe_name: String,
+    session_nonce: String,
+}
+
+fn parse_cli_args(args: &[OsString]) -> Option<CliArgs> {
+    if args.len() != 6 {
+        return None;
+    }
+    let mut parent_pid: Option<u32> = None;
+    let mut pipe_name: Option<String> = None;
+    let mut session_nonce: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let key = args[i].to_string_lossy();
+        let val = args[i + 1].to_string_lossy().into_owned();
+        match key.as_ref() {
+            "--parent-pid" => parent_pid = val.parse::<u32>().ok(),
+            "--pipe" => pipe_name = Some(val),
+            "--nonce" => session_nonce = Some(val),
+            _ => return None,
+        }
+        i += 2;
+    }
+
+    let parent_pid = parent_pid.filter(|&p| p > 0)?;
+    let pipe_name = pipe_name?;
+    let session_nonce = session_nonce?;
+    if !is_valid_diskops_pipe_name(&pipe_name, parent_pid)
+        || !is_valid_session_nonce(&session_nonce)
+    {
+        return None;
+    }
+    Some(CliArgs {
+        parent_pid,
+        pipe_name,
+        session_nonce,
+    })
+}
+
+// ============================================================================
+// Win32 Online Volume Resize Backend (Stage 3A — Zero DISK_ATTRIBUTE_OFFLINE)
+// ============================================================================
+
+const SHRINK_PREPARE: u32 = 1;
+const SHRINK_COMMIT: u32 = 2;
+const SHRINK_ABORT: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ShrinkVolumeInformation {
+    shrink_request_type: u32,
+    _pad: u32,
+    flags: u64,
+    new_number_of_sectors: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct MoveFileData {
+    file_handle: HANDLE,
+    starting_vcn: i64,
+    starting_lcn: i64,
+    cluster_count: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct StartingVcnInput {
+    starting_vcn: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct DiskGrowPartition {
+    partition_number: u32,
+    _pad: u32,
+    bytes_to_grow: i64,
+}
+
+struct WinOnlineVolumeHandle {
+    handle: OwnedHandle,
+    volume_guid_path: String,
+}
+
+impl OnlineVolumeHandle for WinOnlineVolumeHandle {
+    fn volume_guid_path(&self) -> &str {
+        &self.volume_guid_path
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn downcast_win_vol(vol: &mut dyn OnlineVolumeHandle) -> Result<&mut WinOnlineVolumeHandle, BackendIoError> {
+    vol.as_any_mut()
+        .downcast_mut::<WinOnlineVolumeHandle>()
+        .ok_or_else(|| BackendIoError::new(None, "内部错误：在线卷句柄类型不匹配"))
+}
+
+struct WinVolumeResizeBackend {
+    disk_handle: OwnedHandle,
+}
+
+impl WinVolumeResizeBackend {
+    fn open_file_for_defrag(volume_guid_path: &str, rel_path: &str) -> Result<OwnedHandle, BackendIoError> {
+        let cleaned = rel_path.trim_start_matches(['\\', '/']);
+        if cleaned.is_empty() || cleaned.split(['\\', '/']).any(|seg| seg == "..") || cleaned.contains('\0') {
+            return Err(BackendIoError::new(None, format!("非法尾区文件路径：{rel_path}")));
+        }
+        let mut full = volume_guid_path.to_string();
+        if !full.ends_with('\\') {
+            full.push('\\');
+        }
+        full.push_str(cleaned);
+        let wide = to_wide_null(&full);
+        // SAFETY: Minimal read-attributes handle with full sharing; never requests GENERIC_WRITE
+        // and never follows reparse points.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        OwnedHandle::from_raw(raw).ok_or_else(|| {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            BackendIoError::new(Some(code), format!("打开文件句柄失败：{rel_path}"))
+        })
+    }
+
+    fn send_shrink_ioctl(
+        vol_handle: HANDLE,
+        req_type: u32,
+        new_number_of_sectors: i64,
+    ) -> Result<(), BackendIoError> {
+        let info = ShrinkVolumeInformation {
+            shrink_request_type: req_type,
+            _pad: 0,
+            flags: 0,
+            new_number_of_sectors,
+        };
+        let mut returned = 0u32;
+        // SAFETY: info matches SHRINK_VOLUME_INFORMATION layout (24 bytes).
+        let ok = unsafe {
+            DeviceIoControl(
+                vol_handle,
+                FSCTL_SHRINK_VOLUME,
+                (&info as *const ShrinkVolumeInformation).cast::<c_void>(),
+                size_of::<ShrinkVolumeInformation>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                format!("FSCTL_SHRINK_VOLUME(type={req_type}, sectors={new_number_of_sectors}) 失败"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl VolumeResizeBackend for WinVolumeResizeBackend {
+    fn open_volume_online(
+        &mut self,
+        volume: &LiveVolumeInfo,
+    ) -> Result<Box<dyn OnlineVolumeHandle>, BackendIoError> {
+        let wide = to_wide_null(&volume.device_path);
+        // SAFETY: Online shared RW volume handle (NO FSCTL_LOCK_VOLUME, NO dismount).
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        let handle = OwnedHandle::from_raw(raw).ok_or_else(|| {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            BackendIoError::new(Some(code), format!("联机打开卷 {} 失败", volume.device_path))
+        })?;
+        Ok(Box::new(WinOnlineVolumeHandle {
+            handle,
+            volume_guid_path: volume.volume_guid_path.clone(),
+        }))
+    }
+
+    fn get_ntfs_volume_data(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+    ) -> Result<NtfsVolumeGeometry, BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let mut data: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        // SAFETY: data buffer matches NTFS_VOLUME_DATA_BUFFER size (96 bytes).
+        let ok = unsafe {
+            DeviceIoControl(
+                win_vol.handle.raw(),
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                ptr::null(),
+                0,
+                (&mut data as *mut NTFS_VOLUME_DATA_BUFFER).cast::<c_void>(),
+                size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            return Err(BackendIoError::new(
+                Some(code),
+                "FSCTL_GET_NTFS_VOLUME_DATA 失败",
+            ));
+        }
+        Ok(NtfsVolumeGeometry {
+            number_sectors: u64::try_from(data.NumberSectors).unwrap_or(0),
+            total_clusters: u64::try_from(data.TotalClusters).unwrap_or(0),
+            free_clusters: u64::try_from(data.FreeClusters).unwrap_or(0),
+            bytes_per_sector: data.BytesPerSector,
+            bytes_per_cluster: data.BytesPerCluster,
+        })
+    }
+
+    fn get_volume_bitmap_window(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        start_lcn: u64,
+        max_window_bytes: usize,
+    ) -> Result<BitmapWindow, BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let start_i64 = i64::try_from(start_lcn)
+            .map_err(|_| BackendIoError::new(None, "start_lcn 超出 i64 范围"))?;
+        let cap = 16usize
+            .checked_add(max_window_bytes)
+            .ok_or_else(|| BackendIoError::new(None, "bitmap window 长度溢出"))?;
+        let mut out = vec![0u8; cap];
+        let mut returned = 0u32;
+        // SAFETY: input is 8-byte StartingLcn; output is bounded 16 + max_window_bytes.
+        let ok = unsafe {
+            DeviceIoControl(
+                win_vol.handle.raw(),
+                FSCTL_GET_VOLUME_BITMAP,
+                (&start_i64 as *const i64).cast::<c_void>(),
+                size_of::<i64>() as u32,
+                out.as_mut_ptr().cast::<c_void>(),
+                out.len() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            if code != ERROR_MORE_DATA {
+                return Err(BackendIoError::new(
+                    Some(code),
+                    "FSCTL_GET_VOLUME_BITMAP 失败",
+                ));
+            }
+        }
+        let valid_len = (returned as usize).min(out.len());
+        if valid_len < 16 {
+            return Err(BackendIoError::new(None, "FSCTL_GET_VOLUME_BITMAP 返回头不足 16 字节"));
+        }
+        let actual_start = u64::try_from(i64::from_le_bytes(out[0..8].try_into().unwrap())).unwrap_or(0);
+        let remaining_clusters = u64::try_from(i64::from_le_bytes(out[8..16].try_into().unwrap())).unwrap_or(0);
+        let bytes = out[16..valid_len].to_vec();
+        let max_bits = (bytes.len() as u64).saturating_mul(8);
+        let valid_bits = remaining_clusters.min(max_bits);
+        Ok(BitmapWindow {
+            starting_lcn: actual_start,
+            valid_bits,
+            bytes,
+        })
+    }
+
+    fn lookup_streams_from_clusters(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        lcns: &[u64],
+    ) -> Result<Vec<StreamClusterMatch>, BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let batch: Vec<i64> = lcns
+            .iter()
+            .take(MAX_LCN_LOOKUP_BATCH)
+            .filter_map(|&l| i64::try_from(l).ok())
+            .collect();
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_len = 8usize + batch.len() * 8;
+        let mut in_buf = vec![0u8; in_len];
+        in_buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        in_buf[4..8].copy_from_slice(&(batch.len() as u32).to_le_bytes());
+        for (i, &c) in batch.iter().enumerate() {
+            let off = 8 + i * 8;
+            in_buf[off..off + 8].copy_from_slice(&c.to_le_bytes());
+        }
+
+        let mut out_cap = 64 * 1024usize;
+        loop {
+            let mut out_buf = vec![0u8; out_cap];
+            let mut returned = 0u32;
+            // SAFETY: input & output buffers match exact lengths.
+            let ok = unsafe {
+                DeviceIoControl(
+                    win_vol.handle.raw(),
+                    FSCTL_LOOKUP_STREAM_FROM_CLUSTER,
+                    in_buf.as_ptr().cast::<c_void>(),
+                    in_buf.len() as u32,
+                    out_buf.as_mut_ptr().cast::<c_void>(),
+                    out_buf.len() as u32,
+                    &mut returned,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                let valid = (returned as usize).min(out_buf.len());
+                let (entries, _) = parse_lookup_stream_output(&out_buf[..valid]);
+                return Ok(entries);
+            }
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_MORE_DATA || code == ERROR_INSUFFICIENT_BUFFER {
+                let (_, req) = parse_lookup_stream_output(&out_buf);
+                let next_cap = (req as usize)
+                    .max(out_cap.saturating_mul(2))
+                    .min(MAX_LOOKUP_OUTPUT_BYTES);
+                if next_cap > out_cap {
+                    out_cap = next_cap;
+                    continue;
+                }
+            }
+            return Err(BackendIoError::new(
+                Some(code),
+                "FSCTL_LOOKUP_STREAM_FROM_CLUSTER 失败",
+            ));
+        }
+    }
+
+    fn get_file_extents(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        rel_path: &str,
+    ) -> Result<Vec<FileClusterExtent>, BackendIoError> {
+        let fh = Self::open_file_for_defrag(vol.volume_guid_path(), rel_path)?;
+        let mut cur_start_vcn = StartingVcnInput { starting_vcn: 0 };
+        let mut extents = Vec::new();
+        let mut out = vec![0u8; 64 * 1024];
+
+        for _ in 0..256 {
+            let mut returned = 0u32;
+            // SAFETY: input is 8-byte StartingVcnInput; output is 64 KiB buffer.
+            let ok = unsafe {
+                DeviceIoControl(
+                    fh.raw(),
+                    FSCTL_GET_RETRIEVAL_POINTERS,
+                    (&cur_start_vcn as *const StartingVcnInput).cast::<c_void>(),
+                    size_of::<StartingVcnInput>() as u32,
+                    out.as_mut_ptr().cast::<c_void>(),
+                    out.len() as u32,
+                    &mut returned,
+                    ptr::null_mut(),
+                )
+            };
+            let more = if ok == 0 {
+                // SAFETY: immediate call after failure.
+                let code = unsafe { GetLastError() };
+                if code == ERROR_HANDLE_EOF {
+                    break;
+                }
+                if code != ERROR_MORE_DATA {
+                    return Err(BackendIoError::new(
+                        Some(code),
+                        format!("FSCTL_GET_RETRIEVAL_POINTERS 失败：{rel_path}"),
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+
+            let valid = (returned as usize).min(out.len());
+            if valid < 16 {
+                break;
+            }
+            let count = u32::from_le_bytes(out[0..4].try_into().unwrap()) as usize;
+            let mut cur_vcn = i64::from_le_bytes(out[8..16].try_into().unwrap());
+            for i in 0..count {
+                let off = 16 + i * 16;
+                if off + 16 > valid {
+                    break;
+                }
+                let next_vcn = i64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+                let lcn = i64::from_le_bytes(out[off + 8..off + 16].try_into().unwrap());
+                let delta = next_vcn.saturating_sub(cur_vcn);
+                if lcn >= 0 && cur_vcn >= 0 && delta > 0 {
+                    extents.push(FileClusterExtent {
+                        vcn: cur_vcn as u64,
+                        lcn: lcn as u64,
+                        cluster_count: delta as u64,
+                    });
+                }
+                cur_vcn = next_vcn;
+            }
+            if !more || cur_vcn <= cur_start_vcn.starting_vcn {
+                break;
+            }
+            cur_start_vcn.starting_vcn = cur_vcn;
+        }
+
+        Ok(extents)
+    }
+
+    fn move_file_clusters(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        rel_path: &str,
+        starting_vcn: u64,
+        target_lcn: u64,
+        cluster_count: u32,
+    ) -> Result<(), BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let fh = Self::open_file_for_defrag(&win_vol.volume_guid_path, rel_path)?;
+        let data = MoveFileData {
+            file_handle: fh.raw(),
+            starting_vcn: i64::try_from(starting_vcn)
+                .map_err(|_| BackendIoError::new(None, "starting_vcn 溢出"))?,
+            starting_lcn: i64::try_from(target_lcn)
+                .map_err(|_| BackendIoError::new(None, "target_lcn 溢出"))?,
+            cluster_count,
+            _pad: 0,
+        };
+        let mut returned = 0u32;
+        // SAFETY: fh stays alive across synchronous DeviceIoControl; data matches x64 MOVE_FILE_DATA.
+        let ok = unsafe {
+            DeviceIoControl(
+                win_vol.handle.raw(),
+                FSCTL_MOVE_FILE,
+                (&data as *const MoveFileData).cast::<c_void>(),
+                size_of::<MoveFileData>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                format!("FSCTL_MOVE_FILE 失败：{rel_path} (vcn={starting_vcn}, lcn={target_lcn}, n={cluster_count})"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shrink_prepare(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        new_number_of_sectors: u64,
+    ) -> Result<(), BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let sectors_i64 = i64::try_from(new_number_of_sectors)
+            .map_err(|_| BackendIoError::new(None, "new_number_of_sectors 溢出"))?;
+        Self::send_shrink_ioctl(win_vol.handle.raw(), SHRINK_PREPARE, sectors_i64)
+    }
+
+    fn shrink_commit(&mut self, vol: &mut dyn OnlineVolumeHandle) -> Result<(), BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        Self::send_shrink_ioctl(win_vol.handle.raw(), SHRINK_COMMIT, 0)
+    }
+
+    fn shrink_abort(&mut self, vol: &mut dyn OnlineVolumeHandle) -> Result<(), BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        Self::send_shrink_ioctl(win_vol.handle.raw(), SHRINK_ABORT, 0)
+    }
+
+    fn extend_volume(
+        &mut self,
+        vol: &mut dyn OnlineVolumeHandle,
+        new_number_of_sectors: u64,
+    ) -> Result<(), BackendIoError> {
+        let win_vol = downcast_win_vol(vol)?;
+        let sectors_i64 = i64::try_from(new_number_of_sectors)
+            .map_err(|_| BackendIoError::new(None, "new_number_of_sectors 溢出"))?;
+        let mut returned = 0u32;
+        // SAFETY: input is 8-byte LONGLONG new sector count.
+        let ok = unsafe {
+            DeviceIoControl(
+                win_vol.handle.raw(),
+                FSCTL_EXTEND_VOLUME,
+                (&sectors_i64 as *const i64).cast::<c_void>(),
+                size_of::<i64>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                format!("FSCTL_EXTEND_VOLUME(sectors={sectors_i64}) 失败"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn grow_partition(
+        &mut self,
+        partition_number: u32,
+        bytes_to_grow: i64,
+    ) -> Result<(), BackendIoError> {
+        let param = DiskGrowPartition {
+            partition_number,
+            _pad: 0,
+            bytes_to_grow,
+        };
+        let mut returned = 0u32;
+        // SAFETY: param matches DISK_GROW_PARTITION layout (16 bytes).
+        let ok = unsafe {
+            DeviceIoControl(
+                self.disk_handle.raw(),
+                IOCTL_DISK_GROW_PARTITION,
+                (&param as *const DiskGrowPartition).cast::<c_void>(),
+                size_of::<DiskGrowPartition>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                format!("IOCTL_DISK_GROW_PARTITION(#{partition_number}, {bytes_to_grow}) 失败"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_partition_length_legacy_raw_layout(
+        &mut self,
+        partition_number: u32,
+        expected_starting_offset: u64,
+        expected_partition_length: u64,
+        new_partition_length: u64,
+    ) -> Result<(), BackendIoError> {
+        const HEADER_SIZE: usize = 48;
+        const ENTRY_SIZE: usize = 144;
+        let mut raw = query_raw_drive_layout(self.disk_handle.raw())
+            .map_err(|m| BackendIoError::new(None, m))?;
+        if raw.len() < HEADER_SIZE {
+            return Err(BackendIoError::new(None, "原始布局缓冲不足 48 字节"));
+        }
+        let part_count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let max_fit = (raw.len() - HEADER_SIZE) / ENTRY_SIZE;
+        let count = part_count.min(max_fit);
+
+        let mut target_slot: Option<usize> = None;
+        for i in 0..count {
+            let base = HEADER_SIZE + i * ENTRY_SIZE;
+            raw[base + 28] = 0; // Clear RewritePartition on ALL slots first.
+            let pnum = u32::from_le_bytes(raw[base + 24..base + 28].try_into().unwrap());
+            let start = i64::from_le_bytes(raw[base + 8..base + 16].try_into().unwrap());
+            let len = i64::from_le_bytes(raw[base + 16..base + 24].try_into().unwrap());
+            if pnum == partition_number && len > 0 && start > 0 {
+                if start as u64 != expected_starting_offset
+                    || len as u64 != expected_partition_length
+                {
+                    return Err(BackendIoError::new(
+                        None,
+                        "SET_DRIVE_LAYOUT_EX 前复核检测到目标分区偏移/长度漂移",
+                    ));
+                }
+                target_slot = Some(i);
+            }
+        }
+        let Some(slot) = target_slot else {
+            return Err(BackendIoError::new(
+                None,
+                format!("SET_DRIVE_LAYOUT_EX 未找到目标分区 #{partition_number}"),
+            ));
+        };
+        let new_len_i64 = i64::try_from(new_partition_length)
+            .map_err(|_| BackendIoError::new(None, "new_partition_length 溢出"))?;
+        let base = HEADER_SIZE + slot * ENTRY_SIZE;
+        raw[base + 16..base + 24].copy_from_slice(&new_len_i64.to_le_bytes());
+        raw[base + 28] = 1; // RewritePartition = TRUE on target slot ONLY.
+
+        let mut returned = 0u32;
+        // SAFETY: raw buffer preserves all untouched slots verbatim with exact layout length.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.disk_handle.raw(),
+                IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+                raw.as_ptr().cast::<c_void>(),
+                raw.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                "IOCTL_DISK_SET_DRIVE_LAYOUT_EX 失败",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn query_partition_length(&mut self, partition_number: u32) -> Result<u64, BackendIoError> {
+        let raw = query_raw_drive_layout(self.disk_handle.raw())
+            .map_err(|m| BackendIoError::new(None, m))?;
+        let summary = parse_layout_summary(&raw).map_err(|m| BackendIoError::new(None, m))?;
+        summary
+            .partitions
+            .into_iter()
+            .find(|p| p.partition_number == partition_number)
+            .map(|p| p.partition_length)
+            .ok_or_else(|| {
+                BackendIoError::new(None, format!("未在刷新后布局中找到分区 #{partition_number}"))
+            })
+    }
+}
+
+fn enumerate_disk_volumes_basic(target_disk_number: u32) -> Result<Vec<LiveVolumeInfo>, String> {
+    let sys_root = system_drive_root_upper();
+    let mut buf = [0u16; 260];
+    // SAFETY: buf holds 260 writable u16s.
+    let find_raw = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    let Some(_find_guard) = (!find_raw.is_null() && find_raw != INVALID_HANDLE_VALUE)
+        .then_some(OwnedVolumeFindHandle(find_raw))
+    else {
+        return Err(format!(
+            "FindFirstVolumeW 失败（Win32 错误码 {}）",
+            // SAFETY: immediate call after failure.
+            unsafe { GetLastError() }
+        ));
+    };
+
+    let mut volumes = Vec::new();
+    loop {
+        if let Some(vol_guid_path) = wide_buf_to_opt_string(&buf) {
+            let device_path = vol_guid_path.trim_end_matches('\\').to_string();
+            if let Ok(h) = open_device_raw(&device_path, 0, FILE_ATTRIBUTE_NORMAL) {
+                if let Ok(extents) = query_volume_disk_extents(h.raw()) {
+                    let extent_count = extents.len() as u32;
+                    for (disk_num, start_off, ext_len) in extents {
+                        if disk_num == target_disk_number {
+                            let mount_points = query_volume_mount_points(&vol_guid_path);
+                            let filesystem = query_volume_filesystem(&vol_guid_path);
+                            let is_system_volume = mount_points.iter().any(|mp| {
+                                let up = mp.trim().to_ascii_uppercase();
+                                up == "C:\\" || up == "C:" || up == sys_root
+                            });
+                            volumes.push(LiveVolumeInfo {
+                                volume_guid_path: vol_guid_path.clone(),
+                                device_path: device_path.clone(),
+                                starting_offset: start_off,
+                                extent_length: ext_len,
+                                extent_count,
+                                filesystem,
+                                mount_points,
+                                is_system_volume,
+                                bitlocker_probe: BitLockerProbeStatus::Unknown,
+                                bitlocker_diag: None,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        buf.fill(0);
+        // SAFETY: find_raw valid until _find_guard drops.
+        if unsafe { FindNextVolumeW(find_raw, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            // SAFETY: immediate call after failure.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_FILES {
+                break;
+            }
+            return Err(format!("FindNextVolumeW 失败（Win32 错误码 {err}）"));
+        }
+    }
+    volumes.sort_by_key(|v| (v.starting_offset, v.device_path.clone()));
+    Ok(volumes)
+}
+
+struct WinPartitionShiftBackend {
+    disk_handle: OwnedHandle,
+}
+
+impl PartitionShiftBackend for WinPartitionShiftBackend {
+    fn update_partition_starting_offset(
+        &mut self,
+        partition_number: u32,
+        expected_starting_offset: u64,
+        expected_partition_length: u64,
+        new_starting_offset: u64,
+        new_hidden_sectors: u32,
+    ) -> Result<PartitionTableUpdateOutcome, BackendIoError> {
+        const HEADER_SIZE: usize = 48;
+        const ENTRY_SIZE: usize = 144;
+        let mut raw = query_raw_drive_layout(self.disk_handle.raw())
+            .map_err(|m| BackendIoError::new(None, m))?;
+        if raw.len() < HEADER_SIZE {
+            return Err(BackendIoError::new(None, "原始布局缓冲不足 48 字节"));
+        }
+        let part_count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let max_fit = (raw.len() - HEADER_SIZE) / ENTRY_SIZE;
+        let count = part_count.min(max_fit);
+
+        let mut target_slot: Option<(usize, u32, bool)> = None;
+        for i in 0..count {
+            let base = HEADER_SIZE + i * ENTRY_SIZE;
+            raw[base + 28] = 0; // Clear RewritePartition on ALL slots first.
+            let entry_style = u32::from_le_bytes(raw[base..base + 4].try_into().unwrap());
+            let start = i64::from_le_bytes(raw[base + 8..base + 16].try_into().unwrap());
+            let len = i64::from_le_bytes(raw[base + 16..base + 24].try_into().unwrap());
+            let pnum = u32::from_le_bytes(raw[base + 24..base + 28].try_into().unwrap());
+            if pnum == partition_number && len > 0 && start > 0 {
+                let start_u64 = start as u64;
+                let len_u64 = len as u64;
+                if len_u64 != expected_partition_length {
+                    return Err(BackendIoError::new(
+                        None,
+                        format!(
+                            "SET_DRIVE_LAYOUT_EX 前复核检测到分区长度漂移（实时 {len_u64} != 预期 {expected_partition_length}）"
+                        ),
+                    ));
+                }
+                if start_u64 == new_starting_offset {
+                    target_slot = Some((i, entry_style, true));
+                } else if start_u64 == expected_starting_offset {
+                    target_slot = Some((i, entry_style, false));
+                } else {
+                    return Err(BackendIoError::new(
+                        None,
+                        format!(
+                            "SET_DRIVE_LAYOUT_EX 前复核检测到起始偏移漂移（实时 0x{start_u64:X}）"
+                        ),
+                    ));
+                }
+            }
+        }
+        let Some((slot, entry_style, already_at_target)) = target_slot else {
+            return Err(BackendIoError::new(
+                None,
+                format!("SET_DRIVE_LAYOUT_EX 未找到目标分区 #{partition_number}"),
+            ));
+        };
+        if already_at_target {
+            return Ok(PartitionTableUpdateOutcome::AlreadyAtTarget);
+        }
+
+        let new_start_i64 = i64::try_from(new_starting_offset)
+            .map_err(|_| BackendIoError::new(None, "new_starting_offset 溢出"))?;
+        let base = HEADER_SIZE + slot * ENTRY_SIZE;
+        raw[base + 8..base + 16].copy_from_slice(&new_start_i64.to_le_bytes());
+        raw[base + 28] = 1; // RewritePartition = TRUE on target slot ONLY.
+        // MBR: sync HiddenSectors at PARTITION_INFORMATION_EX offset 32 + 4 = 36.
+        // GPT: preserve PartitionType, PartitionId, Attributes, and Name bytes verbatim!
+        if entry_style == 0 {
+            raw[base + 36..base + 40].copy_from_slice(&new_hidden_sectors.to_le_bytes());
+        }
+
+        let mut returned = 0u32;
+        // SAFETY: raw buffer preserves every untouched slot verbatim with exact layout length.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.disk_handle.raw(),
+                IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+                raw.as_ptr().cast::<c_void>(),
+                raw.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                "IOCTL_DISK_SET_DRIVE_LAYOUT_EX(右移更新偏移) 失败",
+            ))
+        } else {
+            Ok(PartitionTableUpdateOutcome::Updated)
+        }
+    }
+
+    fn find_volume_at_offset(
+        &mut self,
+        disk_number: u32,
+        starting_offset: u64,
+        partition_length: u64,
+    ) -> Result<Option<LiveVolumeInfo>, BackendIoError> {
+        let vols = enumerate_disk_volumes_basic(disk_number)
+            .map_err(|m| BackendIoError::new(None, m))?;
+        Ok(vols.into_iter().find(|v| {
+            v.starting_offset == starting_offset && v.extent_length == partition_length
+        }))
+    }
+
+    fn restore_mount_point(
+        &mut self,
+        volume_guid_path: &str,
+        mount_point: &str,
+        previous_volume_guid_path: Option<&str>,
+    ) -> Result<(), BackendIoError> {
+        let mut mp = mount_point.trim().to_string();
+        if !mp.ends_with('\\') {
+            mp.push('\\');
+        }
+        let mut vguid = volume_guid_path.trim().to_string();
+        if !vguid.ends_with('\\') {
+            vguid.push('\\');
+        }
+        let mp_w = to_wide_null(&mp);
+        let vg_w = to_wide_null(&vguid);
+
+        // SAFETY: both strings are NUL-terminated UTF-16 paths with trailing backslashes.
+        if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vg_w.as_ptr()) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: immediate call after failure.
+        let mut last_err = unsafe { GetLastError() };
+
+        // On MBR/GPT conversion or shift, changing style/StartingOffset generates a new Volume GUID
+        // while leaving the old drive letter bound to the stale dead GUID or assigning a conflicting
+        // temporary letter to the new GUID. Clean only verified stale/conflicting bindings.
+        if let Some(prev_guid) = previous_volume_guid_path {
+            let mut cur_buf = [0u16; 128];
+            // SAFETY: mp_w is NUL-terminated; cur_buf has 128 writable u16s.
+            let got = unsafe {
+                GetVolumeNameForVolumeMountPointW(
+                    mp_w.as_ptr(),
+                    cur_buf.as_mut_ptr(),
+                    cur_buf.len() as u32,
+                )
+            };
+            let stale_matches = got != 0
+                && wide_buf_to_opt_string(&cur_buf).is_some_and(|cur| {
+                    normalize_volume_device_id(&cur) == normalize_volume_device_id(prev_guid)
+                });
+            if stale_matches {
+                // SAFETY: mp_w is NUL-terminated and verified to hold only the stale previous GUID.
+                let _ = unsafe { DeleteVolumeMountPointW(mp_w.as_ptr()) };
+                // SAFETY: retry SetVolumeMountPointW after removing stale binding.
+                if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vg_w.as_ptr()) } != 0 {
+                    return Ok(());
+                }
+                // SAFETY: immediate call after failure.
+                last_err = unsafe { GetLastError() };
+            }
+        }
+
+        // If target is a drive-letter root and this volume already holds a different auto-assigned
+        // drive letter, remove that temporary drive letter and retry.
+        let is_drive_letter_root = {
+            let b = mp.as_bytes();
+            b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        };
+        if is_drive_letter_root {
+            let existing_mps = query_volume_mount_points(&vguid);
+            let mut removed_temp = false;
+            for existing in existing_mps {
+                let eb = existing.trim().as_bytes();
+                let existing_is_drive =
+                    eb.len() == 3 && eb[0].is_ascii_alphabetic() && eb[1] == b':' && eb[2] == b'\\';
+                if existing_is_drive && !existing.trim().eq_ignore_ascii_case(mp.trim()) {
+                    let ex_w = to_wide_null(existing.trim());
+                    // SAFETY: ex_w is NUL-terminated drive letter belonging to `vguid`.
+                    if unsafe { DeleteVolumeMountPointW(ex_w.as_ptr()) } != 0 {
+                        removed_temp = true;
+                    }
+                }
+            }
+            if removed_temp {
+                // SAFETY: retry SetVolumeMountPointW after clearing temporary auto-assigned letter.
+                if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vg_w.as_ptr()) } != 0 {
+                    return Ok(());
+                }
+                // SAFETY: immediate call after failure.
+                let retry_err = unsafe { GetLastError() };
+                return Err(BackendIoError::new(
+                    Some(retry_err),
+                    format!("清理临时盘符后 SetVolumeMountPointW({mp}, {vguid}) 仍失败"),
+                ));
+            }
+        }
+
+        Err(BackendIoError::new(
+            Some(last_err),
+            format!("SetVolumeMountPointW({mp}, {vguid}) 失败"),
+        ))
+    }
+
+    fn remove_mount_point_if_bound(
+        &mut self,
+        expected_volume_guid_path: &str,
+        mount_point: &str,
+    ) -> Result<(), BackendIoError> {
+        let mut mp = mount_point.trim().to_string();
+        if !mp.ends_with('\\') {
+            mp.push('\\');
+        }
+        let mp_w = to_wide_null(&mp);
+        let mut cur_buf = [0u16; 128];
+        // SAFETY: mp_w is NUL-terminated; cur_buf holds 128 writable u16s.
+        let got = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                mp_w.as_ptr(),
+                cur_buf.as_mut_ptr(),
+                cur_buf.len() as u32,
+            )
+        };
+        if got == 0 {
+            return Ok(());
+        }
+        let matches = wide_buf_to_opt_string(&cur_buf).is_some_and(|cur| {
+            normalize_volume_device_id(&cur)
+                == normalize_volume_device_id(expected_volume_guid_path)
+        });
+        if matches {
+            // SAFETY: verified `mp` currently binds strictly to `expected_volume_guid_path`.
+            if unsafe { DeleteVolumeMountPointW(mp_w.as_ptr()) } == 0 {
+                // SAFETY: immediate call after failure.
+                let err = unsafe { GetLastError() };
+                return Err(BackendIoError::new(
+                    Some(err),
+                    format!("DeleteVolumeMountPointW({mp}) 失败"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+struct WinReCliController;
+
+impl WinReCliController {
+    fn reagentc_exe_path() -> Result<String, String> {
+        let mut buf = [0u16; 260];
+        // SAFETY: buffer size passed in u16 elements.
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || len as usize >= buf.len() {
+            return Err("无法解析系统 Windows 目录以定位 System32\\reagentc.exe".to_string());
+        }
+        let win_dir = String::from_utf16_lossy(&buf[..len as usize]);
+        let win_dir = win_dir.trim_end_matches('\\');
+        Ok(format!(r"{win_dir}\System32\reagentc.exe"))
+    }
+
+    fn run_reagentc(arg: &str) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = Self::reagentc_exe_path()?;
+        let output = Command::new(&exe)
+            .arg(arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 {exe} {arg} 失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(format!(
+                "{exe} {arg} 返回非零退出码 {:?}：{stdout} {stderr}",
+                output.status.code()
+            ));
+        }
+        Ok(stdout)
+    }
+}
+
+impl WinReController for WinReCliController {
+    fn query_active_winre_partition(&mut self) -> Result<Option<(u32, u32)>, String> {
+        let stdout = Self::run_reagentc("/info")?;
+        Ok(parse_reagentc_info_output(&stdout))
+    }
+
+    fn disable_winre(&mut self) -> Result<(), String> {
+        let _ = Self::run_reagentc("/disable")?;
+        Ok(())
+    }
+
+    fn enable_winre(&mut self) -> Result<(), String> {
+        let _ = Self::run_reagentc("/enable")?;
+        Ok(())
+    }
+}
+
+fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskOpReceipt {
+    let writable = plan.operation.is_disk_write();
+    let mut device = match WinBlockDevice::open(plan.target_disk_number, writable) {
+        Ok(d) => d,
+        Err(e) => {
+            return DiskOpReceipt {
+                plan_version: PLAN_VERSION,
+                op_id: plan.op_id.clone(),
+                plan_sha256: plan.plan_sha256.clone(),
+                ok: false,
+                stage: "open_disk".to_string(),
+                error_code: Some("OPEN_PHYSICAL_DRIVE_FAILED".to_string()),
+                message: e,
+                warnings: Vec::new(),
+                bitlocker_status: HelperBitLockerStatus::Unknown,
+                snapshot_sha256: None,
+                snapshot_matches_live_layout: None,
+                restored_segment_count: None,
+                verified_virtual_disk: None,
+                diagnostics: None,
+                resize_result: None,
+                shift_result: None,
+                convert_result: None,
+            };
+        }
+    };
+    let dup_resize = match device.duplicate_handle() {
+        Ok(h) => h,
+        Err(e) => {
+            return DiskOpReceipt {
+                plan_version: PLAN_VERSION,
+                op_id: plan.op_id.clone(),
+                plan_sha256: plan.plan_sha256.clone(),
+                ok: false,
+                stage: "open_disk".to_string(),
+                error_code: Some("OPEN_PHYSICAL_DRIVE_FAILED".to_string()),
+                message: e,
+                warnings: Vec::new(),
+                bitlocker_status: HelperBitLockerStatus::Unknown,
+                snapshot_sha256: None,
+                snapshot_matches_live_layout: None,
+                restored_segment_count: None,
+                verified_virtual_disk: None,
+                diagnostics: None,
+                resize_result: None,
+                shift_result: None,
+                convert_result: None,
+            };
+        }
+    };
+    let dup_shift = match device.duplicate_handle() {
+        Ok(h) => h,
+        Err(e) => {
+            return DiskOpReceipt {
+                plan_version: PLAN_VERSION,
+                op_id: plan.op_id.clone(),
+                plan_sha256: plan.plan_sha256.clone(),
+                ok: false,
+                stage: "open_disk".to_string(),
+                error_code: Some("OPEN_PHYSICAL_DRIVE_FAILED".to_string()),
+                message: e,
+                warnings: Vec::new(),
+                bitlocker_status: HelperBitLockerStatus::Unknown,
+                snapshot_sha256: None,
+                snapshot_matches_live_layout: None,
+                restored_segment_count: None,
+                verified_virtual_disk: None,
+                diagnostics: None,
+                resize_result: None,
+                shift_result: None,
+                convert_result: None,
+            };
+        }
+    };
+    let mut resize_backend = WinVolumeResizeBackend {
+        disk_handle: dup_resize,
+    };
+    let mut shift_backend = WinPartitionShiftBackend {
+        disk_handle: dup_shift,
+    };
+    let mut winre_ctrl = WinReCliController;
+    let mut locker = WinVolumeLocker;
+    let resolver = WinRollbackPathResolver;
+    execute_plan_streaming_full(
+        plan,
+        &mut device,
+        &mut locker,
+        &resolver,
+        &mut resize_backend,
+        &mut shift_backend,
+        &mut winre_ctrl,
+        progress,
+    )
+}
+
+/// Strictly One-Shot Windows CLI entry for `reposlim-diskops.exe` with streaming progress/heartbeat.
+pub fn run_windows_cli(args: &[OsString]) -> i32 {
+    let Some(cli) = parse_cli_args(args) else {
+        return 2;
+    };
+
+    let Ok(pipe_handle) = connect_client_pipe(
+        &cli.pipe_name,
+        Duration::from_millis(u64::from(IPC_HANDSHAKE_TIMEOUT_MS)),
+    ) else {
+        return 3;
+    };
+
+    // Hard server PID verification prevents local impersonating pipe servers.
+    let mut server_pid = 0u32;
+    // SAFETY: pipe_handle is connected and valid.
+    let got_pid = unsafe { GetNamedPipeServerProcessId(pipe_handle.raw(), &mut server_pid) };
+    if got_pid == 0 || server_pid != cli.parent_pid {
+        return 4;
+    }
+
+    let Ok(io_event) = create_manual_reset_event() else {
+        return 5;
+    };
+
+    let mut stream = OverlappedClientPipe {
+        pipe: pipe_handle,
+        io_event,
+        timeout_ms: IPC_HANDSHAKE_TIMEOUT_MS,
+    };
+
+    let helper_pid = std::process::id();
+    let res = run_helper_streaming(
+        &mut stream,
+        cli.parent_pid,
+        helper_pid,
+        &cli.session_nonce,
+        execute_windows_plan,
+    );
+
+    // Explicitly drop pipe stream before exiting (zero persistence).
+    drop(stream);
+    if res.is_ok() {
+        0
+    } else {
+        6
+    }
+}
+
+#[cfg(test)]
+mod win_abi_tests {
+    use super::*;
+    use windows_sys::Win32::System::Ioctl::{
+        PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
+    };
+
+    #[test]
+    fn win32_resize_abi_sizes_and_offsets_match_x64() {
+        assert_eq!(size_of::<ShrinkVolumeInformation>(), 24);
+        assert_eq!(offset_of!(ShrinkVolumeInformation, shrink_request_type), 0);
+        assert_eq!(offset_of!(ShrinkVolumeInformation, flags), 8);
+        assert_eq!(offset_of!(ShrinkVolumeInformation, new_number_of_sectors), 16);
+
+        assert_eq!(size_of::<MoveFileData>(), 32);
+        assert_eq!(offset_of!(MoveFileData, file_handle), 0);
+        assert_eq!(offset_of!(MoveFileData, starting_vcn), 8);
+        assert_eq!(offset_of!(MoveFileData, starting_lcn), 16);
+        assert_eq!(offset_of!(MoveFileData, cluster_count), 24);
+
+        assert_eq!(size_of::<StartingVcnInput>(), 8);
+        assert_eq!(size_of::<DiskGrowPartition>(), 16);
+        assert_eq!(offset_of!(DiskGrowPartition, partition_number), 0);
+        assert_eq!(offset_of!(DiskGrowPartition, bytes_to_grow), 8);
+
+        assert_eq!(size_of::<PARTITION_INFORMATION_EX>(), 144);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, PartitionStyle), 0);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, StartingOffset), 8);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, PartitionLength), 16);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, PartitionNumber), 24);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, RewritePartition), 28);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_EX, Anonymous), 32);
+
+        assert_eq!(offset_of!(PARTITION_INFORMATION_MBR, PartitionType), 0);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_MBR, BootIndicator), 1);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_MBR, RecognizedPartition), 2);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_MBR, HiddenSectors), 4);
+
+        assert_eq!(size_of::<PARTITION_INFORMATION_GPT>(), 112);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_GPT, PartitionType), 0);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_GPT, PartitionId), 16);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_GPT, Attributes), 32);
+        assert_eq!(offset_of!(PARTITION_INFORMATION_GPT, Name), 40);
+
+        assert_eq!(offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry), 48);
+        assert_eq!(size_of::<NTFS_VOLUME_DATA_BUFFER>(), 96);
+    }
+
+    #[test]
+    fn cli_args_parser_enforces_strict_pipe_prefix_and_nonce() {
+        let valid_nonce = "0123456789abcdef0123456789abcdef";
+        let valid_pipe = format!(r"\\.\pipe\RepoSlim_DiskOps_4242_{valid_nonce}");
+        let args = vec![
+            OsString::from("--parent-pid"),
+            OsString::from("4242"),
+            OsString::from("--pipe"),
+            OsString::from(&valid_pipe),
+            OsString::from("--nonce"),
+            OsString::from(valid_nonce),
+        ];
+        assert!(parse_cli_args(&args).is_some());
+
+        // Mismatched PID in pipe name must fail.
+        let bad_pipe = format!(r"\\.\pipe\RepoSlim_DiskOps_9999_{valid_nonce}");
+        let bad_args = vec![
+            OsString::from("--parent-pid"),
+            OsString::from("4242"),
+            OsString::from("--pipe"),
+            OsString::from(&bad_pipe),
+            OsString::from("--nonce"),
+            OsString::from(valid_nonce),
+        ];
+        assert!(parse_cli_args(&bad_args).is_none());
+    }
+}

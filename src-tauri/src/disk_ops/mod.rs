@@ -1,0 +1,390 @@
+//! Main-app client for the physically isolated One-Shot `reposlim-diskops.exe` helper.
+//!
+//! Compile-time physical isolation invariant:
+//! - Depends ONLY on `diskops-proto` (NEVER depends on `diskops-helper`).
+//! - Contains ZERO physical disk `GENERIC_WRITE` handles and ZERO write-to-disk IOCTLs.
+//! - Acquires `DiskTaskGate` before spawning the One-Shot UAC helper and holds the RAII guard
+//!   until execution completes, fails, times out, or panics.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub mod artifacts;
+pub mod commands;
+#[cfg(windows)]
+mod win_client;
+
+pub use diskops_proto::{
+    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult,
+    DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpProgress,
+    DiskOpReceipt, HelperBitLockerStatus, HelperPipeMessage, PartitionLocator, PartitionShrinkPath,
+    PartitionStyle, ResizeOpResult, RollbackScope, ShiftJournalPhase, ShiftJournalRecord,
+    ShiftOpResult, ShrinkBlockerInfo, SnapshotManifest, IPC_HEARTBEAT_TIMEOUT_MS,
+};
+
+use crate::disk_gate::{key_for_physical_disk, DiskLockKey, DiskTaskGate, DiskTaskGuard, DiskTaskKind};
+use crate::disk_smart::partition::{DiskHardwareFingerprint, PartitionTableStyle};
+use crate::rules::is_symlink_or_reparse;
+
+/// Global mutual-exclusion lock key ensuring at most one DiskOps task executes at a time
+/// across all physical disks (prevents overlapping UAC prompts and cross-disk race conditions).
+pub const DISKOPS_GLOBAL_LOCK_KEY: &str = "__DISKOPS_GLOBAL__";
+
+/// Structured error code returned on non-Windows platforms.
+pub const ERR_UNSUPPORTED_PLATFORM: &str = "UNSUPPORTED_PLATFORM";
+
+/// Structured error code returned when `DiskTaskGate` refuses a conflicting task.
+pub const ERR_DISK_TASK_GATE_BUSY: &str = "DISK_TASK_GATE_BUSY";
+
+/// Returns the global DiskOps lock key used to serialize all DiskOps tasks.
+pub fn key_for_diskops_global() -> DiskLockKey {
+    DiskLockKey::VolumeRoot(DISKOPS_GLOBAL_LOCK_KEY.to_string())
+}
+
+/// Returns `[PhysicalDisk(target_disk_number), VolumeRoot("__DISKOPS_GLOBAL__")]`.
+/// Because `PhysicalDisk` orders before `VolumeRoot` in `BTreeSet`, conflicts on a busy
+/// physical disk still report that disk first while any concurrent DiskOps task on another
+/// disk is immediately rejected via the global key.
+pub fn diskops_lock_keys(target_disk_number: u32) -> [DiskLockKey; 2] {
+    [
+        key_for_physical_disk(target_disk_number),
+        key_for_diskops_global(),
+    ]
+}
+
+/// Binary name of the physically isolated DiskOps helper executable.
+#[cfg(windows)]
+pub const DISKOPS_HELPER_BIN_NAME: &str = "reposlim-diskops.exe";
+#[cfg(not(windows))]
+pub const DISKOPS_HELPER_BIN_NAME: &str = "reposlim-diskops";
+
+/// Converts a Stage 1 [`DiskHardwareFingerprint`] into a Stage 2 [`DiskFingerprint`] 1:1.
+pub fn fingerprint_from_stage1(fp: &DiskHardwareFingerprint) -> DiskFingerprint {
+    let partition_style = match fp.partition_style {
+        PartitionTableStyle::Gpt => PartitionStyle::Gpt,
+        PartitionTableStyle::Mbr => PartitionStyle::Mbr,
+        PartitionTableStyle::Raw => PartitionStyle::Raw,
+        PartitionTableStyle::Unknown => PartitionStyle::Unknown,
+    };
+    DiskFingerprint {
+        serial_number: fp.serial_number.clone(),
+        disk_length_bytes: fp.disk_length_bytes,
+        partition_style,
+        disk_id: fp.disk_id.clone(),
+        raw_layout_sha256: fp.raw_layout_sha256.clone(),
+    }
+}
+
+/// Binary name of the target-triple-qualified Windows sidecar executable.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const DISKOPS_SIDECAR_BIN_NAME: &str = "reposlim-diskops-x86_64-pc-windows-msvc.exe";
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const DISKOPS_SIDECAR_BIN_NAME: &str = "reposlim-diskops-aarch64-pc-windows-msvc.exe";
+#[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub const DISKOPS_SIDECAR_BIN_NAME: &str = "reposlim-diskops";
+
+/// Resolves the `reposlim-diskops` helper binary path safely:
+/// 1. Explicit caller-provided override path (if any),
+/// 2. Sibling next to `current_exe()` (plain name, then target-triple sidecar name),
+/// 3. In dev builds (`debug_assertions`), sibling `target/{debug,release}` and
+///    `src-tauri/binaries/` sidecar fallback.
+///
+/// Rejects symlinks / NTFS reparse points so an attacker cannot swap the binary via link spoofing.
+pub fn resolve_diskops_helper_path(explicit_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(override_path) = explicit_override {
+        return validate_helper_binary_candidate(override_path);
+    }
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前程序路径以定位 {DISKOPS_HELPER_BIN_NAME}：{e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "当前程序路径缺少父目录".to_string())?;
+
+    let mut candidates = vec![exe_dir.join(DISKOPS_HELPER_BIN_NAME)];
+    if DISKOPS_SIDECAR_BIN_NAME != DISKOPS_HELPER_BIN_NAME {
+        candidates.push(exe_dir.join(DISKOPS_SIDECAR_BIN_NAME));
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        if let Some(target_dir) = exe_dir.parent() {
+            candidates.push(target_dir.join("debug").join(DISKOPS_HELPER_BIN_NAME));
+            candidates.push(target_dir.join("release").join(DISKOPS_HELPER_BIN_NAME));
+        }
+        let manifest_binaries = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(DISKOPS_SIDECAR_BIN_NAME);
+        candidates.push(manifest_binaries);
+    }
+
+    for candidate in &candidates {
+        if candidate.exists() {
+            return validate_helper_binary_candidate(candidate);
+        }
+    }
+
+    Err(format!(
+        "未找到独立写盘底座可执行文件 {DISKOPS_HELPER_BIN_NAME}（已检查同目录、sidecar 目录及开发构建目录）"
+    ))
+}
+
+fn validate_helper_binary_candidate(path: &Path) -> Result<PathBuf, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("无法访问写盘助手路径（{}）：{e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "拒绝加载符号链接或重解析点伪装的写盘助手：{}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("写盘助手路径不是常规可执行文件：{}", path.display()));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Executes an already-sealed [`DiskOpPlan`] while the caller holds an active `DiskTaskGuard`.
+/// Prevents double-locking when a Tauri command holds the lease across pre-checks and execution.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn execute_sealed_plan_streaming_with_lease<F>(
+    _lease: &DiskTaskGuard,
+    plan: &DiskOpPlan,
+    helper_override: Option<&Path>,
+    on_progress: F,
+) -> Result<DiskOpReceipt, String>
+where
+    F: FnMut(DiskOpProgress),
+{
+    plan.verify_integrity().map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    {
+        let helper_path = resolve_diskops_helper_path(helper_override)?;
+        win_client::run_oneshot_elevated_helper_streaming(&helper_path, plan, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (helper_override, on_progress);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 独立写盘底座 reposlim-diskops"
+        ))
+    }
+}
+
+/// Builds a sealed [`DiskOpPlan`] and executes it via One-Shot UAC `reposlim-diskops.exe`
+/// strictly under `DiskTaskGate` mutual exclusion, forwarding streaming progress/heartbeat
+/// frames to `on_progress` until the terminal receipt arrives and the helper exits.
+pub fn execute_diskops_plan_streaming<F>(
+    gate: &DiskTaskGate,
+    draft: DiskOpPlanDraft,
+    helper_override: Option<&Path>,
+    on_progress: F,
+) -> Result<DiskOpReceipt, String>
+where
+    F: FnMut(DiskOpProgress),
+{
+    let plan = DiskOpPlan::seal(draft).map_err(|e| e.to_string())?;
+    let detail = format!(
+        "PhysicalDrive{} ({:?})",
+        plan.target_disk_number, plan.operation
+    );
+    let lease = gate
+        .try_acquire(
+            diskops_lock_keys(plan.target_disk_number),
+            DiskTaskKind::DiskOpsHelper,
+            detail,
+        )
+        .map_err(|conflict| format!("{ERR_DISK_TASK_GATE_BUSY}: {conflict}"))?;
+
+    let helper_path = resolve_diskops_helper_path(helper_override)?;
+
+    #[cfg(windows)]
+    {
+        let _ = lease;
+        win_client::run_oneshot_elevated_helper_streaming(&helper_path, &plan, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (lease, helper_path, on_progress);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 独立写盘底座 reposlim-diskops"
+        ))
+    }
+}
+
+/// Builds a sealed [`DiskOpPlan`] and executes it via One-Shot UAC `reposlim-diskops.exe`
+/// strictly under `DiskTaskGate` mutual exclusion, discarding intermediate progress frames.
+pub fn execute_diskops_plan_guarded(
+    gate: &DiskTaskGate,
+    draft: DiskOpPlanDraft,
+    helper_override: Option<&Path>,
+) -> Result<DiskOpReceipt, String> {
+    execute_diskops_plan_streaming(gate, draft, helper_override, |_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk_gate::{DiskLockKey, DiskTaskKind};
+    use tempfile::TempDir;
+
+    fn sample_draft(disk: u32) -> DiskOpPlanDraft {
+        DiskOpPlanDraft {
+            op_id: "stage2-dryrun-001".to_string(),
+            target_disk_number: disk,
+            expected_fingerprint: DiskFingerprint {
+                serial_number: Some("TEST-SN-01".to_string()),
+                disk_length_bytes: 1024 * 1024 * 64,
+                partition_style: PartitionStyle::Gpt,
+                disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+                raw_layout_sha256: "a".repeat(64),
+            },
+            operation: DiskOpKind::VerifyPlanDryRun,
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::WholeDiskTableChange,
+            require_virtual_disk_only: true,
+        }
+    }
+
+    #[test]
+    fn disk_task_gate_blocks_concurrent_diskops_and_releases_on_missing_helper() {
+        let gate = DiskTaskGate::new();
+        let active = gate
+            .try_acquire(
+                [DiskLockKey::PhysicalDisk(5)],
+                DiskTaskKind::SurfaceScan,
+                "PhysicalDrive5",
+            )
+            .expect("initial lock");
+
+        let err = execute_diskops_plan_guarded(&gate, sample_draft(5), None)
+            .expect_err("must reject when target disk is busy");
+        assert!(err.contains("物理磁盘 5"));
+
+        drop(active);
+
+        // With non-existent override path, call fails before UAC and MUST release DiskTaskGate.
+        let tmp = TempDir::new().expect("tempdir");
+        let missing = tmp.path().join("does-not-exist.exe");
+        let err = execute_diskops_plan_guarded(&gate, sample_draft(5), Some(&missing))
+            .expect_err("missing helper must fail cleanly");
+        assert!(err.contains("无法访问写盘助手路径"));
+        assert!(
+            gate.active_locks().is_empty(),
+            "DiskTaskGate must be released immediately on failure"
+        );
+
+        let mut progress_count = 0usize;
+        let err_stream =
+            execute_diskops_plan_streaming(&gate, sample_draft(5), Some(&missing), |_| {
+                progress_count += 1;
+            })
+            .expect_err("streaming call with missing helper must fail cleanly");
+        assert!(err_stream.contains("无法访问写盘助手路径"));
+        assert_eq!(progress_count, 0);
+        assert!(
+            gate.active_locks().is_empty(),
+            "DiskTaskGate must be released after streaming failure"
+        );
+    }
+
+    #[test]
+    fn resolve_helper_accepts_regular_file_and_converts_stage1_fingerprint() {
+        let tmp = TempDir::new().expect("tempdir");
+        let fake_bin = tmp.path().join(DISKOPS_HELPER_BIN_NAME);
+        fs::write(&fake_bin, b"stub").expect("write stub");
+        let resolved =
+            resolve_diskops_helper_path(Some(&fake_bin)).expect("regular file must resolve");
+        assert_eq!(resolved, fake_bin);
+
+        let stage1 = DiskHardwareFingerprint {
+            serial_number: Some("SN-99".to_string()),
+            disk_length_bytes: 512 * 1024,
+            partition_style: PartitionTableStyle::Mbr,
+            disk_id: Some("0xCAFEBABE".to_string()),
+            raw_layout_sha256: "b".repeat(64),
+        };
+        let converted = fingerprint_from_stage1(&stage1);
+        assert_eq!(converted.serial_number, stage1.serial_number);
+        assert_eq!(converted.disk_length_bytes, stage1.disk_length_bytes);
+        assert_eq!(converted.partition_style, PartitionStyle::Mbr);
+        assert_eq!(converted.disk_id, stage1.disk_id);
+        assert_eq!(converted.raw_layout_sha256, stage1.raw_layout_sha256);
+    }
+
+    #[test]
+    fn diskops_global_key_blocks_concurrent_tasks_even_on_different_disks() {
+        let gate = DiskTaskGate::new();
+        let active = gate
+            .try_acquire(
+                diskops_lock_keys(1),
+                DiskTaskKind::DiskOpsHelper,
+                "PhysicalDrive1",
+            )
+            .expect("first diskops lease");
+
+        let conflict = gate
+            .try_acquire(
+                diskops_lock_keys(2),
+                DiskTaskKind::DiskOpsHelper,
+                "PhysicalDrive2",
+            )
+            .err()
+            .expect("second diskops lease on different disk must conflict via global key");
+        assert_eq!(conflict.key, key_for_diskops_global());
+
+        // Non-diskops read-only scan on unrelated disk 2 must still work.
+        let unrelated = gate
+            .try_acquire(
+                [DiskLockKey::PhysicalDisk(2)],
+                DiskTaskKind::SurfaceScan,
+                "PhysicalDrive2",
+            )
+            .expect("unrelated disk surface scan must remain independent");
+
+        drop(unrelated);
+        drop(active);
+        assert!(gate.active_locks().is_empty());
+    }
+
+    #[test]
+    fn stage1_verified_fingerprint_matches_diskops_proto_1_to_1() {
+        use crate::disk_smart::partition::{
+            parse_raw_drive_layout_ex_bytes, try_build_verified_hardware_fingerprint,
+        };
+        const DISK_LEN: u64 = 4_294_967_296;
+        let mut raw = vec![0u8; 48 + 144];
+        raw[0..4].copy_from_slice(&1u32.to_le_bytes()); // GPT
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        raw[12..14].copy_from_slice(&0x9ABCu16.to_le_bytes());
+        raw[14..16].copy_from_slice(&0xDEF0u16.to_le_bytes());
+        raw[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let e = &mut raw[48..48 + 144];
+        e[0..4].copy_from_slice(&1u32.to_le_bytes());
+        e[8..16].copy_from_slice(&(16_777_216i64).to_le_bytes());
+        e[16..24].copy_from_slice(&(4_278_173_184i64).to_le_bytes());
+        e[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+        let parsed = parse_raw_drive_layout_ex_bytes(&raw).expect("parse raw layout");
+        let stage1 = try_build_verified_hardware_fingerprint(
+            Some("  VHD-SN-4G  ".to_string()),
+            Some(DISK_LEN),
+            &parsed,
+        )
+        .expect("verified fingerprint");
+        let converted = fingerprint_from_stage1(&stage1);
+        let helper_fp = DiskFingerprint {
+            serial_number: Some("VHD-SN-4G".to_string()),
+            disk_length_bytes: DISK_LEN,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("12345678-9abc-def0-0102-030405060708".to_string()),
+            raw_layout_sha256: diskops_proto::sha256_hex(&raw),
+        };
+        converted
+            .verify_against(&helper_fp)
+            .expect("stage1 fingerprint must match diskops-helper 1:1");
+    }
+}

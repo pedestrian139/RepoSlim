@@ -1,5 +1,7 @@
+pub mod mbr2gpt_audit;
 pub mod parser;
 pub mod partition;
+pub mod shrink_inspector;
 pub mod surface_scan;
 #[cfg(windows)]
 pub(crate) mod win_ioctl;

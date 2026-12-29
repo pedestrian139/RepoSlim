@@ -5,11 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "tsc && vite build",
     "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
-    "sandbox:reset": "node scripts/create-sandbox.mjs"
+    "sandbox:reset": "node scripts/create-sandbox.mjs",
+    "diskops:prepare-sidecar": "node scripts/prepare-diskops-sidecar.mjs",
+    "tauri:build:win-sidecar": "node scripts/prepare-diskops-sidecar.mjs && tauri build --config src-tauri/tauri.sidecar.windows.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

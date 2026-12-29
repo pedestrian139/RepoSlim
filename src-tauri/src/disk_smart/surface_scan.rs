@@ -1335,6 +1335,7 @@ mod win_reader {
         request: SurfaceScanRequest,
         app: tauri::AppHandle,
         state: tauri::State<'_, SurfaceScanState>,
+        disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
     ) -> Result<SurfaceScanProgress, String> {
         if request.physical_index > MAX_PHYSICAL_DRIVE_INDEX {
             return Err(format!("物理硬盘索引超出允许范围: {}", request.physical_index));
@@ -1352,6 +1353,7 @@ mod win_reader {
         let scan_id = state.next_scan_id.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         let running = Arc::clone(&state.running);
         let cancel_flag = Arc::clone(&state.cancel_flag);
+        let disk_gate_handle = disk_gate.inner().clone();
         let emitter = app.clone();
         let panic_emitter = app.clone();
         let panic_phys_idx = request.physical_index;
@@ -1395,6 +1397,18 @@ mod win_reader {
                 );
             });
 
+            let _disk_gate_guard = match disk_gate_handle.try_acquire(
+                [crate::disk_gate::key_for_physical_disk(request.physical_index)],
+                crate::disk_gate::DiskTaskKind::SurfaceScan,
+                format!("PhysicalDrive{}", request.physical_index),
+            ) {
+                Ok(g) => g,
+                Err(conflict) => {
+                    guard.disarm();
+                    return Err(conflict.to_string());
+                }
+            };
+
             let _sleep_guard = SleepInhibitGuard::acquire();
             let _priority_guard = ThreadPriorityGuard::lower();
 
@@ -1428,14 +1442,15 @@ pub async fn start_disk_surface_scan(
     request: SurfaceScanRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, SurfaceScanState>,
+    disk_gate: tauri::State<'_, crate::disk_gate::DiskTaskGate>,
 ) -> Result<SurfaceScanProgress, String> {
     #[cfg(windows)]
     {
-        win_reader::start_disk_surface_scan_windows(request, app, state).await
+        win_reader::start_disk_surface_scan_windows(request, app, state, disk_gate).await
     }
     #[cfg(not(windows))]
     {
-        let _ = (request, app, state);
+        let _ = (request, app, state, disk_gate);
         Err("当前平台暂不支持原生只读物理盘延迟扫描".to_string())
     }
 }

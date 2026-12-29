@@ -6,6 +6,7 @@ dist-ssr/
 
 # Rust / Tauri
 src-tauri/target/
+src-tauri/binaries/
 
 # Mock sandbox data (never commit generated test fixtures)
 sandbox-mock/

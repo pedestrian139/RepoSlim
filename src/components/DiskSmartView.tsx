@@ -52,11 +52,17 @@ import {
 import {
   cancelDiskSurfaceScan,
   onDiskSurfaceScanProgress,
+  onWindowCloseRequested,
   startDiskSurfaceScan,
 } from '../lib/tauri';
 import type { RuntimeOS } from '../types/contract';
+import { DiskOpsRecoveryPanel } from './DiskOpsRecoveryPanel';
+import { DiskOpsWizardPanel } from './DiskOpsWizardPanel';
 import type { ToastInput } from './DynamicIslandToast';
 import { Notice } from './Notice';
+import { Segmented } from './Segmented';
+
+type DiskSmartSubTab = 'health' | 'diskops' | 'recovery';
 
 type Props = {
   active: boolean;
@@ -113,6 +119,10 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
   const [surfaceProgress, setSurfaceProgress] = useState<SurfaceScanProgress | null>(null);
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
   const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
+  const [subTab, setSubTab] = useState<DiskSmartSubTab>('health');
+  const [wizardBusy, setWizardBusy] = useState(false);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const diskOpsBusy = wizardBusy || recoveryBusy;
   const initialLoadedRef = useRef(initialReport !== null);
   const startingScanRef = useRef(false);
   const cancellingScanRef = useRef(false);
@@ -194,6 +204,36 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
       }
     };
   }, [surfaceRunning]);
+
+  useEffect(() => {
+    if (!diskOpsBusy) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    onWindowCloseRequested((event) => {
+      event.preventDefault();
+      onNotify({
+        type: 'warning',
+        message: '底层磁盘安全操作正在执行，请等待回执完成后再关闭窗口',
+      });
+    })
+      .then((fn) => {
+        if (alive) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        /* ignore outside Tauri */
+      });
+    return () => {
+      alive = false;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, [diskOpsBusy, onNotify]);
 
   const handleOpenSurfaceScan = (physicalIndex?: number) => {
     if (physicalIndex !== undefined && !surfaceRunning) {
@@ -375,6 +415,41 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
           </section>
         ) : (
           <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Segmented
+                label="硬盘工具视图切换"
+                value={subTab}
+                options={[
+                  { value: 'health', label: '硬盘体检' },
+                  { value: 'diskops', label: '底层写盘向导' },
+                  { value: 'recovery', label: '断点续传与救盘' },
+                ]}
+                onChange={setSubTab}
+              />
+              {diskOpsBusy && (
+                <span className="rs-pill bg-warn/15 text-warn">写盘/恢复任务运行中</span>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-4" hidden={subTab !== 'diskops'}>
+              <DiskOpsWizardPanel
+                disks={report?.disks ?? []}
+                onRefreshDisks={() => void runScan(true)}
+                onBusyChange={setWizardBusy}
+                onNotify={onNotify}
+              />
+            </div>
+
+            <div className="flex flex-col gap-4" hidden={subTab !== 'recovery'}>
+              <DiskOpsRecoveryPanel
+                disks={report?.disks ?? []}
+                onRefreshDisks={() => void runScan(true)}
+                onBusyChange={setRecoveryBusy}
+                onNotify={onNotify}
+              />
+            </div>
+
+            <div className="flex flex-col gap-4" hidden={subTab !== 'health'}>
             {showElevationBanner && (
               <Notice tone="warn" title="当前为非管理员运行，部分硬盘需提权读取完整 S.M.A.R.T.">
                 基础型号、接口与容量信息不受影响；如需查看底层 NVMe/SATA 完整健康指标与坏扇区计数，请退出后右键 RepoSlim 选择「以管理员身份运行」。
@@ -1210,6 +1285,7 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                 })}
               </div>
             )}
+            </div>
           </>
         )}
       </div>

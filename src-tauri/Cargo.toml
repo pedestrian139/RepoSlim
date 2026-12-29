@@ -1,5 +1,19 @@
+[workspace]
+members = [
+    ".",
+    "crates/diskops-proto",
+    "crates/diskops-helper",
+]
+default-members = [
+    ".",
+    "crates/diskops-proto",
+    "crates/diskops-helper",
+]
+resolver = "2"
+
 [package]
 name = "reposlim"
+default-run = "reposlim"
 version = "1.7.0"
 description = "Cross-platform developer disk cleaner"
 authors = ["RepoSlim Contributors"]
@@ -23,6 +37,7 @@ trash = "5.4.0"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+diskops-proto = { path = "crates/diskops-proto" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
