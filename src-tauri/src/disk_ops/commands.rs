@@ -19,15 +19,17 @@ use diskops_proto::plan::MAX_OP_ID_LEN;
 use diskops_proto::{
     constant_time_eq, decode_and_verify_shift_journal, decode_and_verify_snapshot,
     BitLockerDiagnostics, DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
-    DiskOpProgress, DiskOpReceipt, HelperBitLockerStatus, PartitionStyle, RollbackScope,
-    ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
+    DiskOpReceipt, HelperBitLockerStatus, RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo,
+    SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
 };
+#[cfg(any(windows, test))]
+use diskops_proto::{DiskOpProgress, PartitionStyle};
 #[cfg(windows)]
 use diskops_proto::{MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES};
 
-use crate::disk_gate::{DiskTaskGate, DiskTaskKind};
+use crate::disk_gate::DiskTaskGate;
 #[cfg(windows)]
-use crate::disk_gate::DiskTaskGuard;
+use crate::disk_gate::{DiskTaskGuard, DiskTaskKind};
 use crate::disk_ops::artifacts::{
     validate_safe_artifact_file_path, RecoveryArtifactsScanResult,
 };

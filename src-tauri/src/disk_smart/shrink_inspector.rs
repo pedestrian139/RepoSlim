@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::disk_smart::current_unix_ms;
-use crate::recovery::win_volume::{normalize_drive_letter_input, parse_volume_bitmap_buffer};
+#[cfg(windows)]
+use crate::recovery::win_volume::normalize_drive_letter_input;
+use crate::recovery::win_volume::parse_volume_bitmap_buffer;
 
 /// Reusable single-window bitmap buffer size (2 MiB => 16,777,216 clusters = 64 GiB @ 4 KiB/cluster).
 pub const TAIL_BITMAP_WINDOW_BYTES: usize = 2 * 1024 * 1024;
@@ -558,6 +560,7 @@ where
     Ok((last_allocated, collected, truncated))
 }
 
+#[cfg(windows)]
 fn normalize_volume_device_target(raw: &str) -> Result<(String, String), String> {
     let trimmed = raw.trim();
     if trimmed.starts_with(r"\\?\Volume{") {
