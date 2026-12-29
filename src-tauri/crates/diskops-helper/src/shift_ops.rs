@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use diskops_proto::{
     compute_shift_chunk_size, constant_time_eq, decode_and_verify_shift_journal,
-    encode_shift_journal, evaluate_rollback_policy, sha256_hex, verify_snapshot_hardware_compat,
+    encode_shift_journal, evaluate_rollback_policy, sha256_hex,
+    validate_shift_disk_serial_requirement, verify_snapshot_hardware_compat,
     DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt,
     HelperBitLockerStatus, ProgressReporter, RollbackScope, ShiftJournalPhase, ShiftJournalRecord,
     ShiftOpResult, VerifiedShiftJournal, MAX_SHIFT_JOURNAL_BYTES, MIN_SHIFT_DISTANCE_BYTES,
@@ -22,9 +23,13 @@ use diskops_proto::{
 };
 
 use crate::block_device::{
-    BlockDevice, LiveDiskInspection, LiveVolumeInfo, RollbackPathResolver, VolumeLocker,
+    BitLockerProbeStatus, BlockDevice, LiveDiskInspection, LiveVolumeInfo, RollbackPathResolver,
+    VolumeLocker,
 };
-use crate::guards::{run_preflight_guards_stage3b, ResumeJournalContext};
+use crate::guards::{
+    boot_sector_has_any_bitlocker_signature, run_preflight_guards_stage3b,
+    validate_shift_geometry_bounds, ResumeJournalContext,
+};
 use crate::resize_ops::{
     execute_online_grow_with_pre_snapshot, execute_online_shrink_with_pre_snapshot,
     BackendIoError, VolumeResizeBackend,
@@ -505,6 +510,7 @@ struct ShiftExecInput<'a> {
     warnings: Vec<String>,
     diagnostics: DiskOpDiagnostics,
     is_virtual_disk: bool,
+    allow_unlocked_shift: bool,
     progress_base: f32,
     progress_span: f32,
 }
@@ -590,17 +596,85 @@ where
             | ShiftJournalPhase::UpdatingPartitionTable
     );
 
-    let mut locked_token = if needs_volume_lock && !input.live_target_volumes.is_empty() {
-        match locker.lock_and_dismount_all(&input.live_target_volumes) {
-            Ok(tok) => Some(tok),
-            Err(e) => {
+    let mut locked_token = if needs_volume_lock {
+        if input.live_target_volumes.is_empty() {
+            if !input.allow_unlocked_shift {
                 return Err(Box::new(make_shift_error_receipt(
                     plan,
                     "lock_volume",
-                    "TARGET_VOLUME_BUSY_CANNOT_LOCK",
-                    format!(
-                        "目标卷当前正被其他进程占用，无法完成 FSCTL_LOCK_VOLUME 锁卷（零扇区写入）：{e}"
-                    ),
+                    "TARGET_VOLUME_NOT_FOUND",
+                    "普通目标分区未枚举到可锁定的联机卷，严禁跳过锁卷进入无锁物理搬移（零扇区写入）"
+                        .to_string(),
+                    input.bitlocker_status,
+                    input.warnings,
+                    Some(input.diagnostics),
+                    Some(snap_sha),
+                    None,
+                )));
+            }
+            None
+        } else {
+            match locker.lock_and_dismount_all(&input.live_target_volumes) {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    return Err(Box::new(make_shift_error_receipt(
+                        plan,
+                        "lock_volume",
+                        "TARGET_VOLUME_BUSY_CANNOT_LOCK",
+                        format!(
+                            "目标卷当前正被其他进程占用，无法完成 FSCTL_LOCK_VOLUME 锁卷（零扇区写入）：{e}"
+                        ),
+                        input.bitlocker_status,
+                        input.warnings,
+                        Some(input.diagnostics),
+                        Some(snap_sha),
+                        None,
+                    )));
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    // Re-verify final partition layout under lock before persisting journal or writing any sector.
+    if needs_volume_lock {
+        let allow_new_offset = matches!(rec.phase, ShiftJournalPhase::UpdatingPartitionTable);
+        match device.query_live_layout_brief() {
+            Ok((style, _disk_id, parts)) => {
+                let slot_ok = style == rec.partition_style
+                    && parts.iter().any(|p| {
+                        p.partition_number == rec.partition_number
+                            && p.partition_length == rec.partition_length
+                            && (p.starting_offset == rec.old_starting_offset
+                                || (allow_new_offset
+                                    && p.starting_offset == rec.new_starting_offset))
+                    });
+                if !slot_ok {
+                    drop(locked_token);
+                    return Err(Box::new(make_shift_error_receipt(
+                        plan,
+                        "verify_layout",
+                        "POST_LOCK_LAYOUT_DRIFT",
+                        format!(
+                            "锁卷后复核检测到分区表漂移（分区 #{} 预期 old=0x{:X}, len={}），已中止且零写入",
+                            rec.partition_number, rec.old_starting_offset, rec.partition_length
+                        ),
+                        input.bitlocker_status,
+                        input.warnings,
+                        Some(input.diagnostics),
+                        Some(snap_sha),
+                        None,
+                    )));
+                }
+            }
+            Err(e) => {
+                drop(locked_token);
+                return Err(Box::new(make_shift_error_receipt(
+                    plan,
+                    "verify_layout",
+                    "POST_LOCK_LAYOUT_DRIFT",
+                    format!("锁卷后复核实时分区布局失败，已中止且零写入：{e}"),
                     input.bitlocker_status,
                     input.warnings,
                     Some(input.diagnostics),
@@ -609,9 +683,7 @@ where
                 )));
             }
         }
-    } else {
-        None
-    };
+    }
 
     // Persist initial journal checkpoint BEFORE touching any disk sector.
     if let Err(e) = persist_journal_atomically(input.journal_path, rec) {
@@ -1278,6 +1350,7 @@ where
             warnings,
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
+            allow_unlocked_shift: was_winre && *allow_inactive_winre,
             progress_base: 8.0,
             progress_span: 92.0,
         },
@@ -1522,6 +1595,7 @@ where
             warnings,
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
+            allow_unlocked_shift: true,
             progress_base: 5.0,
             progress_span: 95.0,
         },
@@ -1621,6 +1695,23 @@ where
     // Collect affected volumes (right partition + optional sandwiched WinRE; left partition stays online!).
     let right_vols =
         find_live_volumes_for_partition(&live, right_partition.expected_starting_offset);
+    if right_vols.len() != 1 {
+        return make_shift_error_receipt(
+            plan,
+            "preflight",
+            "TARGET_VOLUME_NOT_FOUND",
+            format!(
+                "右侧目标分区预期对应唯一联机卷，实际枚举到 {} 个卷（零写入中止）",
+                right_vols.len()
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            None,
+            None,
+        );
+    }
+    let expected_right_vol_guid = right_vols[0].volume_guid_path.clone();
     let winre_vols = sandwiched_winre_partition
         .as_ref()
         .map(|w| find_live_volumes_for_partition(&live, w.expected_starting_offset))
@@ -1913,6 +2004,45 @@ where
         );
     }
 
+    // Step 1 post-shrink strict re-verification before ANY Step 2 physical shift write.
+    let queried_right_len = match resize_backend.query_partition_length(right_partition.partition_number) {
+        Ok(len) => len,
+        Err(e) => {
+            if winre_disabled_by_us {
+                let _ = winre_ctrl.enable_winre();
+            }
+            return make_shift_error_receipt(
+                plan,
+                "shifting_right",
+                "POST_SHRINK_LENGTH_QUERY_FAILED",
+                format!("Step 1 缩容后查询右侧分区实时长度失败（零搬移写入）：{e}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(snap_sha),
+                None,
+            );
+        }
+    };
+    if queried_right_len != actual_right_len {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_PARTITION_DRIFT",
+            format!(
+                "Step 1 缩容后右侧分区实时长度({queried_right_len}B)与缩容回执({actual_right_len}B)不一致，已中止（零搬移写入）"
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+
     // Re-query live inspection after Step 1 shrink so Step 2 sees fresh volume/partition metadata.
     let live_after_shrink = match device.query_live_inspection() {
         Ok(l) => l,
@@ -1934,8 +2064,80 @@ where
         }
     };
 
+    if validate_shift_disk_serial_requirement(
+        live_after_shrink.fingerprint.serial_number.as_deref(),
+        live_after_shrink.is_virtual_disk,
+    )
+    .is_err()
+    {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "MISSING_SERIAL_ON_PHYSICAL_DISK",
+            "Step 1 后复核发现非虚拟物理盘缺少硬件序列号，已中止（零搬移写入）".to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+
+    let right_slot_valid = live_after_shrink.partitions.iter().any(|p| {
+        p.partition_number == right_partition.partition_number
+            && p.starting_offset == right_partition.expected_starting_offset
+            && p.partition_length == actual_right_len
+    });
+    if !right_slot_valid {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_PARTITION_DRIFT",
+            format!(
+                "Step 1 后分区表复核未找到匹配的右侧分区 #{}（offset=0x{:X}, len={}），已中止（零搬移写入）",
+                right_partition.partition_number,
+                right_partition.expected_starting_offset,
+                actual_right_len
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+
     // Step 2: Shift right partition right by `actual_freed` (double-barrier journal + VBR patch).
     let right_new_off = right_partition.expected_starting_offset + actual_freed;
+    if let Err(rej) = validate_shift_geometry_bounds(
+        &live_after_shrink,
+        right_partition.partition_number,
+        right_partition.expected_starting_offset,
+        right_new_off,
+        actual_right_len,
+    ) {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            rej.error_code,
+            rej.message,
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+
     let Some(right_chunk) =
         compute_shift_chunk_size(actual_freed, live_after_shrink.logical_sector_size)
     else {
@@ -1956,6 +2158,194 @@ where
     };
     let right_vols_fresh =
         find_live_volumes_for_partition(&live_after_shrink, right_partition.expected_starting_offset);
+    if right_vols_fresh.is_empty() {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_TARGET_VOLUME_MISSING",
+            "Step 1 缩容后重枚举右侧目标卷为空，严禁跳过锁卷进入无锁搬移（零搬移写入）".to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    if right_vols_fresh.len() > 1 {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_VOLUME_AMBIGUOUS",
+            format!(
+                "Step 1 缩容后右侧偏移 0x{:X} 匹配到 {} 个卷，拒绝继续搬移（零搬移写入）",
+                right_partition.expected_starting_offset,
+                right_vols_fresh.len()
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    let fresh_vol = &right_vols_fresh[0];
+    if !fresh_vol
+        .volume_guid_path
+        .eq_ignore_ascii_case(&expected_right_vol_guid)
+    {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_VOLUME_GUID_CHANGED",
+            format!(
+                "Step 1 缩容后目标卷 GUID 发生变化（原 {}，现 {}），已中止（零搬移写入）",
+                expected_right_vol_guid, fresh_vol.volume_guid_path
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    if fresh_vol.extent_count != 1
+        || fresh_vol.extent_length == 0
+        || fresh_vol.extent_length > actual_right_len
+    {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_VOLUME_EXTENT_INVALID",
+            format!(
+                "Step 1 缩容后目标卷盘区异常（extent_count={}, extent_length={}, partition_length={}），已中止（零搬移写入）",
+                fresh_vol.extent_count, fresh_vol.extent_length, actual_right_len
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    if fresh_vol.is_system_volume {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "ACTIVE_BOOT_PARTITION_BLOCKED",
+            "Step 1 缩容后复核发现目标卷被标记为系统卷，已中止（零搬移写入）".to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    if !fresh_vol
+        .filesystem
+        .as_deref()
+        .is_some_and(|fs| fs.eq_ignore_ascii_case("NTFS"))
+    {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "POST_SHRINK_FILESYSTEM_CHANGED",
+            format!(
+                "Step 1 缩容后目标卷文件系统不再为 NTFS（现 {:?}），已中止（零搬移写入）",
+                fresh_vol.filesystem
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+    // Re-verify BitLocker status (Layer 1 + Layer 2) before starting Step 2 physical shift.
+    let sec_len = live_after_shrink.logical_sector_size as usize;
+    let mut bl_violated = !live_after_shrink.wmi_available;
+    let mut bl_detail = String::new();
+    let mut boot_sec = vec![0u8; sec_len];
+    match device.read_exact_at(right_partition.expected_starting_offset, &mut boot_sec) {
+        Ok(()) => {
+            if let Some(sig) = boot_sector_has_any_bitlocker_signature(&boot_sec) {
+                bl_violated = true;
+                bl_detail = format!("右侧分区引导扇区检测到 BitLocker 签名（{sig}）");
+            }
+        }
+        Err(e) => {
+            bl_violated = true;
+            bl_detail = format!("读取右侧分区引导扇区失败：{e}");
+        }
+    }
+    if !bl_violated {
+        for v in &live_after_shrink.volumes {
+            match v.bitlocker_probe {
+                BitLockerProbeStatus::NotEncrypted => {}
+                BitLockerProbeStatus::UnlistedInWmi => {
+                    let mut v_sec = vec![0u8; sec_len];
+                    if device.read_exact_at(v.starting_offset, &mut v_sec).is_err()
+                        || boot_sector_has_any_bitlocker_signature(&v_sec).is_some()
+                    {
+                        bl_violated = true;
+                        bl_detail = format!("卷 {} Layer 1 BitLocker 复核未通过", v.volume_guid_path);
+                        break;
+                    }
+                }
+                BitLockerProbeStatus::Locked
+                | BitLockerProbeStatus::EncryptedOrActive
+                | BitLockerProbeStatus::Unknown => {
+                    bl_violated = true;
+                    bl_detail = format!(
+                        "卷 {} BitLocker 状态异常（{:?}）",
+                        v.volume_guid_path, v.bitlocker_probe
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    if bl_violated {
+        if winre_disabled_by_us {
+            let _ = winre_ctrl.enable_winre();
+        }
+        return make_shift_error_receipt(
+            plan,
+            "shifting_right",
+            "DISK_HAS_ENCRYPTED_VOLUME_SUSPEND_REQUIRED",
+            format!(
+                "Step 1 缩容后 BitLocker 复核未通过（{}），已中止（零搬移写入）",
+                if bl_detail.is_empty() {
+                    "WMI 不可用"
+                } else {
+                    &bl_detail
+                }
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(snap_sha),
+            None,
+        );
+    }
+
     let right_orig_vol = right_vols_fresh.first();
     let now = now_unix_ms();
     let right_rec = ShiftJournalRecord {
@@ -2002,6 +2392,7 @@ where
             warnings,
             diagnostics: diagnostics.clone(),
             is_virtual_disk: is_virtual,
+            allow_unlocked_shift: false,
             progress_base: 30.0,
             progress_span: 38.0,
         },
@@ -2105,6 +2496,7 @@ where
                 warnings,
                 diagnostics: diagnostics.clone(),
                 is_virtual_disk: is_virtual,
+                allow_unlocked_shift: true,
                 progress_base: 68.0,
                 progress_span: 16.0,
             },

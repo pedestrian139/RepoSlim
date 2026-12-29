@@ -18,9 +18,9 @@ use tauri::{Emitter, Manager};
 use diskops_proto::plan::MAX_OP_ID_LEN;
 use diskops_proto::{
     constant_time_eq, decode_and_verify_shift_journal, decode_and_verify_snapshot,
-    BitLockerDiagnostics, DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
-    DiskOpReceipt, HelperBitLockerStatus, RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo,
-    SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
+    validate_shift_disk_serial_requirement, BitLockerDiagnostics, DiskFingerprint, DiskOpKind,
+    DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt, HelperBitLockerStatus, RollbackScope,
+    ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
 };
 #[cfg(any(windows, test))]
 use diskops_proto::{DiskOpProgress, PartitionStyle};
@@ -638,7 +638,29 @@ pub fn evaluate_local_preflight(
                 );
             }
 
-            // 8. Partition boundary & gap checks
+            // 8. Partition boundary & gap checks (plus physical-disk serial requirement for shifts)
+            if matches!(
+                plan.operation,
+                DiskOpKind::OnlineShiftPartitionRight { .. }
+                    | DiskOpKind::ReclaimRightPartitionToLeft { .. }
+            ) {
+                let effective_serial = snap
+                    .fingerprint
+                    .as_ref()
+                    .and_then(|fp| fp.serial_number.as_deref())
+                    .or(plan.expected_fingerprint.serial_number.as_deref());
+                let is_virtual_disk = plan.require_virtual_disk_only
+                    || snap.disk_model.to_ascii_lowercase().contains("virtual");
+                if validate_shift_disk_serial_requirement(effective_serial, is_virtual_disk).is_err()
+                {
+                    blockers.push(DiskOpsPreflightIssue {
+                        code: "MISSING_SERIAL_ON_PHYSICAL_DISK".to_string(),
+                        title: "目标物理盘缺少硬件序列号".to_string(),
+                        detail: "非虚拟物理盘缺少硬件序列号，断电后无法安全绑定续传日志，禁止启动分区右移或 C ← D 空间回收。".to_string(),
+                        blocking: true,
+                    });
+                }
+            }
             match &plan.operation {
                 DiskOpKind::OnlineGrowPartition {
                     expected_starting_offset,
@@ -1827,5 +1849,88 @@ mod tests {
             .iter()
             .any(|w| w.code == "HELPER_NOT_FOUND"));
         assert!(report.can_proceed);
+    }
+
+    #[test]
+    fn preflight_blocks_missing_serial_on_physical_shift_but_allows_virtual() {
+        let fp_no_serial = DiskFingerprint {
+            serial_number: None,
+            disk_length_bytes: 200 * 1024 * 1024,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            raw_layout_sha256: "d".repeat(64),
+        };
+        let make_plan = |op_id: &str, require_virtual: bool| {
+            DiskOpPlan::seal(DiskOpPlanDraft {
+                op_id: op_id.to_string(),
+                target_disk_number: 2,
+                expected_fingerprint: fp_no_serial.clone(),
+                operation: DiskOpKind::OnlineShiftPartitionRight {
+                    partition_number: 1,
+                    expected_starting_offset: 1024 * 1024,
+                    expected_partition_length: 40 * 1024 * 1024,
+                    new_starting_offset: 5 * 1024 * 1024,
+                    journal_path: r"E:\bak\d2.rslim-shiftjournal".to_string(),
+                    backup_path: r"E:\bak\d2.rslim-diskbak".to_string(),
+                    allow_inactive_winre: false,
+                    fault_inject_abort_after_chunks: None,
+                },
+                backup_path: Some(r"E:\bak\d2.rslim-diskbak".to_string()),
+                expected_snapshot_sha256: None,
+                rollback_scope: RollbackScope::NonSystemPartitionShift,
+                require_virtual_disk_only: require_virtual,
+            })
+            .expect("seal")
+        };
+        let make_snap = |model: &str| LocalDiskPreflightSnapshot {
+            physical_index: 2,
+            disk_model: model.to_string(),
+            disk_length_bytes: 200 * 1024 * 1024,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Gpt,
+                vec![sample_part(
+                    1,
+                    1024 * 1024,
+                    40 * 1024 * 1024,
+                    "Basic Data",
+                    Some("F:"),
+                    None,
+                    BitLockerStatus::NotEncrypted,
+                )],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp_no_serial.clone()),
+            backup_physical_disks: Some(vec![1]),
+        };
+
+        let phys_plan = make_plan("shift-phys-no-sn", false);
+        let phys_report = evaluate_local_preflight(
+            &phys_plan,
+            Some(&make_snap("USB Generic Bridge Disk")),
+            Ok(Path::new("helper.exe")),
+            None,
+        );
+        assert!(!phys_report.can_proceed);
+        assert!(phys_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "MISSING_SERIAL_ON_PHYSICAL_DISK"));
+
+        let virt_plan = make_plan("shift-virt-no-sn", true);
+        let virt_report = evaluate_local_preflight(
+            &virt_plan,
+            Some(&make_snap("Msft Virtual Disk")),
+            Ok(Path::new("helper.exe")),
+            None,
+        );
+        assert!(virt_report
+            .blockers
+            .iter()
+            .all(|b| b.code != "MISSING_SERIAL_ON_PHYSICAL_DISK"));
     }
 }
