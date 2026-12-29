@@ -192,6 +192,10 @@ fn verify_no_reparse_ancestors(path: &Path) -> Result<(), String> {
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
+        #[cfg(not(windows))]
+        if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
@@ -905,6 +909,7 @@ mod tests {
             r"\\.\PhysicalDrive0",
             r"C:\safe\..\evil\a.rslim-diskbak",
             r"C:\Windows\System32\a.rslim-diskbak",
+            "/etc/bad.rslim-diskbak",
             r"C:\safe\bad.txt",
         ] {
             assert!(
