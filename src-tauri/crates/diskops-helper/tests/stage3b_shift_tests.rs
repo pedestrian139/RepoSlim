@@ -1963,7 +1963,6 @@ fn mbr_primary_shift_protects_extended_container_and_ebr() {
         0
     );
 }
-
 #[test]
 fn p1_02_reclaim_c_from_d_allows_snapshot_on_c_while_standalone_grow_blocks_it() {
     struct CDriveResolver {

@@ -1980,7 +1980,6 @@ mod tests {
             .iter()
             .all(|b| b.code != "MISSING_SERIAL_ON_PHYSICAL_DISK"));
     }
-
     #[test]
     fn build_elevated_dry_run_plan_preserves_scope_and_keeps_convert_whole_disk() {
         let fp = DiskFingerprint {
