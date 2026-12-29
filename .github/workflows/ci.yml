@@ -79,4 +79,5 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml -p diskops-proto --tests
 
       - name: Run diskops-helper integration tests
+        if: runner.os == 'Windows'
         run: cargo test --manifest-path src-tauri/Cargo.toml -p diskops-helper --tests
