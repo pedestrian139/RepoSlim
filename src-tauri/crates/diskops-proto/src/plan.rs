@@ -403,8 +403,11 @@ impl DiskOpPlan {
         }
 
         // Prevent non-resize ops from downgrading to the OnlinePartitionResize rollback policy.
+        // `VerifyPlanDryRun` is strictly read-only and inherits the caller's target rollback scope
+        // so system-disk online resize preflight is not misclassified as whole-disk table change.
         if self.rollback_scope == RollbackScope::OnlinePartitionResize
             && !self.operation.is_online_partition_resize()
+            && self.operation != DiskOpKind::VerifyPlanDryRun
         {
             return Err(PlanValidationError::InvalidOperationParams(
                 "OnlinePartitionResize 回滚策略仅允许用于在线右缩/右扩操作",

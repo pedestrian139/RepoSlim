@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, ResetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -39,6 +40,8 @@ use diskops_proto::{
     IPC_HEARTBEAT_TIMEOUT_MS, PIPE_NAME_PREFIX,
 };
 
+use crate::disk_gate::DiskTaskGuard;
+use crate::disk_ops::ERR_IPC_DISCONNECTED_HELPER_RUNNING;
 use crate::migrator::elevated::USER_CANCELLED_UAC_CODE;
 use crate::rules::strip_verbatim_prefix;
 
@@ -53,6 +56,9 @@ const PIPE_BUFFER_BYTES: u32 = 65_536;
 const DISKOPS_IPC_SDDL: &str = "D:(A;;GA;;;OW)(A;;GA;;;BA)";
 
 struct OwnedHandle(HANDLE);
+
+// SAFETY: Exclusively owns a Win32 kernel handle (process handle transferred to reaper thread).
+unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
     fn from_raw(raw: HANDLE) -> Option<Self> {
@@ -265,22 +271,30 @@ fn connect_pipe_overlapped(
     }
 }
 
-struct OverlappedServerPipe {
-    pipe: OwnedHandle,
-    io_event: OwnedHandle,
-    child_proc: OwnedHandle,
-    timeout_ms: u32,
+struct ServerPipeGuard(OwnedHandle);
+
+impl ServerPipeGuard {
+    fn raw(&self) -> HANDLE {
+        self.0.raw()
+    }
 }
 
-impl Drop for OverlappedServerPipe {
+impl Drop for ServerPipeGuard {
     fn drop(&mut self) {
-        if !self.pipe.raw().is_null() && self.pipe.raw() != INVALID_HANDLE_VALUE {
-            // SAFETY: cleanly disconnect server pipe before CloseHandle.
+        if !self.0.raw().is_null() && self.0.raw() != INVALID_HANDLE_VALUE {
+            // SAFETY: cleanly disconnect server pipe before OwnedHandle closes it.
             unsafe {
-                DisconnectNamedPipe(self.pipe.raw());
+                DisconnectNamedPipe(self.0.raw());
             }
         }
     }
+}
+
+struct OverlappedServerPipe {
+    pipe: ServerPipeGuard,
+    io_event: OwnedHandle,
+    child_proc: OwnedHandle,
+    timeout_ms: u32,
 }
 
 impl Read for OverlappedServerPipe {
@@ -440,9 +454,16 @@ fn spawn_oneshot_helper_uac(
 /// Executes one sealed [`DiskOpPlan`] via a fresh One-Shot UAC `reposlim-diskops.exe` process,
 /// forwarding live `Progress` / heartbeat frames to `on_progress` and resetting the 60s silence
 /// timeout on every valid frame.
+///
+/// On IPC disconnect before a terminal receipt arrives:
+/// - NEVER calls `TerminateProcess` against the elevated helper.
+/// - Waits up to 5s to confirm whether the helper has already exited.
+/// - If still running, moves `(child_proc, lease)` into a detached reaper thread that releases
+///   `DiskTaskGuard` only after the helper terminates, and returns `IPC_DISCONNECTED_HELPER_STILL_RUNNING`.
 pub(super) fn run_oneshot_elevated_helper_streaming<F>(
     helper_path: &Path,
     plan: &DiskOpPlan,
+    lease: DiskTaskGuard,
     on_progress: F,
 ) -> Result<DiskOpReceipt, String>
 where
@@ -476,7 +497,7 @@ where
     }
 
     let mut stream = OverlappedServerPipe {
-        pipe: pipe_handle,
+        pipe: ServerPipeGuard(pipe_handle),
         io_event,
         child_proc: proc_handle,
         // 60s heartbeat silence timeout; each valid Progress frame resets the read wait.
@@ -487,8 +508,46 @@ where
         match run_client_streaming(&mut stream, parent_pid, &session_nonce, plan, on_progress) {
             Ok(r) => r,
             Err(e) => {
-                let suffix = format_child_exit_suffix(stream.child_proc.raw());
-                return Err(format!("{e}{suffix}"));
+                // Tear down pipe/event handles cleanly while retaining `child_proc` (NEVER TerminateProcess).
+                let OverlappedServerPipe {
+                    pipe,
+                    io_event,
+                    child_proc,
+                    ..
+                } = stream;
+                drop(pipe);
+                drop(io_event);
+
+                // SAFETY: child_proc is exclusively owned and valid.
+                let wait = unsafe { WaitForSingleObject(child_proc.raw(), 5_000) };
+                if wait == WAIT_OBJECT_0 {
+                    let mut code = 0u32;
+                    // SAFETY: process has signaled exit.
+                    let suffix = if unsafe { GetExitCodeProcess(child_proc.raw(), &mut code) } != 0 {
+                        format!("（写盘助手进程已退出，child_exit_code=0x{code:08X} / {code}）")
+                    } else {
+                        "（写盘助手进程已退出）".to_string()
+                    };
+                    drop(child_proc);
+                    drop(lease);
+                    return Err(format!("{e}{suffix}"));
+                }
+
+                // Helper may still be writing in the background: hold `lease` until it exits.
+                let _ = std::thread::Builder::new()
+                    .name(format!("diskops-reap-{child_pid}"))
+                    .spawn(move || {
+                        // SAFETY: reaper owns `child_proc` until WaitForSingleObject returns.
+                        unsafe {
+                            WaitForSingleObject(child_proc.raw(), INFINITE);
+                        }
+                        drop(child_proc);
+                        drop(lease);
+                    });
+
+                return Err(format!(
+                    "{ERR_IPC_DISCONNECTED_HELPER_RUNNING}: 连接中断，提权助手(PID {child_pid})可能仍在后台运行（{e}）；请勿重复发起写盘，等待磁盘活动结束后刷新核对"
+                ));
             }
         };
 
@@ -498,6 +557,7 @@ where
         WaitForSingleObject(stream.child_proc.raw(), 10_000);
     }
     drop(stream);
+    drop(lease);
     Ok(receipt)
 }
 
@@ -506,6 +566,7 @@ where
 pub(super) fn run_oneshot_elevated_helper(
     helper_path: &Path,
     plan: &DiskOpPlan,
+    lease: DiskTaskGuard,
 ) -> Result<DiskOpReceipt, String> {
-    run_oneshot_elevated_helper_streaming(helper_path, plan, |_| {})
+    run_oneshot_elevated_helper_streaming(helper_path, plan, lease, |_| {})
 }

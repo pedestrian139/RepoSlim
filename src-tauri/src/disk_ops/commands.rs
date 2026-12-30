@@ -25,7 +25,10 @@ use diskops_proto::{
 #[cfg(any(windows, test))]
 use diskops_proto::{DiskOpProgress, PartitionStyle};
 #[cfg(windows)]
-use diskops_proto::{MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES};
+use diskops_proto::{
+    check_snapshot_restore_against_live_partitions, LiveOnlinePartitionSpan,
+    MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES,
+};
 
 use crate::disk_gate::DiskTaskGate;
 #[cfg(windows)]
@@ -35,8 +38,8 @@ use crate::disk_ops::artifacts::{
 };
 #[cfg(windows)]
 use crate::disk_ops::artifacts::{
-    scan_recovery_artifacts_in_dir, validate_safe_directory_path, LiveDiskMatchTarget,
-    DEFAULT_RECOVERY_SUBDIR,
+    read_artifact_bytes_bounded, scan_recovery_artifacts_in_dir, validate_safe_directory_path,
+    LiveDiskMatchTarget, DEFAULT_RECOVERY_SUBDIR,
 };
 #[cfg(not(windows))]
 use crate::disk_ops::ERR_UNSUPPORTED_PLATFORM;
@@ -916,9 +919,40 @@ fn acquire_diskops_lease(
     .map_err(|conflict| format!("{ERR_DISK_TASK_GATE_BUSY}: {conflict}"))
 }
 
+/// Builds a strictly read-only elevated `VerifyPlanDryRun` plan preserving the target
+/// operation's `rollback_scope` so system-disk online resize / `C <- D` preflight is not
+/// misclassified as `WholeDiskTableChange`.
+pub fn build_elevated_dry_run_plan(sealed: &DiskOpPlan) -> Result<DiskOpPlan, String> {
+    let dry_op_id = format!("dry-{}", sealed.op_id)
+        .chars()
+        .take(MAX_OP_ID_LEN)
+        .collect::<String>();
+    let dry_scope = if sealed.operation.is_partition_style_convert()
+        || matches!(
+            sealed.operation,
+            DiskOpKind::RestoreMetadataSnapshot | DiskOpKind::CreateMetadataSnapshot
+        )
+    {
+        RollbackScope::WholeDiskTableChange
+    } else {
+        sealed.rollback_scope
+    };
+    let dry_draft = DiskOpPlanDraft {
+        op_id: dry_op_id,
+        target_disk_number: sealed.target_disk_number,
+        expected_fingerprint: sealed.expected_fingerprint.clone(),
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: dry_scope,
+        require_virtual_disk_only: sealed.require_virtual_disk_only,
+    };
+    DiskOpPlan::seal(dry_draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))
+}
+
 #[cfg(windows)]
 fn emit_streaming_plan_with_lease(
-    lease: &DiskTaskGuard,
+    lease: DiskTaskGuard,
     plan: &DiskOpPlan,
     app: &tauri::AppHandle,
     request_id: &str,
@@ -990,6 +1024,26 @@ fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTa
     };
     let serial_number = fp.serial_number.clone();
     let is_virtual_disk = snap.disk_model.to_ascii_lowercase().contains("virtual");
+    let is_hybrid_or_corrupt = snap.layout.is_hybrid_mbr
+        || matches!(partition_style, PartitionStyle::Raw | PartitionStyle::Unknown);
+    let live_online_partitions = snap
+        .layout
+        .partitions
+        .iter()
+        .filter(|p| {
+            p.starting_offset > 0
+                && p.size_bytes > 0
+                && p.filesystem
+                    .as_deref()
+                    .is_some_and(|fs| !fs.trim().is_empty())
+        })
+        .map(|p| LiveOnlinePartitionSpan {
+            partition_number: Some(p.partition_number),
+            starting_offset: p.starting_offset,
+            effective_length: p.size_bytes,
+            filesystem: p.filesystem.clone(),
+        })
+        .collect();
     Some(LiveDiskMatchTarget {
         physical_index,
         disk_length_bytes: exact_disk_length_bytes,
@@ -998,6 +1052,8 @@ fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTa
         serial_number,
         is_virtual_disk,
         fingerprint: Some(fp),
+        is_hybrid_or_corrupt,
+        live_online_partitions,
     })
 }
 
@@ -1073,40 +1129,34 @@ pub async fn diskops_preflight_plan(
                 shrink_report.as_ref(),
             );
 
+            let mut dry_run_lease = Some(lease);
             if run_dry_run && helper_res.is_ok() {
-                let dry_op_id = format!("dry-{}", sealed.op_id)
-                    .chars()
-                    .take(MAX_OP_ID_LEN)
-                    .collect::<String>();
-                let dry_draft = DiskOpPlanDraft {
-                    op_id: dry_op_id,
-                    target_disk_number: sealed.target_disk_number,
-                    expected_fingerprint: sealed.expected_fingerprint.clone(),
-                    operation: DiskOpKind::VerifyPlanDryRun,
-                    backup_path: None,
-                    expected_snapshot_sha256: None,
-                    rollback_scope: RollbackScope::WholeDiskTableChange,
-                    require_virtual_disk_only: sealed.require_virtual_disk_only,
-                };
-                if let Ok(dry_plan) = DiskOpPlan::seal(dry_draft) {
+                if let Ok(dry_plan) = build_elevated_dry_run_plan(&sealed) {
                     report.elevated_dry_run_executed = true;
-                    match execute_sealed_plan_streaming_with_lease(&lease, &dry_plan, None, |_| {}) {
-                        Ok(receipt) => {
-                            apply_elevated_dry_run_receipt(&mut report, receipt);
-                        }
-                        Err(err) => {
-                            report.blockers.push(DiskOpsPreflightIssue {
-                                code: "DRY_RUN_FAILED".to_string(),
-                                title: "提权只读 DryRun 执行失败".to_string(),
-                                detail: err,
-                                blocking: true,
-                            });
-                            report.can_proceed = report.blockers.is_empty();
+                    if let Some(exec_lease) = dry_run_lease.take() {
+                        match execute_sealed_plan_streaming_with_lease(
+                            exec_lease,
+                            &dry_plan,
+                            None,
+                            |_| {},
+                        ) {
+                            Ok(receipt) => {
+                                apply_elevated_dry_run_receipt(&mut report, receipt);
+                            }
+                            Err(err) => {
+                                report.blockers.push(DiskOpsPreflightIssue {
+                                    code: "DRY_RUN_FAILED".to_string(),
+                                    title: "提权只读 DryRun 执行失败".to_string(),
+                                    detail: err,
+                                    blocking: true,
+                                });
+                                report.can_proceed = report.blockers.is_empty();
+                            }
                         }
                     }
                 }
             }
-            drop(lease);
+            drop(dry_run_lease);
             Ok(report)
         })
         .await
@@ -1151,9 +1201,7 @@ pub async fn diskops_execute_plan_streaming(
         )?;
 
         tauri::async_runtime::spawn_blocking(move || {
-            let res = emit_streaming_plan_with_lease(&lease, &sealed, &app, &request_id);
-            drop(lease);
-            res
+            emit_streaming_plan_with_lease(lease, &sealed, &app, &request_id)
         })
         .await
         .map_err(|e| format!("写盘执行任务异常终止：{e}"))?
@@ -1233,11 +1281,6 @@ pub async fn diskops_resume_shift_journal(
             SHIFT_JOURNAL_EXTENSION,
             true,
         )?;
-        let meta = std::fs::symlink_metadata(&journal_path)
-            .map_err(|e| format!("无法访问续传日志：{e}"))?;
-        if meta.len() > MAX_SHIFT_JOURNAL_BYTES as u64 {
-            return Err("JOURNAL_TOO_LARGE: 续传日志文件超出安全上限".to_string());
-        }
         let lease = acquire_diskops_lease(
             gate.inner(),
             request.target_disk_number,
@@ -1245,8 +1288,8 @@ pub async fn diskops_resume_shift_journal(
         )?;
 
         tauri::async_runtime::spawn_blocking(move || {
-            let bytes =
-                std::fs::read(&journal_path).map_err(|e| format!("读取续传日志失败：{e}"))?;
+            let (bytes, _, _) = read_artifact_bytes_bounded(&journal_path, MAX_SHIFT_JOURNAL_BYTES)
+                .map_err(|e| format!("JOURNAL_READ_FAILED: 读取续传日志失败：{e}"))?;
             let plan = build_resume_draft_from_verified_journal(
                 &bytes,
                 &journal_path.to_string_lossy(),
@@ -1256,9 +1299,7 @@ pub async fn diskops_resume_shift_journal(
                 request.rollback_scope,
                 request.require_virtual_disk_only,
             )?;
-            let res = emit_streaming_plan_with_lease(&lease, &plan, &app, &request_id);
-            drop(lease);
-            res
+            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id)
         })
         .await
         .map_err(|e| format!("断点续传任务异常终止：{e}"))?
@@ -1290,11 +1331,6 @@ pub async fn diskops_restore_disk_snapshot(
             SNAPSHOT_EXTENSION,
             true,
         )?;
-        let meta = std::fs::symlink_metadata(&backup_path)
-            .map_err(|e| format!("无法访问快照文件：{e}"))?;
-        if meta.len() > MAX_SNAPSHOT_TOTAL_BYTES as u64 {
-            return Err("SNAPSHOT_TOO_LARGE: 快照文件超出安全上限".to_string());
-        }
         let lease = acquire_diskops_lease(
             gate.inner(),
             request.target_disk_number,
@@ -1302,8 +1338,19 @@ pub async fn diskops_restore_disk_snapshot(
         )?;
 
         tauri::async_runtime::spawn_blocking(move || {
-            let bytes =
-                std::fs::read(&backup_path).map_err(|e| format!("读取快照文件失败：{e}"))?;
+            let (bytes, _, _) = read_artifact_bytes_bounded(&backup_path, MAX_SNAPSHOT_TOTAL_BYTES)
+                .map_err(|e| format!("SNAPSHOT_READ_FAILED: 读取快照文件失败：{e}"))?;
+            let verified = decode_and_verify_snapshot(&bytes)
+                .map_err(|e| format!("SNAPSHOT_INVALID: {e}"))?;
+            if let Some(live) = resolve_live_disk_match_target(request.target_disk_number) {
+                check_snapshot_restore_against_live_partitions(
+                    &verified,
+                    live.partition_style,
+                    live.is_hybrid_or_corrupt,
+                    &live.live_online_partitions,
+                )
+                .map_err(|conflict| format!("SNAPSHOT_RESTORE_CONFLICT: {conflict}"))?;
+            }
             let plan = build_restore_draft_from_verified_snapshot(
                 &bytes,
                 &backup_path.to_string_lossy(),
@@ -1312,9 +1359,7 @@ pub async fn diskops_restore_disk_snapshot(
                 request.expected_fingerprint,
                 request.require_virtual_disk_only,
             )?;
-            let res = emit_streaming_plan_with_lease(&lease, &plan, &app, &request_id);
-            drop(lease);
-            res
+            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id)
         })
         .await
         .map_err(|e| format!("快照恢复任务异常终止：{e}"))?
@@ -1588,6 +1633,8 @@ mod tests {
             fingerprint: fp.clone(),
             is_virtual_disk: true,
             partition_offsets: vec![1024 * 1024],
+            source_operation: None,
+            partition_geometries: Vec::new(),
             raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
         })
         .expect("snap");
@@ -1932,5 +1979,102 @@ mod tests {
             .blockers
             .iter()
             .all(|b| b.code != "MISSING_SERIAL_ON_PHYSICAL_DISK"));
+    }
+    #[test]
+    fn build_elevated_dry_run_plan_preserves_scope_and_keeps_convert_whole_disk() {
+        let fp = DiskFingerprint {
+            serial_number: Some("SYS-DISK-0".to_string()),
+            disk_length_bytes: 512 * 1024 * 1024,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            raw_layout_sha256: "e".repeat(64),
+        };
+
+        let shrink = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "sys_shrink".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::OnlineShrinkPartition {
+                partition_number: 3,
+                expected_starting_offset: 1024 * 1024,
+                expected_partition_length: 200 * 1024 * 1024,
+                target_partition_length: 150 * 1024 * 1024,
+                max_move_clusters_budget: None,
+                allow_legacy_layout_fallback: false,
+            },
+            backup_path: Some(r"E:\bak\s.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::OnlinePartitionResize,
+            require_virtual_disk_only: false,
+        })
+        .unwrap();
+        let dry_shrink = build_elevated_dry_run_plan(&shrink).expect("dry shrink");
+        assert_eq!(dry_shrink.operation, DiskOpKind::VerifyPlanDryRun);
+        assert_eq!(dry_shrink.rollback_scope, RollbackScope::OnlinePartitionResize);
+
+        let grow = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "sys_grow".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::OnlineGrowPartition {
+                partition_number: 3,
+                expected_starting_offset: 1024 * 1024,
+                expected_partition_length: 150 * 1024 * 1024,
+                target_partition_length: 200 * 1024 * 1024,
+            },
+            backup_path: Some(r"E:\bak\g.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::OnlinePartitionResize,
+            require_virtual_disk_only: false,
+        })
+        .unwrap();
+        let dry_grow = build_elevated_dry_run_plan(&grow).expect("dry grow");
+        assert_eq!(dry_grow.rollback_scope, RollbackScope::OnlinePartitionResize);
+
+        let reclaim = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "sys_reclaim".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::ReclaimRightPartitionToLeft {
+                left_partition: diskops_proto::PartitionLocator {
+                    partition_number: 3,
+                    expected_starting_offset: 1024 * 1024,
+                    expected_partition_length: 100 * 1024 * 1024,
+                },
+                right_partition: diskops_proto::PartitionLocator {
+                    partition_number: 4,
+                    expected_starting_offset: 101 * 1024 * 1024,
+                    expected_partition_length: 100 * 1024 * 1024,
+                },
+                transfer_bytes: 16 * 1024 * 1024,
+                sandwiched_winre_partition: None,
+                backup_path: r"C:\bak\r.rslim-diskbak".to_string(),
+                journal_path: r"C:\bak\r.rslim-shiftjournal".to_string(),
+                winre_journal_path: None,
+            },
+            backup_path: Some(r"C:\bak\r.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NonSystemPartitionShift,
+            require_virtual_disk_only: false,
+        })
+        .unwrap();
+        let dry_reclaim = build_elevated_dry_run_plan(&reclaim).expect("dry reclaim");
+        assert_eq!(dry_reclaim.rollback_scope, RollbackScope::NonSystemPartitionShift);
+
+        let convert = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "sys_convert".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::ConvertMbrToGpt {
+                backup_path: r"E:\bak\c.rslim-diskbak".to_string(),
+            },
+            backup_path: Some(r"E:\bak\c.rslim-diskbak".to_string()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::WholeDiskTableChange,
+            require_virtual_disk_only: false,
+        })
+        .unwrap();
+        let dry_convert = build_elevated_dry_run_plan(&convert).expect("dry convert");
+        assert_eq!(dry_convert.rollback_scope, RollbackScope::WholeDiskTableChange);
     }
 }

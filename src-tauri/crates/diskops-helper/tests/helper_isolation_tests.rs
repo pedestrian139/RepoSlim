@@ -167,7 +167,7 @@ fn sample_clean_volume() -> LiveVolumeInfo {
         volume_guid_path: r"\\?\Volume{11111111-2222-3333-4444-555555555555}\".to_string(),
         device_path: r"\\?\Volume{11111111-2222-3333-4444-555555555555}".to_string(),
         starting_offset: 64 * 512,
-        extent_length: 1024 * 512,
+        extent_length: 150 * 512,
         extent_count: 1,
         filesystem: Some("NTFS".to_string()),
         mount_points: vec![r"Z:\".to_string(), r"D:\mnt\vhdx_vol\".to_string()],
@@ -984,6 +984,8 @@ fn rescue_rejects_hybrid_snapshot_and_reports_fve_diagnostics_on_unknown() {
         fingerprint: fp,
         is_virtual_disk: true,
         partition_offsets: vec![64 * 512],
+        source_operation: None,
+        partition_geometries: Vec::new(),
         raw_segments: vec![
             (SegmentKind::MbrLba0, 0, lba0),
             (SegmentKind::GptPrimaryHeader, 1, lba1),
@@ -1233,4 +1235,208 @@ fn wmi_encryptable_volume_classification_matrix_and_unlisted_layer1_rules() {
     let rcpt_fve = execute_plan(&dry_fve, &mut dev_fve, &mut locker, &resolver);
     assert!(!rcpt_fve.ok);
     assert_eq!(rcpt_fve.error_code.as_deref(), Some("BITLOCKER_ACTIVE_BLOCKED"));
+}
+
+#[test]
+fn p0_02_blocks_restoring_pre_grow_and_pre_shift_snapshots_over_healthy_live_partitions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sec = 512u32;
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let resolver = cross_disk_resolver();
+    let mut locker = MemoryVolumeLocker::new(Arc::clone(&trace));
+
+    // Build GPT disk with one healthy online NTFS partition at LBA 64, length 100 sectors.
+    let make_healthy_gpt = |start_lba: u64, num_secs: u64, tr: Arc<Mutex<Vec<String>>>| {
+        let mut vol = sample_clean_volume();
+        vol.starting_offset = start_lba * u64::from(sec);
+        vol.extent_length = num_secs * u64::from(sec);
+        let cfg = MemoryDiskConfig {
+            volumes: vec![vol],
+            ..Default::default()
+        };
+        let mut dev = build_gpt_memory_disk(sec, 512, cfg).with_shared_trace(tr);
+        // Write exact partition entry [start_lba, start_lba + num_secs - 1] and NTFS VBR.
+        {
+            let raw = dev.raw_bytes_mut();
+            let ent = 2 * sec as usize;
+            let last_lba = start_lba + num_secs - 1;
+            raw[ent + 32..ent + 40].copy_from_slice(&start_lba.to_le_bytes());
+            raw[ent + 40..ent + 48].copy_from_slice(&last_lba.to_le_bytes());
+            // Recompute GPT entry array CRC and header CRCs.
+            let arr_len = 128 * 128;
+            let arr_crc = diskops_proto::crc32_ieee(&raw[ent..ent + arr_len]);
+            let bak_hdr_lba = 511usize;
+            let bak_arr_off = (bak_hdr_lba - arr_len / sec as usize) * sec as usize;
+            let copy = raw[ent..ent + arr_len].to_vec();
+            raw[bak_arr_off..bak_arr_off + arr_len].copy_from_slice(&copy);
+            for hdr_off in [sec as usize, bak_hdr_lba * sec as usize] {
+                raw[hdr_off + 88..hdr_off + 92].copy_from_slice(&arr_crc.to_le_bytes());
+                raw[hdr_off + 16..hdr_off + 20].fill(0);
+                let hc = diskops_proto::crc32_ieee(&raw[hdr_off..hdr_off + 92]);
+                raw[hdr_off + 16..hdr_off + 20].copy_from_slice(&hc.to_le_bytes());
+            }
+            let vo = (start_lba as usize) * sec as usize;
+            raw[vo + 3..vo + 11].copy_from_slice(b"NTFS    ");
+            raw[vo + 11..vo + 13].copy_from_slice(&(sec as u16).to_le_bytes());
+            raw[vo + 0x28..vo + 0x30].copy_from_slice(&(num_secs - 1).to_le_bytes());
+            raw[vo + 510..vo + 512].copy_from_slice(&[0x55, 0xAA]);
+        }
+        dev
+    };
+
+    // 1. Capture pre-grow snapshot (100 sectors) -> simulate grown live partition (150 sectors).
+    let pre_grow_bak = tmp.path().join("pre_grow.rslim-diskbak");
+    let mut dev_pre = make_healthy_gpt(64, 100, Arc::clone(&trace));
+    let snap_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "snap_pre_grow".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: dev_pre.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::CreateMetadataSnapshot,
+        backup_path: Some(pre_grow_bak.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let snap_sha = execute_plan(&snap_plan, &mut dev_pre, &mut locker, &resolver)
+        .snapshot_sha256
+        .expect("snap sha");
+
+    let trace_grow = Arc::new(Mutex::new(Vec::new()));
+    let mut dev_grown = make_healthy_gpt(64, 150, Arc::clone(&trace_grow));
+    let restore_grow = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "restore_over_grown".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: dev_grown.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::RestoreMetadataSnapshot,
+        backup_path: Some(pre_grow_bak.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: Some(snap_sha.clone()),
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_grow = execute_plan(
+        &restore_grow,
+        &mut dev_grown,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_grow)),
+        &resolver,
+    );
+    assert!(!rcpt_grow.ok);
+    assert_eq!(
+        rcpt_grow.error_code.as_deref(),
+        Some("SNAPSHOT_RESTORE_TRUNCATION_BLOCKED")
+    );
+    assert_eq!(
+        trace_grow
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0,
+        "must perform zero physical writes when blocking truncation restore"
+    );
+
+    // 2. Simulate right-shifted live partition (offset LBA 128 instead of LBA 64).
+    let trace_shift = Arc::new(Mutex::new(Vec::new()));
+    let mut dev_shifted = make_healthy_gpt(128, 100, Arc::clone(&trace_shift));
+    let restore_shift = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "restore_over_shifted".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: dev_shifted.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::RestoreMetadataSnapshot,
+        backup_path: Some(pre_grow_bak.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: Some(snap_sha),
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_shift = execute_plan(
+        &restore_shift,
+        &mut dev_shifted,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace_shift)),
+        &resolver,
+    );
+    assert!(!rcpt_shift.ok);
+    assert_eq!(
+        rcpt_shift.error_code.as_deref(),
+        Some("SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED")
+    );
+    assert!(rcpt_shift.message.contains(".rslim-shiftjournal"));
+    assert_eq!(
+        trace_shift
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0,
+        "must perform zero physical writes when blocking shifted restore"
+    );
+}
+
+#[test]
+fn p1_03_system_disk_elevated_dry_run_respects_rollback_scope() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mut locker = MemoryVolumeLocker::new(Arc::clone(&trace));
+    let resolver = cross_disk_resolver();
+
+    let cfg = MemoryDiskConfig {
+        is_system_or_boot_disk: true,
+        volumes: vec![sample_clean_volume()],
+        ..Default::default()
+    };
+    let mut dev = build_gpt_memory_disk(512, 256, cfg).with_shared_trace(Arc::clone(&trace));
+    let fp = dev.compute_live_inspection().fingerprint;
+
+    for (op_id, scope) in [
+        ("sys_dry_resize", RollbackScope::OnlinePartitionResize),
+        ("sys_dry_shift", RollbackScope::NonSystemPartitionShift),
+    ] {
+        let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: op_id.to_string(),
+            target_disk_number: 7,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::VerifyPlanDryRun,
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: scope,
+            require_virtual_disk_only: true,
+        })
+        .unwrap();
+        let rcpt = execute_plan(&plan, &mut dev, &mut locker, &resolver);
+        assert!(
+            rcpt.ok,
+            "system disk dry run ({scope:?}) must not be blocked: {} ({:?})",
+            rcpt.message, rcpt.error_code
+        );
+    }
+
+    // WholeDiskTableChange (MBR<->GPT / restore) dry run MUST remain blocked on system disk.
+    let whole_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "sys_dry_whole".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let rcpt_whole = execute_plan(&whole_plan, &mut dev, &mut locker, &resolver);
+    assert!(!rcpt_whole.ok);
+    assert_eq!(
+        rcpt_whole.error_code.as_deref(),
+        Some("SYSTEM_OR_BOOT_DISK_BLOCKED")
+    );
+    assert_eq!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with("write:"))
+            .count(),
+        0
+    );
 }

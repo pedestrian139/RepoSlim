@@ -899,3 +899,128 @@ fn guards_block_self_backup_and_protected_partition_types() {
         assert_eq!(r_prot.error_code.as_deref(), Some("FORBIDDEN_PARTITION_TYPE"));
     }
 }
+
+#[test]
+fn b_p1_3_post_resize_length_query_error_never_fabricates_success_or_reverses() {
+    let tmp = TempDir::new().expect("tempdir");
+    let p1_off = MIB;
+    let p1_len = 64 * MIB;
+    let p2_off = 96 * MIB;
+    let p2_len = 16 * MIB;
+
+    // 1. Shrink: query_partition_length fails after table update -> must NOT return ok and must NOT reverse-grow.
+    {
+        let (mut dev, trace) = build_gpt_disk(
+            &[(p1_off, p1_len, GPT_BASIC_DATA_LE)],
+            None,
+            false,
+            None,
+        );
+        let fp = dev.query_live_inspection().expect("inspect").fingerprint;
+        let mut backend =
+            MemoryVolumeResizeBackend::new(ntfs_geom_for_len(p1_len), p1_len, Arc::clone(&trace));
+        backend.inject_query_partition_length_err = Some(BackendIoError::new(
+            Some(1117),
+            "mock post-shrink length query error",
+        ));
+        let bak = tmp.path().join("shrink_qlen_fail.rslim-diskbak");
+        let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "shrink_qlen_fail".to_string(),
+            target_disk_number: 9,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::OnlineShrinkPartition {
+                partition_number: 1,
+                expected_starting_offset: p1_off,
+                expected_partition_length: p1_len,
+                target_partition_length: 48 * MIB,
+                max_move_clusters_budget: None,
+                allow_legacy_layout_fallback: false,
+            },
+            backup_path: Some(bak.to_string_lossy().into_owned()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::OnlinePartitionResize,
+            require_virtual_disk_only: true,
+        })
+        .expect("seal");
+        let rcpt = execute_plan_streaming(
+            &plan,
+            &mut dev,
+            &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+            &clean_resolver(0, false),
+            &mut backend,
+            &ProgressReporter::noop(&plan.op_id),
+        );
+        assert!(!rcpt.ok);
+        assert_eq!(
+            rcpt.error_code.as_deref(),
+            Some("POST_SHRINK_LENGTH_QUERY_FAILED")
+        );
+        assert_eq!(
+            backend
+                .grow_partition_deltas
+                .iter()
+                .filter(|&&d| d > 0)
+                .count(),
+            0,
+            "must never trigger reverse positive grow_partition on length readback failure"
+        );
+        assert_eq!(rcpt.resize_result.unwrap().partition_length_after, 0);
+    }
+
+    // 2. Grow: extend_volume committed, then query_partition_length fails -> must NOT return ok or reverse-shrink.
+    {
+        let (mut dev, trace) = build_gpt_disk(
+            &[
+                (p1_off, p1_len, GPT_BASIC_DATA_LE),
+                (p2_off, p2_len, GPT_BASIC_DATA_LE),
+            ],
+            None,
+            false,
+            None,
+        );
+        let fp = dev.query_live_inspection().expect("inspect").fingerprint;
+        let mut backend =
+            MemoryVolumeResizeBackend::new(ntfs_geom_for_len(p1_len), p1_len, Arc::clone(&trace));
+        backend.inject_query_partition_length_err = Some(BackendIoError::new(
+            Some(1117),
+            "mock post-grow length query error",
+        ));
+        let bak = tmp.path().join("grow_qlen_fail.rslim-diskbak");
+        let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "grow_qlen_fail".to_string(),
+            target_disk_number: 9,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::OnlineGrowPartition {
+                partition_number: 1,
+                expected_starting_offset: p1_off,
+                expected_partition_length: p1_len,
+                target_partition_length: 72 * MIB,
+            },
+            backup_path: Some(bak.to_string_lossy().into_owned()),
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::OnlinePartitionResize,
+            require_virtual_disk_only: true,
+        })
+        .expect("seal");
+        let rcpt = execute_plan_streaming(
+            &plan,
+            &mut dev,
+            &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+            &clean_resolver(0, false),
+            &mut backend,
+            &ProgressReporter::noop(&plan.op_id),
+        );
+        assert!(!rcpt.ok);
+        assert_eq!(rcpt.error_code.as_deref(), Some("POST_GROW_VERIFY_FAILED"));
+        assert_eq!(
+            backend
+                .grow_partition_deltas
+                .iter()
+                .filter(|&&d| d < 0)
+                .count(),
+            0,
+            "must never trigger negative grow_partition after extend_volume committed"
+        );
+        assert_eq!(rcpt.resize_result.unwrap().partition_length_after, 0);
+    }
+}

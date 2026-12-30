@@ -27,11 +27,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use diskops_proto::{
-    crc32_ieee, validate_shift_disk_serial_requirement, verify_journal_hardware_compat,
-    BitLockerDiagnostics, BitLockerVolumeDiag,
-    DiskOpDiagnostics, DiskOpKind, DiskOpPlan, HelperBitLockerStatus, MetadataSnapshot,
-    PartitionStyle, RollbackScope, SegmentKind, ShiftJournalPhase, VerifiedShiftJournal,
-    MIN_SHIFT_DISTANCE_BYTES,
+    check_snapshot_restore_against_live_partitions, crc32_ieee,
+    validate_shift_disk_serial_requirement, verify_journal_hardware_compat, BitLockerDiagnostics,
+    BitLockerVolumeDiag, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, HelperBitLockerStatus,
+    LiveOnlinePartitionSpan, MetadataSnapshot, PartitionStyle, RollbackScope, SegmentKind,
+    ShiftJournalPhase, SnapshotRestoreConflict, VerifiedShiftJournal, MIN_SHIFT_DISTANCE_BYTES,
 };
 
 use crate::block_device::{BitLockerProbeStatus, BlockDevice, LiveDiskInspection};
@@ -693,6 +693,44 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
             || hybrid_kind != HybridMbrKind::None
             || !live_matches_snapshot);
 
+    // P0-02: Hard-block restoring a stale `.rslim-diskbak` over healthy online partitions whose
+    // live boundary grew past the snapshot length or whose starting offset shifted.
+    if plan.operation == DiskOpKind::RestoreMetadataSnapshot {
+        if let Some(ctx) = rescue_ctx {
+            if hybrid_kind == HybridMbrKind::None
+                && !matches!(
+                    live.fingerprint.partition_style,
+                    PartitionStyle::Raw | PartitionStyle::Unknown
+                )
+            {
+                let live_online_partitions =
+                    collect_live_online_partition_spans(device, &live);
+                if let Err(conflict) = check_snapshot_restore_against_live_partitions(
+                    ctx.snapshot,
+                    live.fingerprint.partition_style,
+                    false,
+                    &live_online_partitions,
+                ) {
+                    let error_code = match conflict {
+                        SnapshotRestoreConflict::TruncatesLivePartition { .. } => {
+                            "SNAPSHOT_RESTORE_TRUNCATION_BLOCKED"
+                        }
+                        SnapshotRestoreConflict::DisplacesLivePartition { .. } => {
+                            "SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED"
+                        }
+                    };
+                    return Err(GuardRejection {
+                        stage: "restore",
+                        error_code,
+                        message: conflict.to_string(),
+                        bitlocker_status: HelperBitLockerStatus::Unknown,
+                        diagnostics: None,
+                    });
+                }
+            }
+        }
+    }
+
     // Dual-layer BitLocker guard (Layer 1 raw boot sectors + Layer 2 WMI Win32_EncryptableVolume).
     let mut check_offsets: BTreeSet<u64> = live.partition_offsets.iter().copied().collect();
     for vol in &live.volumes {
@@ -1155,6 +1193,110 @@ pub fn run_preflight_guards<D: BlockDevice>(
     device: &mut D,
 ) -> Result<PreflightOutcome, GuardRejection> {
     run_preflight_guards_with_snapshot(plan, device, None)
+}
+
+fn read_ntfs_effective_length_at<D: BlockDevice>(
+    device: &mut D,
+    starting_offset: u64,
+    logical_sector_size: u32,
+    disk_length_bytes: u64,
+) -> Option<u64> {
+    let sec_u64 = u64::from(logical_sector_size);
+    if sec_u64 < 512 || !starting_offset.is_multiple_of(sec_u64) {
+        return None;
+    }
+    let end_off = starting_offset.checked_add(sec_u64)?;
+    if end_off > disk_length_bytes {
+        return None;
+    }
+    let mut sector = vec![0u8; sec_u64 as usize];
+    device.read_exact_at(starting_offset, &mut sector).ok()?;
+    if sector.len() < 512 || &sector[3..11] != b"NTFS    " || sector[510..512] != [0x55, 0xAA] {
+        return None;
+    }
+    let bps = u64::from(u16::from_le_bytes([sector[11], sector[12]]));
+    let total_sectors = u64::from_le_bytes(sector[0x28..0x30].try_into().ok()?);
+    if bps < 512 || total_sectors == 0 {
+        return None;
+    }
+    total_sectors.checked_add(1)?.checked_mul(bps)
+}
+
+fn collect_live_online_partition_spans<D: BlockDevice>(
+    device: &mut D,
+    live: &LiveDiskInspection,
+) -> Vec<LiveOnlinePartitionSpan> {
+    let mut by_offset: std::collections::BTreeMap<u64, LiveOnlinePartitionSpan> =
+        std::collections::BTreeMap::new();
+
+    for vol in &live.volumes {
+        if vol.starting_offset == 0 {
+            continue;
+        }
+        let has_fs = vol
+            .filesystem
+            .as_deref()
+            .is_some_and(|fs| !fs.trim().is_empty());
+        if !has_fs {
+            continue;
+        }
+        let matching_part = live.partitions.iter().find(|p| {
+            !p.is_mbr_extended_container
+                && !p.is_mbr_ebr_link
+                && p.starting_offset == vol.starting_offset
+        });
+        let mut eff_len = vol
+            .extent_length
+            .max(matching_part.map_or(0, |p| p.partition_length));
+        if let Some(ntfs_len) = read_ntfs_effective_length_at(
+            device,
+            vol.starting_offset,
+            live.logical_sector_size,
+            live.fingerprint.disk_length_bytes,
+        ) {
+            eff_len = eff_len.max(ntfs_len);
+        }
+        if eff_len > 0 {
+            let entry = by_offset
+                .entry(vol.starting_offset)
+                .or_insert_with(|| LiveOnlinePartitionSpan {
+                    partition_number: matching_part.map(|p| p.partition_number),
+                    starting_offset: vol.starting_offset,
+                    effective_length: eff_len,
+                    filesystem: vol.filesystem.clone(),
+                });
+            entry.effective_length = entry.effective_length.max(eff_len);
+        }
+    }
+
+    for part in &live.partitions {
+        if part.is_mbr_extended_container
+            || part.is_mbr_ebr_link
+            || part.starting_offset == 0
+            || part.partition_length == 0
+            || by_offset.contains_key(&part.starting_offset)
+        {
+            continue;
+        }
+        if let Some(ntfs_len) = read_ntfs_effective_length_at(
+            device,
+            part.starting_offset,
+            live.logical_sector_size,
+            live.fingerprint.disk_length_bytes,
+        ) {
+            by_offset.insert(
+                part.starting_offset,
+                LiveOnlinePartitionSpan {
+                    partition_number: Some(part.partition_number),
+                    starting_offset: part.starting_offset,
+                    effective_length: part.partition_length.max(ntfs_len),
+                    filesystem: Some("NTFS".to_string()),
+                },
+            );
+        }
+    }
+
+    by_offset.into_values().collect()
 }
 
 fn is_winre_partition(part: &crate::block_device::LivePartitionInfo) -> bool {

@@ -196,7 +196,10 @@ export function DiskOpsRecoveryPanel({
       const msg = toErrorMessage(e);
       setExecError(msg);
       onNotify({
-        type: isDiskOpsGateBusyError(msg) ? 'warning' : 'error',
+        type:
+          isDiskOpsGateBusyError(msg) || msg.includes('IPC_DISCONNECTED_HELPER_STILL_RUNNING')
+            ? 'warning'
+            : 'error',
         message: msg,
       });
     } finally {
@@ -354,7 +357,9 @@ export function DiskOpsRecoveryPanel({
                     ? s.validationError ?? 'SHA-256 校验失败'
                     : s.hardwareMatch !== 'matched'
                       ? s.hardwareMatchReason ?? '目标盘硬件指纹不匹配'
-                      : null;
+                      : !s.canExecute
+                        ? s.hardwareMatchReason ?? '当前磁盘存在健康分区布局变更，已禁止覆盖恢复'
+                        : null;
                   return (
                     <div
                       key={s.filePath}

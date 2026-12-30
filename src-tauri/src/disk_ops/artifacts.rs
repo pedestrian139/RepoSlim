@@ -8,14 +8,16 @@
 //! - Caps scanned entry count and per-file byte size BEFORE loading into memory.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use diskops_proto::{
-    decode_and_verify_shift_journal, decode_and_verify_snapshot, verify_journal_hardware_compat,
-    verify_snapshot_hardware_compat, DiskFingerprint, PartitionStyle, ShiftJournalPhase,
+    check_snapshot_restore_against_live_partitions, decode_and_verify_shift_journal,
+    decode_and_verify_snapshot, verify_journal_hardware_compat, verify_snapshot_hardware_compat,
+    DiskFingerprint, LiveOnlinePartitionSpan, PartitionStyle, ShiftJournalPhase,
     MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
 };
 
@@ -50,6 +52,8 @@ pub struct LiveDiskMatchTarget {
     pub serial_number: Option<String>,
     pub is_virtual_disk: bool,
     pub fingerprint: Option<DiskFingerprint>,
+    pub is_hybrid_or_corrupt: bool,
+    pub live_online_partitions: Vec<LiveOnlinePartitionSpan>,
 }
 
 /// Summary DTO for a discovered `.rslim-diskbak` snapshot file.
@@ -293,7 +297,9 @@ pub fn validate_safe_artifact_file_path(
     Ok(path)
 }
 
-fn read_artifact_bytes_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, u64, u64), String> {
+/// Reads an artifact file via an already-opened handle with `take(max_bytes + 1)` so size
+/// limits cannot be bypassed by TOCTOU growth between `symlink_metadata` and read.
+pub fn read_artifact_bytes_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, u64, u64), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("无法读取文件元数据：{e}"))?;
     if is_symlink_or_reparse(&meta) {
@@ -302,12 +308,25 @@ fn read_artifact_bytes_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>
     if !meta.is_file() {
         return Err("目标不是常规文件".to_string());
     }
-    let size = meta.len();
-    if size > max_bytes as u64 {
-        return Err(format!("文件体积超出安全上限（{size} > {max_bytes} 字节）"));
+    let file = fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件句柄元数据：{e}"))?;
+    if !file_meta.is_file() {
+        return Err("目标不是常规文件".to_string());
     }
-    let bytes = fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
-    Ok((bytes, size, modified_time_ms(&meta)))
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取文件失败：{e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "文件体积超出安全上限（>{max_bytes} 字节）"
+        ));
+    }
+    let size = bytes.len() as u64;
+    Ok((bytes, size, modified_time_ms(&file_meta)))
 }
 
 fn phase_summary(phase: &ShiftJournalPhase) -> (&'static str, Option<u64>, Option<u64>, Option<u64>, bool) {
@@ -375,22 +394,39 @@ where
     match decode_and_verify_snapshot(&bytes) {
         Ok(snapshot) => {
             let m = &snapshot.manifest;
-            let (hardware_match, hardware_match_reason) = match resolve_live_disk(m.target_disk_number) {
-                Some(live) => match verify_snapshot_hardware_compat(
-                    &snapshot,
-                    live.logical_sector_size,
-                    live.disk_length_bytes,
-                    live.serial_number.as_deref(),
-                ) {
-                    Ok(()) => (ArtifactHardwareMatch::Matched, None),
-                    Err(e) => (ArtifactHardwareMatch::Mismatched, Some(e.to_string())),
-                },
-                None => (
-                    ArtifactHardwareMatch::DiskNotFound,
-                    Some(format!("未检测到物理磁盘 PhysicalDrive{} 或无法读取硬件信息", m.target_disk_number)),
-                ),
-            };
-            let can_execute = hardware_match == ArtifactHardwareMatch::Matched;
+            let (hardware_match, hardware_match_reason, layout_conflict) =
+                match resolve_live_disk(m.target_disk_number) {
+                    Some(live) => match verify_snapshot_hardware_compat(
+                        &snapshot,
+                        live.logical_sector_size,
+                        live.disk_length_bytes,
+                        live.serial_number.as_deref(),
+                    ) {
+                        Ok(()) => match check_snapshot_restore_against_live_partitions(
+                            &snapshot,
+                            live.partition_style,
+                            live.is_hybrid_or_corrupt,
+                            &live.live_online_partitions,
+                        ) {
+                            Ok(()) => (ArtifactHardwareMatch::Matched, None, false),
+                            Err(conflict) => (
+                                ArtifactHardwareMatch::Matched,
+                                Some(conflict.to_string()),
+                                true,
+                            ),
+                        },
+                        Err(e) => (ArtifactHardwareMatch::Mismatched, Some(e.to_string()), false),
+                    },
+                    None => (
+                        ArtifactHardwareMatch::DiskNotFound,
+                        Some(format!(
+                            "未检测到物理磁盘 PhysicalDrive{} 或无法读取硬件信息",
+                            m.target_disk_number
+                        )),
+                        false,
+                    ),
+                };
+            let can_execute = hardware_match == ArtifactHardwareMatch::Matched && !layout_conflict;
             SnapshotArtifactSummary {
                 file_path,
                 file_name,
@@ -756,6 +792,8 @@ mod tests {
             fingerprint: sample_fingerprint(Some(serial)),
             is_virtual_disk: true,
             partition_offsets: vec![1024 * 1024],
+            source_operation: None,
+            partition_geometries: Vec::new(),
             raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
         };
         let (bytes, snap) = build_and_encode_snapshot(input).expect("encode snapshot");
@@ -853,6 +891,8 @@ mod tests {
                 serial_number: Some("VHD-SN-3".to_string()),
                 is_virtual_disk: true,
                 fingerprint: Some(sample_fingerprint(Some("VHD-SN-3"))),
+                is_hybrid_or_corrupt: false,
+                live_online_partitions: Vec::new(),
             })
         })
         .expect("scan must succeed");
@@ -893,6 +933,8 @@ mod tests {
                 serial_number: Some("OTHER-SERIAL".to_string()),
                 is_virtual_disk: true,
                 fingerprint: None,
+                is_hybrid_or_corrupt: false,
+                live_online_partitions: Vec::new(),
             })
         })
         .expect("mismatch scan");
@@ -920,5 +962,63 @@ mod tests {
         assert!(validate_safe_directory_path(r"C:\Windows\Temp").is_err());
         assert!(validate_safe_directory_path(r"\\server\share").is_err());
         assert!(validate_safe_directory_path("relative/dir").is_err());
+    }
+
+    #[test]
+    fn scanner_disables_snapshot_that_truncates_or_shifts_healthy_live_partition() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut lba0 = vec![0u8; 512];
+        lba0[446 + 4] = 0x07;
+        lba0[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes()); // 1 MiB offset
+        lba0[446 + 12..446 + 16].copy_from_slice(&((100 * 1024 * 1024 / 512) as u32).to_le_bytes()); // 100 MiB
+        lba0[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let (bytes, _) = build_and_encode_snapshot(SnapshotBuildInput {
+            created_at_unix_ms: 1_700_000_000_000,
+            op_id: "pre-grow".to_string(),
+            target_disk_number: 3,
+            disk_length_bytes: 256 * 1024 * 1024,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            partition_style: PartitionStyle::Mbr,
+            fingerprint: sample_fingerprint(Some("VHD-SN-3")),
+            is_virtual_disk: true,
+            partition_offsets: vec![1024 * 1024],
+            source_operation: Some(diskops_proto::SnapshotSourceOp::OnlineGrow),
+            partition_geometries: Vec::new(),
+            raw_segments: vec![(SegmentKind::MbrLba0, 0, lba0)],
+        })
+        .expect("encode snapshot");
+        fs::write(tmp.path().join("pre_grow.rslim-diskbak"), bytes).expect("write");
+
+        // Live partition grew from 100 MiB to 150 MiB -> scanner must disable restore!
+        let grown = scan_recovery_artifacts_in_dir(tmp.path(), tmp.path(), None, |disk| {
+            (disk == 3).then(|| LiveDiskMatchTarget {
+                physical_index: 3,
+                disk_length_bytes: 256 * 1024 * 1024,
+                logical_sector_size: 512,
+                partition_style: PartitionStyle::Mbr,
+                serial_number: Some("VHD-SN-3".to_string()),
+                is_virtual_disk: true,
+                fingerprint: None,
+                is_hybrid_or_corrupt: false,
+                live_online_partitions: vec![LiveOnlinePartitionSpan {
+                    partition_number: Some(1),
+                    starting_offset: 1024 * 1024,
+                    effective_length: 150 * 1024 * 1024,
+                    filesystem: Some("NTFS".to_string()),
+                }],
+            })
+        })
+        .expect("scan grown");
+        let s = &grown.snapshots[0];
+        assert!(!s.can_execute);
+        assert!(s.hardware_match_reason.as_deref().unwrap().contains("裁切"));
+
+        // Bounded read rejects oversized files cleanly.
+        let big_path = tmp.path().join("too_big.bin");
+        fs::write(&big_path, vec![0u8; 64]).expect("write big");
+        assert!(read_artifact_bytes_bounded(&big_path, 32).is_err());
+        assert_eq!(read_artifact_bytes_bounded(&big_path, 64).unwrap().0.len(), 64);
     }
 }

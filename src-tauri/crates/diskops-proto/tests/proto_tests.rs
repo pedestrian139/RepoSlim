@@ -185,6 +185,8 @@ fn snapshot_512e_and_4kn_roundtrip_truncation_bitflip_and_sector_mismatch() {
             fingerprint: fp.clone(),
             is_virtual_disk: true,
             partition_offsets: vec![u64::from(sec) * 64],
+            source_operation: None,
+            partition_geometries: Vec::new(),
             raw_segments: vec![
                 (SegmentKind::MbrLba0, 0, lba0.clone()),
                 (SegmentKind::GptPrimaryHeader, 1, lba1.clone()),
@@ -261,6 +263,8 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         fingerprint: fp.clone(),
         is_virtual_disk: true,
         partition_offsets: Vec::new(),
+        source_operation: None,
+        partition_geometries: Vec::new(),
         raw_segments: vec![(SegmentKind::MbrEbrSector, 100, vec![0u8; 512])],
     });
     assert!(matches!(oob, Err(SnapshotError::SegmentOutOfBounds { .. })));
@@ -276,6 +280,8 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         fingerprint: fp.clone(),
         is_virtual_disk: true,
         partition_offsets: Vec::new(),
+        source_operation: None,
+        partition_geometries: Vec::new(),
         raw_segments: vec![
             (SegmentKind::GptPrimaryEntries, 2, vec![0u8; 1024]),
             (SegmentKind::MbrEbrSector, 3, vec![0u8; 512]),
@@ -294,6 +300,8 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         fingerprint: fp,
         is_virtual_disk: true,
         partition_offsets: vec![512 * 100],
+        source_operation: None,
+        partition_geometries: Vec::new(),
         raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
     });
     assert_eq!(bad_part_off, Err(SnapshotError::InvalidPartitionOffset(512 * 100)));
@@ -576,6 +584,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
     let nonce = "0123456789abcdef0123456789abcdef";
     let plan = sample_plan(DiskOpKind::VerifyPlanDryRun);
     let (mut client_stream, mut helper_stream) = duplex_pair();
+    let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
 
     let helper = thread::spawn(move || {
         run_helper_streaming_with_interval(
@@ -584,10 +593,10 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
             5678,
             nonce,
             std::time::Duration::from_millis(25),
-            |p, reporter| {
+            move |p, reporter| {
                 reporter.report("evacuating_tail", 25.0, 4096, 16384, 1, "moving chunk 1");
-                // Block longer than 2 heartbeat intervals to verify keepalive emission.
-                thread::sleep(std::time::Duration::from_millis(90));
+                // Wait until the client actually observes at least one keepalive heartbeat (bounded).
+                let _ = hb_rx.recv_timeout(std::time::Duration::from_secs(3));
                 reporter.report("completed", 100.0, 16384, 16384, 4, "done");
                 DiskOpReceipt {
                     plan_version: PLAN_VERSION,
@@ -614,6 +623,9 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
 
     let mut seen = Vec::new();
     let receipt = run_client_streaming(&mut client_stream, 1234, nonce, &plan, |p| {
+        if p.is_heartbeat_only {
+            let _ = hb_tx.send(());
+        }
         seen.push(p);
     })
     .expect("streaming client succeeds");
@@ -1200,4 +1212,85 @@ fn stage3c1_convert_plan_sealing_scope_and_receipt_compat() {
     let encoded = serde_json::to_string(&with_conv).expect("serialize");
     let decoded: DiskOpReceipt = serde_json::from_str(&encoded).expect("deserialize");
     assert_eq!(decoded, with_conv);
+}
+
+#[test]
+fn legacy_snapshot_manifest_without_provenance_deserializes_and_blocks_truncation() {
+    let legacy_manifest_json = serde_json::json!({
+        "formatVersion": 1,
+        "createdAtUnixMs": 1_700_000_000_000u64,
+        "opId": "legacy_snap",
+        "targetDiskNumber": 3,
+        "diskLengthBytes": 512u64 * 1024,
+        "logicalSectorSize": 512,
+        "physicalSectorSize": 4096,
+        "partitionStyle": "MBR",
+        "fingerprint": sample_fingerprint(),
+        "isVirtualDisk": true,
+        "payloadTotalBytes": 512,
+        "segments": []
+    });
+    let manifest: diskops_proto::SnapshotManifest =
+        serde_json::from_value(legacy_manifest_json).expect("legacy manifest must deserialize");
+    assert_eq!(manifest.source_operation, None);
+    assert!(manifest.partition_geometries.is_empty());
+
+    // Build an MBR snapshot with partition at LBA 2048 length 100 GiB (simulated in sectors via manifest fallback).
+    let sec = 512u64;
+    let mut lba0 = vec![0u8; 512];
+    lba0[446 + 4] = 0x07;
+    lba0[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+    lba0[446 + 12..446 + 16].copy_from_slice(&128u32.to_le_bytes());
+    lba0[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let (_, snap) = build_and_encode_snapshot(SnapshotBuildInput {
+        created_at_unix_ms: 1,
+        op_id: "pre_grow".to_string(),
+        target_disk_number: 3,
+        disk_length_bytes: sec * 512,
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        partition_style: PartitionStyle::Mbr,
+        fingerprint: sample_fingerprint(),
+        is_virtual_disk: true,
+        partition_offsets: vec![64 * sec],
+        source_operation: Some(diskops_proto::SnapshotSourceOp::OnlineGrow),
+        partition_geometries: vec![diskops_proto::SnapshotPartitionGeometry {
+            partition_number: 1,
+            starting_offset: 64 * sec,
+            partition_length: 128 * sec,
+        }],
+        raw_segments: vec![(SegmentKind::MbrLba0, 0, lba0)],
+    })
+    .expect("build snap");
+
+    // Live grown partition (200 sectors > 128 sectors) -> TruncatesLivePartition.
+    let err = diskops_proto::check_snapshot_restore_against_live_partitions(
+        &snap,
+        PartitionStyle::Mbr,
+        false,
+        &[diskops_proto::LiveOnlinePartitionSpan {
+            partition_number: Some(1),
+            starting_offset: 64 * sec,
+            effective_length: 200 * sec,
+            filesystem: Some("NTFS".to_string()),
+        }],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        diskops_proto::SnapshotRestoreConflict::TruncatesLivePartition { .. }
+    ));
+
+    // VerifyPlanDryRun accepts OnlinePartitionResize rollback scope.
+    let dry_ok = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "dry_resize_scope".to_string(),
+        target_disk_number: 0,
+        expected_fingerprint: sample_fingerprint(),
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::OnlinePartitionResize,
+        require_virtual_disk_only: false,
+    });
+    assert!(dry_ok.is_ok());
 }
