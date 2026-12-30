@@ -584,6 +584,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
     let nonce = "0123456789abcdef0123456789abcdef";
     let plan = sample_plan(DiskOpKind::VerifyPlanDryRun);
     let (mut client_stream, mut helper_stream) = duplex_pair();
+    let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
 
     let helper = thread::spawn(move || {
         run_helper_streaming_with_interval(
@@ -592,10 +593,10 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
             5678,
             nonce,
             std::time::Duration::from_millis(25),
-            |p, reporter| {
+            move |p, reporter| {
                 reporter.report("evacuating_tail", 25.0, 4096, 16384, 1, "moving chunk 1");
-                // Block longer than 2 heartbeat intervals to verify keepalive emission.
-                thread::sleep(std::time::Duration::from_millis(90));
+                // Wait until the client actually observes at least one keepalive heartbeat (bounded).
+                let _ = hb_rx.recv_timeout(std::time::Duration::from_secs(3));
                 reporter.report("completed", 100.0, 16384, 16384, 4, "done");
                 DiskOpReceipt {
                     plan_version: PLAN_VERSION,
@@ -622,6 +623,9 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
 
     let mut seen = Vec::new();
     let receipt = run_client_streaming(&mut client_stream, 1234, nonce, &plan, |p| {
+        if p.is_heartbeat_only {
+            let _ = hb_tx.send(());
+        }
         seen.push(p);
     })
     .expect("streaming client succeeds");
