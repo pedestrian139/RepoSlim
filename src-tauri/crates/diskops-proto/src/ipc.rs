@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,8 @@ pub struct DiskOpProgress {
     pub processed_bytes: u64,
     pub total_bytes: u64,
     pub moved_clusters: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_chunks: Option<u64>,
     pub message: String,
     pub heartbeat_seq: u64,
     pub is_heartbeat_only: bool,
@@ -322,12 +324,21 @@ enum PipeWriterMsg {
     Receipt(Box<DiskOpReceipt>),
 }
 
+#[derive(Clone)]
+struct ProgressScope {
+    base_percent: f32,
+    span_percent: f32,
+    remap_completed_stage: String,
+}
+
 /// Cheaply cloneable, thread-safe progress reporter backed by a bounded channel to the
 /// single scoped PipeWriter thread (never performs raw pipe writes from worker code).
 #[derive(Clone)]
 pub struct ProgressReporter {
     tx: Option<mpsc::SyncSender<PipeWriterMsg>>,
+    recorder: Option<Arc<Mutex<Vec<DiskOpProgress>>>>,
     op_id: String,
+    scope: Option<ProgressScope>,
 }
 
 impl ProgressReporter {
@@ -335,12 +346,104 @@ impl ProgressReporter {
     pub fn noop(op_id: impl Into<String>) -> Self {
         Self {
             tx: None,
+            recorder: None,
             op_id: op_id.into(),
+            scope: None,
+        }
+    }
+
+    /// Creates a reporter that records every emitted progress snapshot in memory (for tests).
+    pub fn with_recorder(op_id: impl Into<String>) -> (Self, Arc<Mutex<Vec<DiskOpProgress>>>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let reporter = Self {
+            tx: None,
+            recorder: Some(Arc::clone(&recorded)),
+            op_id: op_id.into(),
+            scope: None,
+        };
+        (reporter, recorded)
+    }
+
+    /// Returns a child reporter mapping `0..=100%` into `[base_percent, base_percent + span_percent]`
+    /// (clamped below 100%) and remapping child `"completed"` to `completed_stage`.
+    pub fn scoped(
+        &self,
+        base_percent: f32,
+        span_percent: f32,
+        completed_stage: impl Into<String>,
+    ) -> Self {
+        let (eff_base, eff_span) = if let Some(ref outer) = self.scope {
+            let b = outer.base_percent + (base_percent / 100.0) * outer.span_percent;
+            let s = (span_percent / 100.0) * outer.span_percent;
+            (b, s)
+        } else {
+            (base_percent, span_percent)
+        };
+        Self {
+            tx: self.tx.clone(),
+            recorder: self.recorder.clone(),
+            op_id: self.op_id.clone(),
+            scope: Some(ProgressScope {
+                base_percent: eff_base.clamp(0.0, 99.9),
+                span_percent: eff_span.max(0.0),
+                remap_completed_stage: completed_stage.into(),
+            }),
         }
     }
 
     pub fn op_id(&self) -> &str {
         &self.op_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inner(
+        &self,
+        stage: &str,
+        percent: f32,
+        processed_bytes: u64,
+        total_bytes: u64,
+        moved_clusters: u64,
+        moved_chunks: Option<u64>,
+        message: String,
+    ) {
+        if self.tx.is_none() && self.recorder.is_none() {
+            return;
+        }
+        let raw_percent = if percent.is_finite() {
+            percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let (eff_stage, eff_percent) = if let Some(ref scope) = self.scope {
+            let mapped_stage = if stage == "completed" {
+                scope.remap_completed_stage.as_str()
+            } else {
+                stage
+            };
+            let mapped_pct =
+                (scope.base_percent + (raw_percent / 100.0) * scope.span_percent).clamp(0.0, 99.9);
+            (mapped_stage.to_string(), mapped_pct)
+        } else {
+            (stage.to_string(), raw_percent)
+        };
+        let msg = DiskOpProgress {
+            op_id: self.op_id.clone(),
+            stage: eff_stage,
+            percent: eff_percent,
+            processed_bytes,
+            total_bytes,
+            moved_clusters,
+            moved_chunks,
+            message,
+            heartbeat_seq: 0,
+            is_heartbeat_only: false,
+        };
+        if let Some(ref rec) = self.recorder {
+            rec.lock().unwrap_or_else(|p| p.into_inner()).push(msg.clone());
+        }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(PipeWriterMsg::Progress(msg));
+        }
     }
 
     /// Emits a non-blocking progress snapshot. Drops cleanly if the bounded queue is full
@@ -354,26 +457,37 @@ impl ProgressReporter {
         moved_clusters: u64,
         message: impl Into<String>,
     ) {
-        let Some(ref tx) = self.tx else {
-            return;
-        };
-        let safe_percent = if percent.is_finite() {
-            percent.clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let msg = DiskOpProgress {
-            op_id: self.op_id.clone(),
-            stage: stage.to_string(),
-            percent: safe_percent,
+        self.emit_inner(
+            stage,
+            percent,
             processed_bytes,
             total_bytes,
             moved_clusters,
-            message: message.into(),
-            heartbeat_seq: 0,
-            is_heartbeat_only: false,
-        };
-        let _ = tx.try_send(PipeWriterMsg::Progress(msg));
+            None,
+            message.into(),
+        );
+    }
+
+    /// Emits a non-blocking shift progress snapshot tracking moved chunks explicitly
+    /// (also mirrors `moved_chunks` into `moved_clusters` for backwards compatibility).
+    pub fn report_chunks(
+        &self,
+        stage: &str,
+        percent: f32,
+        processed_bytes: u64,
+        total_bytes: u64,
+        moved_chunks: u64,
+        message: impl Into<String>,
+    ) {
+        self.emit_inner(
+            stage,
+            percent,
+            processed_bytes,
+            total_bytes,
+            moved_chunks,
+            Some(moved_chunks),
+            message.into(),
+        );
     }
 }
 
@@ -528,6 +642,7 @@ where
                 processed_bytes: 0,
                 total_bytes: 0,
                 moved_clusters: 0,
+                moved_chunks: None,
                 message: "正在初始化写盘引擎…".to_string(),
                 heartbeat_seq: 0,
                 is_heartbeat_only: true,
@@ -585,7 +700,9 @@ where
 
         let reporter = ProgressReporter {
             tx: Some(tx.clone()),
+            recorder: None,
             op_id: exec_msg.plan.op_id.clone(),
+            scope: None,
         };
         let receipt = execute_once(&exec_msg.plan, &reporter);
         // Drop reporter so no progress can ever be queued after Receipt.

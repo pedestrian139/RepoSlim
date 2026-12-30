@@ -1116,10 +1116,10 @@ fn wmi_encryptable_volume_classification_matrix_and_unlisted_layer1_rules() {
         );
     }
 
-    // 4. Locked (ProtectionStatus == 2) -> Locked even if ConversionStatus/EncryptionMethod are NULL
+    // 4. ProtectionStatus == 2 -> Unknown (Fail-Closed: still blocks writes, not mislabeled Locked)
     assert_eq!(
         classify_wmi_volume_record(&rec(Some(2), None, None, None, None)).0,
-        BitLockerProbeStatus::Locked
+        BitLockerProbeStatus::Unknown
     );
 
     // 5. Missing numeric field or parse error -> Unknown (never defaults to 0)
@@ -1438,5 +1438,100 @@ fn p1_03_system_disk_elevated_dry_run_respects_rollback_scope() {
             .filter(|e| e.starts_with("write:"))
             .count(),
         0
+    );
+}
+
+#[test]
+fn p1_08_auto_snapshot_aborts_on_corrupt_gpt_or_ebr_while_manual_rescue_succeeds() {
+    use diskops_helper::snapshot_ops::capture_metadata_snapshot;
+    use diskops_helper::block_device::BlockDevice;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bak = tmp.path().join("rescue.rslim-diskbak").to_string_lossy().into_owned();
+
+    // 1. Corrupt primary GPT header CRC.
+    let mut gpt_dev = build_gpt_memory_disk(
+        512,
+        256,
+        MemoryDiskConfig {
+            volumes: vec![sample_clean_volume()],
+            ..Default::default()
+        },
+    );
+    // Capture live GPT inspection first (simulates kernel reporting GPT while on-disk LBA 1 is corrupt).
+    let gpt_live = gpt_dev.query_live_inspection().expect("inspect gpt");
+    assert_eq!(gpt_live.fingerprint.partition_style, PartitionStyle::Gpt);
+    gpt_dev.raw_bytes_mut()[512 + 16] ^= 0xFF; // corrupt LBA 1 HeaderCRC32
+
+    let auto_gpt_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "auto_corrupt_gpt".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: gpt_live.fingerprint.clone(),
+        operation: DiskOpKind::ConvertGptToMbr { backup_path: bak.clone() },
+        backup_path: Some(bak.clone()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal auto gpt");
+    assert!(
+        capture_metadata_snapshot(&auto_gpt_plan, &mut gpt_dev, &gpt_live).is_err(),
+        "strict auto-snapshot must reject corrupt primary GPT"
+    );
+
+    let manual_gpt_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "manual_corrupt_gpt".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: gpt_live.fingerprint.clone(),
+        operation: DiskOpKind::CreateMetadataSnapshot,
+        backup_path: Some(bak.clone()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal manual gpt");
+    assert!(
+        capture_metadata_snapshot(&manual_gpt_plan, &mut gpt_dev, &gpt_live).is_ok(),
+        "read-only rescue snapshot must still capture damaged GPT best-effort"
+    );
+
+    // 2. Corrupt MBR EBR chain signature at LBA 700.
+    let mut mbr_dev = build_mbr_ebr_memory_disk(MemoryDiskConfig {
+        volumes: vec![sample_clean_volume()],
+        ..Default::default()
+    });
+    mbr_dev.raw_bytes_mut()[700 * 512 + 510] = 0x00;
+    let mbr_live = mbr_dev.query_live_inspection().expect("inspect mbr");
+
+    let auto_mbr_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "auto_corrupt_ebr".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: mbr_live.fingerprint.clone(),
+        operation: DiskOpKind::ConvertMbrToGpt { backup_path: bak.clone() },
+        backup_path: Some(bak.clone()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal auto mbr");
+    assert!(
+        capture_metadata_snapshot(&auto_mbr_plan, &mut mbr_dev, &mbr_live).is_err(),
+        "strict auto-snapshot must reject broken MBR EBR chain"
+    );
+
+    let manual_mbr_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "manual_corrupt_ebr".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: mbr_live.fingerprint.clone(),
+        operation: DiskOpKind::CreateMetadataSnapshot,
+        backup_path: Some(bak),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal manual mbr");
+    assert!(
+        capture_metadata_snapshot(&manual_mbr_plan, &mut mbr_dev, &mbr_live).is_ok(),
+        "read-only rescue snapshot must still capture damaged MBR EBR best-effort"
     );
 }

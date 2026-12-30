@@ -114,6 +114,8 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         raw_segments.push((kind, lba, data));
     };
 
+    let strict_auto = plan.operation.is_disk_write();
+
     // 1. Always capture LBA 0.
     let mut lba0 = vec![0u8; sec];
     device.read_exact_at(0, &mut lba0)?;
@@ -121,14 +123,18 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
 
     // 2. Capture GPT primary & backup structures if GPT style or LBA 1 carries valid EFI PART.
     let mut lba1 = vec![0u8; sec];
-    let has_lba1_gpt = if device.read_exact_at(sec_u64, &mut lba1).is_ok() {
-        is_valid_gpt_header(&lba1)
-    } else {
-        false
-    };
+    let lba1_read = device.read_exact_at(sec_u64, &mut lba1);
+    let has_lba1_gpt = matches!(lba1_read, Ok(())) && is_valid_gpt_header(&lba1);
 
     if live.fingerprint.partition_style == PartitionStyle::Gpt || has_lba1_gpt {
-        if has_lba1_gpt {
+        if !has_lba1_gpt {
+            if strict_auto {
+                return Err(match lba1_read {
+                    Err(e) => format!("自动快照读取 GPT 主头（LBA 1）失败，已中止写盘：{e}"),
+                    Ok(()) => "自动快照检测到 GPT 主头（LBA 1）签名或 CRC 校验失败，已中止写盘".to_string(),
+                });
+            }
+        } else {
             push_segment(SegmentKind::GptPrimaryHeader, 1, lba1.clone());
             capture_gpt_entry_array(
                 device,
@@ -136,90 +142,144 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
                 sec_u64,
                 total_sectors,
                 SegmentKind::GptPrimaryEntries,
+                strict_auto,
                 &mut push_segment,
             )?;
 
             let backup_lba = u64::from_le_bytes(lba1[32..40].try_into().unwrap());
             let candidate_backup_lba = if backup_lba > 1 && backup_lba < total_sectors {
                 backup_lba
+            } else if strict_auto {
+                return Err(format!(
+                    "自动快照检测到 GPT 主头备份指针（backup_lba={backup_lba}）越界，已中止写盘"
+                ));
             } else {
                 total_sectors - 1
             };
             let mut backup_hdr = vec![0u8; sec];
-            if device
-                .read_exact_at(candidate_backup_lba.saturating_mul(sec_u64), &mut backup_hdr)
-                .is_ok()
+            match device.read_exact_at(candidate_backup_lba.saturating_mul(sec_u64), &mut backup_hdr)
             {
-                push_segment(
-                    SegmentKind::GptBackupHeader,
-                    candidate_backup_lba,
-                    backup_hdr.clone(),
-                );
-                if is_valid_gpt_header(&backup_hdr) {
-                    capture_gpt_entry_array(
-                        device,
-                        &backup_hdr,
-                        sec_u64,
-                        total_sectors,
-                        SegmentKind::GptBackupEntries,
-                        &mut push_segment,
-                    )?;
+                Ok(()) => {
+                    push_segment(
+                        SegmentKind::GptBackupHeader,
+                        candidate_backup_lba,
+                        backup_hdr.clone(),
+                    );
+                    if is_valid_gpt_header(&backup_hdr) {
+                        capture_gpt_entry_array(
+                            device,
+                            &backup_hdr,
+                            sec_u64,
+                            total_sectors,
+                            SegmentKind::GptBackupEntries,
+                            strict_auto,
+                            &mut push_segment,
+                        )?;
+                    } else if strict_auto {
+                        return Err(format!(
+                            "自动快照检测到 GPT 备份头（LBA {candidate_backup_lba}）签名或 CRC 校验失败，已中止写盘"
+                        ));
+                    }
                 }
+                Err(e) if strict_auto => {
+                    return Err(format!(
+                        "自动快照读取 GPT 备份头（LBA {candidate_backup_lba}）失败，已中止写盘：{e}"
+                    ));
+                }
+                Err(_) => {}
             }
         }
-    } else if live.fingerprint.partition_style == PartitionStyle::Mbr && lba0[510..512] == [0x55, 0xAA] {
-        // 3. Capture MBR EBR linked-list sectors if an extended container exists.
-        for slot in 0..4usize {
-            let base = 446 + slot * 16;
-            let pty = lba0[base + 4];
-            if !matches!(pty, 0x05 | 0x0F | 0x85) {
-                continue;
+    } else if live.fingerprint.partition_style == PartitionStyle::Mbr {
+        if lba0.len() < 512 || lba0[510..512] != [0x55, 0xAA] {
+            if strict_auto {
+                return Err("自动快照检测到 MBR LBA 0 缺少 0x55AA 引导签名，已中止写盘".to_string());
             }
-            let ext_base_lba = u32::from_le_bytes([
-                lba0[base + 8],
-                lba0[base + 9],
-                lba0[base + 10],
-                lba0[base + 11],
-            ]) as u64;
-            let ext_len = u32::from_le_bytes([
-                lba0[base + 12],
-                lba0[base + 13],
-                lba0[base + 14],
-                lba0[base + 15],
-            ]) as u64;
-            if ext_base_lba == 0 || ext_len == 0 || ext_base_lba >= total_sectors {
-                continue;
-            }
-
-            let mut cur_lba = ext_base_lba;
-            let mut visited = BTreeSet::new();
-            for _ in 0..MAX_EBR_CHAIN_DEPTH {
-                if cur_lba == 0 || cur_lba >= total_sectors || !visited.insert(cur_lba) {
-                    break;
+        } else {
+            // 3. Capture MBR EBR linked-list sectors if an extended container exists.
+            for slot in 0..4usize {
+                let base = 446 + slot * 16;
+                let pty = lba0[base + 4];
+                if !matches!(pty, 0x05 | 0x0F | 0x85) {
+                    continue;
                 }
-                let mut ebr = vec![0u8; sec];
-                if device.read_exact_at(cur_lba.saturating_mul(sec_u64), &mut ebr).is_err() {
-                    break;
-                }
-                if ebr.len() < 512 || ebr[510..512] != [0x55, 0xAA] {
-                    break;
-                }
-                let next_type = ebr[462 + 4];
-                let next_rel = u32::from_le_bytes([
-                    ebr[462 + 8],
-                    ebr[462 + 9],
-                    ebr[462 + 10],
-                    ebr[462 + 11],
+                let ext_base_lba = u32::from_le_bytes([
+                    lba0[base + 8],
+                    lba0[base + 9],
+                    lba0[base + 10],
+                    lba0[base + 11],
                 ]) as u64;
-                push_segment(SegmentKind::MbrEbrSector, cur_lba, ebr);
+                let ext_len = u32::from_le_bytes([
+                    lba0[base + 12],
+                    lba0[base + 13],
+                    lba0[base + 14],
+                    lba0[base + 15],
+                ]) as u64;
+                if ext_base_lba == 0 || ext_len == 0 || ext_base_lba >= total_sectors {
+                    if strict_auto {
+                        return Err(format!(
+                            "自动快照检测到 MBR 扩展分区容器几何非法（base={ext_base_lba}, len={ext_len}），已中止写盘"
+                        ));
+                    }
+                    continue;
+                }
 
-                if matches!(next_type, 0x05 | 0x0F | 0x85) && next_rel > 0 {
-                    let Some(next_lba) = ext_base_lba.checked_add(next_rel) else {
+                let mut cur_lba = ext_base_lba;
+                let mut visited = BTreeSet::new();
+                let mut chain_ended_cleanly = false;
+                for _ in 0..MAX_EBR_CHAIN_DEPTH {
+                    if cur_lba == 0 || cur_lba >= total_sectors || !visited.insert(cur_lba) {
+                        if strict_auto {
+                            return Err(format!(
+                                "自动快照遍历 MBR EBR 链遇到越界或环路（LBA {cur_lba}），已中止写盘"
+                            ));
+                        }
                         break;
-                    };
-                    cur_lba = next_lba;
-                } else {
-                    break;
+                    }
+                    let mut ebr = vec![0u8; sec];
+                    if let Err(e) = device.read_exact_at(cur_lba.saturating_mul(sec_u64), &mut ebr) {
+                        if strict_auto {
+                            return Err(format!(
+                                "自动快照读取 MBR EBR（LBA {cur_lba}）失败，已中止写盘：{e}"
+                            ));
+                        }
+                        break;
+                    }
+                    if ebr.len() < 512 || ebr[510..512] != [0x55, 0xAA] {
+                        if strict_auto {
+                            return Err(format!(
+                                "自动快照检测到 MBR EBR（LBA {cur_lba}）缺少 0x55AA 签名，已中止写盘"
+                            ));
+                        }
+                        break;
+                    }
+                    let next_type = ebr[462 + 4];
+                    let next_rel = u32::from_le_bytes([
+                        ebr[462 + 8],
+                        ebr[462 + 9],
+                        ebr[462 + 10],
+                        ebr[462 + 11],
+                    ]) as u64;
+                    push_segment(SegmentKind::MbrEbrSector, cur_lba, ebr);
+
+                    if matches!(next_type, 0x05 | 0x0F | 0x85) && next_rel > 0 {
+                        let Some(next_lba) = ext_base_lba.checked_add(next_rel) else {
+                            if strict_auto {
+                                return Err(format!(
+                                    "自动快照遍历 MBR EBR 链偏移溢出（base={ext_base_lba}, rel={next_rel}），已中止写盘"
+                                ));
+                            }
+                            break;
+                        };
+                        cur_lba = next_lba;
+                    } else {
+                        chain_ended_cleanly = true;
+                        break;
+                    }
+                }
+                if strict_auto && !chain_ended_cleanly {
+                    return Err(format!(
+                        "自动快照遍历 MBR EBR 链超出最大深度（{MAX_EBR_CHAIN_DEPTH}），已中止写盘"
+                    ));
                 }
             }
         }
@@ -293,6 +353,7 @@ fn capture_gpt_entry_array<D, F>(
     sec_u64: u64,
     total_sectors: u64,
     kind: SegmentKind,
+    strict: bool,
     push_segment: &mut F,
 ) -> Result<(), String>
 where
@@ -302,7 +363,13 @@ where
     let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
     let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as u64;
     let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as u64;
+    let stored_arr_crc = u32::from_le_bytes(hdr[88..92].try_into().unwrap());
     if num_entries == 0 || entry_size < 128 || entry_lba == 0 || entry_lba >= total_sectors {
+        if strict {
+            return Err(format!(
+                "自动快照检测到 GPT 分区项数组元数据非法（entry_lba={entry_lba}, num_entries={num_entries}, entry_size={entry_size}），已中止写盘"
+            ));
+        }
         return Ok(());
     }
     let raw_bytes = num_entries
@@ -326,6 +393,11 @@ where
     }
     let mut buf = vec![0u8; aligned_bytes as usize];
     device.read_exact_at(start_off, &mut buf)?;
+    if strict && crc32_ieee(&buf[..raw_bytes as usize]) != stored_arr_crc {
+        return Err(format!(
+            "自动快照检测到 GPT 分区项数组（{kind:?}）CRC32 校验失败，已中止写盘"
+        ));
+    }
     push_segment(kind, entry_lba, buf);
     Ok(())
 }

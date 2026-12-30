@@ -1007,3 +1007,62 @@ fn busy_second_volume_fails_fast_releases_first_lock_and_writes_zero_sectors() {
         "partial lock on volume 1 must be atomically released with zero disk writes"
     );
 }
+
+#[test]
+fn p1_08_gpt_to_mbr_rejects_corrupt_or_mismatched_backup_gpt_entry_array() {
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let cfg = MemoryDiskConfig {
+        disk_number: 7,
+        serial_number: Some("SN-GPT-BAK".to_string()),
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        is_virtual_disk: true,
+        wmi_available: true,
+        wmi_total_volumes: 1,
+        volumes: vec![make_vol(
+            "VOL-G1",
+            64 * 512,
+            400 * 512,
+            Some("F:\\"),
+            "NTFS",
+            BitLockerProbeStatus::NotEncrypted,
+        )],
+        ..Default::default()
+    };
+    let mut mbr_dev = MemoryBlockDevice::new(2048 * 512, cfg.clone())
+        .unwrap()
+        .with_shared_trace(Arc::clone(&trace));
+    write_mbr_entry(mbr_dev.raw_bytes_mut(), 0, 0, 0x00, 0x07, 64, 400);
+    write_clean_vbr(mbr_dev.raw_bytes_mut(), 64 * 512, "NTFS");
+    mbr_dev.raw_bytes_mut()[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+    let tmp = TempDir::new().unwrap();
+    let p_m2g = seal_convert_plan(
+        &mut mbr_dev,
+        "op_m2g_ok",
+        DiskOpKind::ConvertMbrToGpt {
+            backup_path: tmp.path().join("m2g.rslim-diskbak").to_string_lossy().into_owned(),
+        },
+    );
+    let mut sb = MockShiftBackend::new(Arc::clone(&trace));
+    sb.insert_new_volume(64 * 512, 400 * 512, r"\\?\Volume{VOL-G1}\", vec!["F:\\"]);
+    let m2g_rcpt = execute_partition_style_convert(
+        &p_m2g,
+        &mut mbr_dev,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &cross_disk_resolver(),
+        &mut sb,
+        &ProgressReporter::noop("m2g"),
+    );
+    assert!(m2g_rcpt.ok, "setup MBR->GPT failed: {}", m2g_rcpt.message);
+    assert_eq!(m2g_rcpt.snapshot_matches_live_layout, Some(false));
+
+    // Corrupt a single byte in the backup GPT partition entry array (LBA total - 33).
+    let parsed_ok = read_and_parse_gpt_table(&mut mbr_dev).expect("valid gpt");
+    let bak_arr_byte = (parsed_ok.backup_entry_lba as usize) * 512;
+    mbr_dev.raw_bytes_mut()[bak_arr_byte + 16] ^= 0x55;
+    assert!(
+        read_and_parse_gpt_table(&mut mbr_dev).is_err(),
+        "corrupt backup GPT entry array must fail verification before GPT->MBR"
+    );
+}

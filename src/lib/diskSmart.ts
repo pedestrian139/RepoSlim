@@ -77,6 +77,7 @@ export interface DiskAttributesInfo {
   isReadOnly?: boolean;
   isOffline?: boolean;
   isStorageSpaces?: boolean;
+  isVirtualDisk?: boolean;
   rawAttributes?: number | null;
 }
 
@@ -133,6 +134,7 @@ export interface DiskPartitionLayout {
   hasSpannedVolume?: boolean;
   diskAttributes?: DiskAttributesInfo;
   hardwareFingerprint?: DiskHardwareFingerprint | null;
+  usableEndBytes?: number | null;
 }
 
 export interface DiskPartitionSignals {

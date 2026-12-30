@@ -258,7 +258,7 @@ pub fn resolve_scan_geometry(
         .and_then(sanitize_sector_size)
         .unwrap_or(MIN_ALIGNMENT_BYTES as u32);
     let physical = physical_sector
-        .and_then(sanitize_sector_size)
+        .filter(|&b| (512..=MAX_ALIGNMENT_BYTES as u32).contains(&b) && b.is_power_of_two())
         .unwrap_or(logical.max(MIN_ALIGNMENT_BYTES as u32));
     let io_unit = logical;
     let buffer_align_u32 = (MIN_ALIGNMENT_BYTES as u32).max(physical).max(logical);

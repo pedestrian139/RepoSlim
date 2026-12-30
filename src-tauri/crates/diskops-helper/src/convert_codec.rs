@@ -1059,43 +1059,108 @@ pub fn read_and_parse_gpt_table<D: BlockDevice>(
         });
     }
 
-    // Read backup header best-effort to learn its exact entry array location for thorough wiping.
+    // Strictly validate backup GPT header and backup partition entry array CRC/consistency
+    // before permitting GPT -> MBR conversion.
     let backup_header_lba = if alt_lba > 1 && alt_lba < total_lbas {
         alt_lba
     } else {
-        total_lbas - 1
+        return Err(ConvertCodecError::CorruptPartitionTable(format!(
+            "主 GPT 备份头指针 AlternateLBA 非法（{alt_lba}）"
+        )));
     };
-    let mut backup_entry_lba = backup_header_lba.saturating_sub(pri_arr_sectors);
-    let mut backup_array_sectors = pri_arr_sectors;
-    if let Some(bh_off) = backup_header_lba.checked_mul(sec_u64) {
-        if bh_off.saturating_add(sec_u64) <= device.disk_length_bytes() {
-            let mut bh = vec![0u8; sec as usize];
-            if device.read_exact_at(bh_off, &mut bh).is_ok()
-                && bh.len() >= GPT_HEADER_SIZE_BYTES
-                && &bh[0..8] == b"EFI PART"
-            {
-                let b_hsz = u32::from_le_bytes(bh[12..16].try_into().unwrap()) as usize;
-                if (GPT_HEADER_SIZE_BYTES..=bh.len()).contains(&b_hsz) {
-                    let b_stored = u32::from_le_bytes(bh[16..20].try_into().unwrap());
-                    let mut b_tmp = bh[..b_hsz].to_vec();
-                    b_tmp[16..20].fill(0);
-                    if crc32_ieee(&b_tmp) == b_stored {
-                        let b_elba = u64::from_le_bytes(bh[72..80].try_into().unwrap());
-                        let b_num = u32::from_le_bytes(bh[80..84].try_into().unwrap()) as u64;
-                        let b_esz = u32::from_le_bytes(bh[84..88].try_into().unwrap()) as u64;
-                        if b_elba > 1 && b_elba < total_lbas && b_num > 0 && b_esz >= 128 {
-                            if let Some(raw_b) = b_num.checked_mul(b_esz) {
-                                if raw_b <= MAX_READ_GPT_ARRAY_BYTES {
-                                    backup_entry_lba = b_elba;
-                                    backup_array_sectors = raw_b.div_ceil(sec_u64);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let bh_off = backup_header_lba
+        .checked_mul(sec_u64)
+        .ok_or_else(|| ConvertCodecError::CorruptPartitionTable("备份 GPT 头偏移溢出".to_string()))?;
+    if bh_off.saturating_add(sec_u64) > device.disk_length_bytes() {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 头超出磁盘容量".to_string(),
+        ));
     }
+    let mut bh = vec![0u8; sec as usize];
+    device
+        .read_exact_at(bh_off, &mut bh)
+        .map_err(ConvertCodecError::IoReadFailed)?;
+    if bh.len() < GPT_HEADER_SIZE_BYTES || &bh[0..8] != b"EFI PART" {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 头缺少合法 EFI PART 签名".to_string(),
+        ));
+    }
+    let b_hsz = u32::from_le_bytes(bh[12..16].try_into().unwrap()) as usize;
+    if !(GPT_HEADER_SIZE_BYTES..=bh.len()).contains(&b_hsz) {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 头长度字段非法".to_string(),
+        ));
+    }
+    let b_stored = u32::from_le_bytes(bh[16..20].try_into().unwrap());
+    let mut b_tmp = bh[..b_hsz].to_vec();
+    b_tmp[16..20].fill(0);
+    if crc32_ieee(&b_tmp) != b_stored {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT HeaderCRC32 校验失败".to_string(),
+        ));
+    }
+    let b_my_lba = u64::from_le_bytes(bh[24..32].try_into().unwrap());
+    let b_alt_lba = u64::from_le_bytes(bh[32..40].try_into().unwrap());
+    let b_first_usable = u64::from_le_bytes(bh[40..48].try_into().unwrap());
+    let b_last_usable = u64::from_le_bytes(bh[48..56].try_into().unwrap());
+    let b_elba = u64::from_le_bytes(bh[72..80].try_into().unwrap());
+    let b_num = u32::from_le_bytes(bh[80..84].try_into().unwrap()) as u64;
+    let b_esz = u32::from_le_bytes(bh[84..88].try_into().unwrap()) as u64;
+    let b_arr_crc = u32::from_le_bytes(bh[88..92].try_into().unwrap());
+    if b_my_lba != backup_header_lba
+        || b_alt_lba != 1
+        || b_first_usable != first_usable_lba
+        || b_last_usable != last_usable_lba
+        || bh[56..72] != pri_hdr[56..72]
+        || b_num != num_entries
+        || b_esz != entry_size
+        || b_arr_crc != expected_arr_crc
+    {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 头关键字段与主 GPT 头不一致".to_string(),
+        ));
+    }
+    if b_elba < 2 || b_elba >= total_lbas {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 分区项数组起始 LBA 非法".to_string(),
+        ));
+    }
+    let raw_b_bytes = b_num
+        .checked_mul(b_esz)
+        .ok_or_else(|| ConvertCodecError::CorruptPartitionTable("备份 GPT 分区数组大小溢出".to_string()))?;
+    if raw_b_bytes > MAX_READ_GPT_ARRAY_BYTES {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 分区数组超出读取上限（4 MiB）".to_string(),
+        ));
+    }
+    let backup_array_sectors = raw_b_bytes.div_ceil(sec_u64);
+    let b_read_bytes = backup_array_sectors
+        .checked_mul(sec_u64)
+        .ok_or_else(|| ConvertCodecError::CorruptPartitionTable("备份 GPT 分区数组对齐溢出".to_string()))?;
+    let b_arr_off = b_elba
+        .checked_mul(sec_u64)
+        .ok_or_else(|| ConvertCodecError::CorruptPartitionTable("备份 GPT 分区数组偏移溢出".to_string()))?;
+    if b_arr_off.saturating_add(b_read_bytes) > device.disk_length_bytes() {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 分区数组超出磁盘容量".to_string(),
+        ));
+    }
+    let mut b_arr_buf = vec![0u8; b_read_bytes as usize];
+    device
+        .read_exact_at(b_arr_off, &mut b_arr_buf)
+        .map_err(ConvertCodecError::IoReadFailed)?;
+    let actual_b_arr_crc = crc32_ieee(&b_arr_buf[..raw_b_bytes as usize]);
+    if actual_b_arr_crc != b_arr_crc {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT PartitionEntryArrayCRC32 校验失败".to_string(),
+        ));
+    }
+    if b_arr_buf[..raw_b_bytes as usize] != arr_buf[..raw_arr_bytes as usize] {
+        return Err(ConvertCodecError::CorruptPartitionTable(
+            "备份 GPT 分区项数组内容与主 GPT 不一致".to_string(),
+        ));
+    }
+    let backup_entry_lba = b_elba;
 
     Ok(ParsedGptTable {
         first_usable_lba,

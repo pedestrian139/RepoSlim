@@ -293,21 +293,52 @@ pub fn parse_lookup_stream_output(buf: &[u8]) -> (Vec<ParsedStreamLookupEntry>, 
     (entries, buffer_size_required)
 }
 
+fn normalized_volume_root_components(raw_path: &str) -> Vec<String> {
+    raw_path
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .trim_start_matches('\\')
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let no_double = seg.split("::").next().unwrap_or(seg);
+            no_double.split(':').next().unwrap_or(no_double).to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Classifies a resolved NTFS stream path + flags into a structured blocker kind and actionable
 /// Chinese explanation.
 pub fn classify_shrink_blocker(
     path: &str,
     flags: u32,
 ) -> (ShrinkBlockerKind, bool, &'static str, &'static str) {
-    let lower = path.trim().to_ascii_lowercase();
-    let trimmed_slash = lower.trim_start_matches(['\\', '/']);
+    let comps = normalized_volume_root_components(path);
+    let is_root_page_or_swap =
+        comps.len() == 1 && matches!(comps[0].as_str(), "pagefile.sys" | "swapfile.sys");
+    let is_root_hiber = comps.len() == 1 && comps[0] == "hiberfil.sys";
+    let is_root_svi = comps.first().map(String::as_str) == Some("system volume information");
+    let is_root_ntfs_meta = matches!(
+        comps.as_slice(),
+        [c] if matches!(
+            c.as_str(),
+            "$mft"
+                | "$mftmirr"
+                | "$logfile"
+                | "$volume"
+                | "$attrdef"
+                | "$bitmap"
+                | "$boot"
+                | "$badclus"
+                | "$secure"
+                | "$upcase"
+                | "$usnjrnl"
+        )
+    ) || comps.first().map(String::as_str) == Some("$extend");
 
-    if (flags & LOOKUP_FLAG_PAGE_FILE) != 0
-        || trimmed_slash == "pagefile.sys"
-        || trimmed_slash == "swapfile.sys"
-        || trimmed_slash.ends_with("\\pagefile.sys")
-        || trimmed_slash.ends_with("\\swapfile.sys")
-    {
+    if (flags & LOOKUP_FLAG_PAGE_FILE) != 0 || is_root_page_or_swap {
         return (
             ShrinkBlockerKind::PageFile,
             true,
@@ -316,7 +347,7 @@ pub fn classify_shrink_blocker(
         );
     }
 
-    if trimmed_slash == "hiberfil.sys" || trimmed_slash.ends_with("\\hiberfil.sys") {
+    if is_root_hiber {
         return (
             ShrinkBlockerKind::HiberFile,
             true,
@@ -325,9 +356,7 @@ pub fn classify_shrink_blocker(
         );
     }
 
-    if trimmed_slash.starts_with("system volume information\\")
-        || trimmed_slash == "system volume information"
-    {
+    if is_root_svi {
         return (
             ShrinkBlockerKind::VssOrSystemRestore,
             true,
@@ -336,18 +365,7 @@ pub fn classify_shrink_blocker(
         );
     }
 
-    let is_ntfs_meta_name = trimmed_slash.starts_with("$mft")
-        || trimmed_slash.starts_with("$logfile")
-        || trimmed_slash.starts_with("$bitmap")
-        || trimmed_slash.starts_with("$extend")
-        || trimmed_slash.starts_with("$usnjrnl")
-        || trimmed_slash.starts_with("$secure")
-        || trimmed_slash.starts_with("$badclus")
-        || trimmed_slash.starts_with("$volume")
-        || trimmed_slash.starts_with("$attrdef")
-        || trimmed_slash.starts_with("$upcase")
-        || trimmed_slash.starts_with("$boot");
-    if (flags & LOOKUP_FLAG_FS_SYSTEM_FILE) != 0 || is_ntfs_meta_name {
+    if (flags & LOOKUP_FLAG_FS_SYSTEM_FILE) != 0 || is_root_ntfs_meta {
         return (
             ShrinkBlockerKind::MftOrNtfsMetadata,
             true,
@@ -1230,5 +1248,43 @@ mod tests {
         assert_eq!(blockers.len(), 2);
         assert_eq!(blockers[0].kind, ShrinkBlockerKind::MftOrNtfsMetadata);
         assert_eq!(blockers[1].kind, ShrinkBlockerKind::UnknownCluster);
+    }
+
+    #[test]
+    fn b_p1_7_classify_shrink_blocker_exact_root_components() {
+        for user_file in [
+            r"\Projects\$mft_notes.txt",
+            r"\Projects\$mft_notes.txt::$DATA",
+            r"\Docs\System Volume Information Guide.txt",
+            r"\$mft_notes.txt",
+            r"\System Volume Information Guide.txt",
+            r"\Backup\pagefile.sys",
+            r"\Backup\hiberfil.sys",
+            r"\Projects\$Extend\notes.txt",
+        ] {
+            let (kind, immovable, _, _) = classify_shrink_blocker(user_file, 0);
+            assert_eq!(kind, ShrinkBlockerKind::RegularFile, "{user_file}");
+            assert!(!immovable, "{user_file}");
+        }
+
+        for (meta_path, expected_kind) in [
+            (r"\$Mft", ShrinkBlockerKind::MftOrNtfsMetadata),
+            (r"\$Mft::$DATA", ShrinkBlockerKind::MftOrNtfsMetadata),
+            (r"\$Extend\$UsnJrnl:$J:$DATA", ShrinkBlockerKind::MftOrNtfsMetadata),
+            (r"\System Volume Information\{guid}", ShrinkBlockerKind::VssOrSystemRestore),
+            (r"\pagefile.sys", ShrinkBlockerKind::PageFile),
+            (r"\swapfile.sys", ShrinkBlockerKind::PageFile),
+            (r"\hiberfil.sys", ShrinkBlockerKind::HiberFile),
+        ] {
+            let (kind, immovable, _, _) = classify_shrink_blocker(meta_path, 0);
+            assert_eq!(kind, expected_kind, "{meta_path}");
+            assert!(immovable, "{meta_path}");
+        }
+
+        // System/unmovable attribute flags must still classify as immovable.
+        let (kind, immovable, _, _) =
+            classify_shrink_blocker(r"\Projects\$mft_notes.txt", LOOKUP_FLAG_DENY_DEFRAG_SET);
+        assert_eq!(kind, ShrinkBlockerKind::UnmovableSystemFile);
+        assert!(immovable);
     }
 }

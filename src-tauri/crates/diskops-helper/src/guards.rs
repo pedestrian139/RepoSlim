@@ -1122,7 +1122,7 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                 return Err(GuardRejection {
                     stage: "bitlocker",
                     error_code: "BITLOCKER_LOCKED_BLOCKED",
-                    message: "检测到目标卷/目标盘存在已锁定的 BitLocker 加密卷，已硬拦截".to_string(),
+                    message: "检测到目标卷/目标盘存在已锁定的 BitLocker 加密卷，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘".to_string(),
                     bitlocker_status,
                     diagnostics: Some(Box::new(diagnostics)),
                 });
@@ -1132,10 +1132,10 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
         HelperBitLockerStatus::EncryptedOrUnlocked => {
             let detail = if let Some((off, sig)) = layer1_hit {
                 format!(
-                    "在偏移 0x{off:X} 分区引导扇区检测到 BitLocker 签名（{sig}），已硬拦截"
+                    "在偏移 0x{off:X} 分区引导扇区检测到 BitLocker 签名（{sig}），已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
                 )
             } else {
-                "WMI Win32_EncryptableVolume 检测到目标卷存在 BitLocker 加密/挂起/等待激活/转换中/硬件加密状态，已硬拦截"
+                "WMI Win32_EncryptableVolume 检测到目标卷存在 BitLocker 加密/挂起/等待激活/转换中/硬件加密状态，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
                     .to_string()
             };
             if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun {
@@ -2241,10 +2241,10 @@ pub fn run_preflight_guards_stage3b<D: BlockDevice>(
         };
         let detail = if let Some((off, sig)) = layer1_hit {
             format!(
-                "同盘偏移 0x{off:X} 引导扇区检测到 BitLocker 签名（{sig}）；右移需更新分区表并影响 UEFI TPM PCR 5，请先挂起或解密同盘 BitLocker 后再操作"
+                "同盘偏移 0x{off:X} 引导扇区检测到 BitLocker 签名（{sig}）；右移需更新分区表并影响 UEFI TPM PCR 5，请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
             )
         } else if any_locked || any_encrypted {
-            "同盘存在 BitLocker 加密/已解锁/挂起待核实卷；右移需更新分区表并影响 UEFI TPM PCR 5，请先挂起或解密同盘 BitLocker 后再操作".to_string()
+            "同盘存在 BitLocker 加密/已解锁/挂起待核实卷；右移需更新分区表并影响 UEFI TPM PCR 5，请先在 Windows 中关闭/解密 BitLocker 后再执行写盘".to_string()
         } else {
             format!(
                 "{}（右移需更新分区表并影响 TPM PCR 5，请确认同盘 BitLocker 状态后重试）",
