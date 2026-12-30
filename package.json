@@ -12,7 +12,7 @@
     "tauri": "tauri",
     "sandbox:reset": "node scripts/create-sandbox.mjs",
     "diskops:prepare-sidecar": "node scripts/prepare-diskops-sidecar.mjs",
-    "tauri:build:win-sidecar": "node scripts/prepare-diskops-sidecar.mjs && tauri build --config src-tauri/tauri.sidecar.windows.conf.json"
+    "tauri:build:win-sidecar": "node scripts/prepare-diskops-sidecar.mjs && tauri build --config src-tauri/tauri.sidecar.windows.conf.json --bundles nsis"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

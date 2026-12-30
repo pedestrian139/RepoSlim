@@ -192,34 +192,20 @@ describe('formatUpdateTargetSummary', () => {
     expect(formatUpdateTargetSummary(macRuntime)).toBeNull();
   });
 
-  it('formats writable Windows portable target summary', () => {
+  it('formats legacy portable runtime as NSIS installer upgrade without blocking', () => {
     const runtime: UpdateRuntimeInfo = {
       mode: 'portable',
       exePath: 'D:\\Tools\\RepoSlim\\RepoSlim.exe',
       exeDir: 'D:\\Tools\\RepoSlim',
       exeName: 'RepoSlim.exe',
-      writable: true,
-    };
-    expect(formatUpdateTargetSummary(runtime)).toEqual({
-      modeLabel: 'Windows 便携版（原地热替换）',
-      targetLabel: '将直接原地更新至：D:\\Tools\\RepoSlim\\RepoSlim.exe',
-      writableWarning: null,
-    });
-  });
-
-  it('includes a warning for unwritable Windows portable directory', () => {
-    const runtime: UpdateRuntimeInfo = {
-      mode: 'portable',
-      exePath: 'C:\\Program Files\\RepoSlim\\RepoSlim.exe',
-      exeDir: 'C:\\Program Files\\RepoSlim',
-      exeName: 'RepoSlim.exe',
       writable: false,
       writableError: 'Access is denied',
     };
-    const summary = formatUpdateTargetSummary(runtime);
-    expect(summary?.modeLabel).toBe('Windows 便携版（原地热替换）');
-    expect(summary?.targetLabel).toBe('将直接原地更新至：C:\\Program Files\\RepoSlim\\RepoSlim.exe');
-    expect(summary?.writableWarning).toMatch(/不可写|Program Files|管理员/);
+    expect(formatUpdateTargetSummary(runtime)).toEqual({
+      modeLabel: 'Windows 安装包更新（NSIS）',
+      targetLabel: '将下载并启动 NSIS 安装程序以同步更新主程序与写盘助手',
+      writableWarning: null,
+    });
   });
 
   it('formats Windows NSIS target summary with exeDir', () => {
@@ -231,8 +217,8 @@ describe('formatUpdateTargetSummary', () => {
       writable: true,
     };
     expect(formatUpdateTargetSummary(runtime)).toEqual({
-      modeLabel: 'Windows 安装版（原目录覆盖）',
-      targetLabel: '将直接原地更新至：D:\\Apps\\RepoSlim',
+      modeLabel: 'Windows 安装版（NSIS 原目录覆盖）',
+      targetLabel: '将通过安装包原子更新主程序与写盘助手至：D:\\Apps\\RepoSlim',
       writableWarning: null,
     });
   });

@@ -155,8 +155,6 @@ pub fn run() {
             duplicate_finder::cancel_duplicate_scan,
             duplicate_finder::trash_duplicate_files,
             in_place_updater::get_update_runtime_info,
-            in_place_updater::check_portable_update,
-            in_place_updater::install_portable_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoSlim");
