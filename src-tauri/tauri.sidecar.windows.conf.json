@@ -1,7 +1,20 @@
 {
   "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "createUpdaterArtifacts": true,
     "externalBin": [
       "binaries/reposlim-diskops"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ]
+      }
+    }
   }
 }

@@ -77,72 +77,69 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build standalone Windows executable
+      - name: Prepare isolated reposlim-diskops.exe sidecar
         shell: pwsh
         run: |
-          npx tauri build --no-bundle --ci
+          node scripts/prepare-diskops-sidecar.mjs
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to build Windows executable"
+            Write-Error "Failed to prepare reposlim-diskops sidecar"
             exit $LASTEXITCODE
           }
 
-      - name: Build isolated reposlim-diskops.exe helper
+      - name: Build signed Windows NSIS installer
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          cargo build --manifest-path src-tauri/Cargo.toml --release --bin reposlim-diskops
+          npx tauri build --config src-tauri/tauri.sidecar.windows.conf.json --bundles nsis --ci
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to build reposlim-diskops.exe"
+            Write-Error "Failed to build signed Windows NSIS installer"
             exit $LASTEXITCODE
           }
 
-      - name: Stage, sign, and upload RepoSlim.exe and reposlim-diskops.exe
+      - name: Verify and upload Windows NSIS installer and signature
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          $bin = Get-Item -LiteralPath "src-tauri\target\release\reposlim.exe" -ErrorAction SilentlyContinue
-          if (-not $bin) {
-            $bin = Get-ChildItem "src-tauri\target\release\*.exe" |
-              Where-Object { $_.Name -notlike "*setup*" -and $_.Name -ne "reposlim-diskops.exe" } |
-              Select-Object -First 1
-          }
-          if (-not $bin) {
-            Write-Error "Portable .exe not found in src-tauri\target\release"
+          $nsisDir = "src-tauri\target\release\bundle\nsis"
+          if (-not (Test-Path -LiteralPath $nsisDir)) {
+            Write-Error "NSIS output directory not found: $nsisDir"
             exit 1
           }
-          $helperBin = Get-Item -LiteralPath "src-tauri\target\release\reposlim-diskops.exe" -ErrorAction SilentlyContinue
-          if (-not $helperBin) {
-            Write-Error "reposlim-diskops.exe not found in src-tauri\target\release"
+          $installers = @(Get-ChildItem -LiteralPath $nsisDir -File -Filter "*-setup.exe")
+          if ($installers.Count -ne 1) {
+            Write-Error "Expected exactly 1 NSIS *-setup.exe in $nsisDir, found $($installers.Count)"
             exit 1
           }
-          $stageDir = Join-Path $env:RUNNER_TEMP "reposlim-win-release"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          $portable = Join-Path $stageDir "RepoSlim.exe"
-          $stagedHelper = Join-Path $stageDir "reposlim-diskops.exe"
-          $sigPath = "$portable.sig"
-          if (Test-Path -LiteralPath $sigPath) {
-            Remove-Item -LiteralPath $sigPath -Force
+          $setupExe = $installers[0]
+          if ($setupExe.Length -le 0) {
+            Write-Error "NSIS installer is empty: $($setupExe.FullName)"
+            exit 1
           }
-          Copy-Item -LiteralPath $bin.FullName -Destination $portable -Force
-          Copy-Item -LiteralPath $helperBin.FullName -Destination $stagedHelper -Force
-
-          $appVersion = $env:TAG -replace '^v', ''
-          npx tauri signer sign --app-version $appVersion "$portable"
+          $setupSigPath = "$($setupExe.FullName).sig"
+          if (-not (Test-Path -LiteralPath $setupSigPath)) {
+            Write-Error "Missing NSIS updater signature file: $setupSigPath"
+            exit 1
+          }
+          $setupSig = Get-Item -LiteralPath $setupSigPath
+          if ($setupSig.Length -le 0) {
+            Write-Error "NSIS updater signature file is empty: $setupSigPath"
+            exit 1
+          }
+          $sigContent = (Get-Content -LiteralPath $setupSig.FullName -Raw).Trim()
+          if ([string]::IsNullOrWhiteSpace($sigContent)) {
+            Write-Error "NSIS updater signature file contains only whitespace: $setupSigPath"
+            exit 1
+          }
+          Write-Host "Verified NSIS installer: $($setupExe.Name) ($($setupExe.Length) bytes)"
+          Write-Host "Verified NSIS signature: $($setupSig.Name) ($($setupSig.Length) bytes)"
+          gh release upload "$env:TAG" "$($setupExe.FullName)" "$($setupSig.FullName)" --clobber
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to sign portable executable: $portable"
-            exit $LASTEXITCODE
-          }
-          if (-not (Test-Path -LiteralPath $sigPath)) {
-            Write-Error "Missing signature file after signing: $sigPath"
-            exit 1
-          }
-          gh release upload "$env:TAG" "$portable" "$sigPath" "$stagedHelper" --clobber
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to upload RepoSlim.exe, RepoSlim.exe.sig, and reposlim-diskops.exe"
+            Write-Error "Failed to upload NSIS installer and signature"
             exit $LASTEXITCODE
           }
 
@@ -220,7 +217,7 @@ jobs:
     needs: [create-release, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - name: Download release assets metadata, latest.json, and RepoSlim.exe.sig
+      - name: Download release assets metadata, latest.json, and Windows NSIS signature
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -237,16 +234,23 @@ jobs:
           gh api -H "Accept: application/octet-stream" \
             "repos/${GH_REPO}/releases/assets/${LATEST_JSON_ID}" > latest.json
 
-          PORTABLE_SIG_NAME="RepoSlim.exe.sig"
-          PORTABLE_SIG_ID="$(jq -r --arg name "$PORTABLE_SIG_NAME" 'map(select(.name == $name)) | .[0].id // empty' assets.json)"
-          if [[ -z "$PORTABLE_SIG_ID" ]]; then
-            echo "::error::${PORTABLE_SIG_NAME} asset not found in release ${RELEASE_ID}"
+          WIN_SETUP_COUNT="$(jq -r 'map(select(.name | endswith("-setup.exe"))) | length' assets.json)"
+          if [[ "$WIN_SETUP_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 Windows *-setup.exe asset in release ${RELEASE_ID}, found ${WIN_SETUP_COUNT}"
+            exit 1
+          fi
+          WIN_SETUP_NAME="$(jq -r 'map(select(.name | endswith("-setup.exe"))) | .[0].name' assets.json)"
+          WIN_SETUP_SIG_NAME="${WIN_SETUP_NAME}.sig"
+          WIN_SETUP_SIG_ID="$(jq -r --arg name "$WIN_SETUP_SIG_NAME" 'map(select(.name == $name)) | .[0].id // empty' assets.json)"
+          if [[ -z "$WIN_SETUP_SIG_ID" ]]; then
+            echo "::error::${WIN_SETUP_SIG_NAME} asset not found in release ${RELEASE_ID}"
             exit 1
           fi
           gh api -H "Accept: application/octet-stream" \
-            "repos/${GH_REPO}/releases/assets/${PORTABLE_SIG_ID}" > RepoSlim.exe.sig
+            "repos/${GH_REPO}/releases/assets/${WIN_SETUP_SIG_ID}" > win-setup.sig
+          echo "WIN_SETUP_NAME=${WIN_SETUP_NAME}" >> "$GITHUB_ENV"
 
-      - name: Rewrite latest.json (macOS only) and generate portable-latest.json
+      - name: Rewrite latest.json with macOS and Windows NSIS entries
         env:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
@@ -257,8 +261,9 @@ jobs:
 
           const repo = process.env.GH_REPO;
           const tag = process.env.TAG;
-          if (!repo || !tag) {
-            throw new Error('GH_REPO and TAG must be set');
+          const winSetupName = process.env.WIN_SETUP_NAME;
+          if (!repo || !tag || !winSetupName) {
+            throw new Error('GH_REPO, TAG, and WIN_SETUP_NAME must be set');
           }
 
           const decodeMaybeBase64Utf8 = (input, label) => {
@@ -272,21 +277,18 @@ jobs:
             return Buffer.from(trimmed, 'base64').toString('utf8');
           };
 
-          const extractSignedVersion = (sigText) => {
+          const extractOptionalSignedVersion = (sigText) => {
             const trustedLine = sigText
               .split(/\r?\n/)
               .find((line) => line.startsWith('trusted comment:'));
             if (!trustedLine) {
-              throw new Error('RepoSlim.exe.sig is missing trusted comment line');
+              throw new Error('Signature is missing trusted comment line');
             }
             const comment = trustedLine.slice('trusted comment:'.length).trim();
             const versionField = comment
               .split('\t')
               .find((field) => field.startsWith('version:'));
-            if (!versionField) {
-              throw new Error('RepoSlim.exe.sig trusted comment is missing version:<semver>');
-            }
-            return versionField.slice('version:'.length).trim();
+            return versionField ? versionField.slice('version:'.length).trim() : null;
           };
 
           const normalizeSemver = (v) => v.trim().replace(/^v/, '');
@@ -317,14 +319,13 @@ jobs:
             throw new Error('latest.json is missing a valid platforms object');
           }
 
-          // Keep only macOS (darwin-*) platform entries; Windows uses portable-latest.json exclusively.
           const darwinEntries = Object.entries(manifest.platforms).filter(([platform]) =>
             platform.toLowerCase().startsWith('darwin'),
           );
           if (darwinEntries.length === 0) {
             throw new Error('latest.json has no darwin platform entries');
           }
-          const prunedPlatforms = {};
+          const finalPlatforms = {};
           const expectedPrefix = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
 
           for (const [platform, entry] of darwinEntries) {
@@ -366,16 +367,9 @@ jobs:
               throw new Error(`Platform "${platform}" URL references missing release asset "${decodedName}"`);
             }
 
-            prunedPlatforms[platform] = entry;
+            finalPlatforms[platform] = entry;
             console.log(`${platform} -> ${entry.url}`);
           }
-
-          manifest.platforms = prunedPlatforms;
-          const output = `${JSON.stringify(manifest, null, 2)}\n`;
-          if (output.includes('api.github.com')) {
-            throw new Error('Rewritten latest.json still contains api.github.com');
-          }
-          fs.writeFileSync('latest.rewritten.json', output, 'utf8');
 
           // Enforce clean unified download assets.
           if (!assetNames.has('RepoSlim.dmg')) {
@@ -388,48 +382,64 @@ jobs:
             throw new Error(`Unexpected versioned DMG asset(s) remain: ${extraDmgs.join(', ')}`);
           }
 
-          const portableName = 'RepoSlim.exe';
-          if (!assetNames.has(portableName)) {
-            throw new Error(`Missing unified Windows asset "${portableName}"`);
-          }
-          if (!assetNames.has('RepoSlim.exe.sig')) {
-            throw new Error('Missing Windows signature asset "RepoSlim.exe.sig"');
+          // Reject forbidden legacy bare-exe / portable manifest assets.
+          const forbiddenAssets = [
+            'RepoSlim.exe',
+            'RepoSlim.exe.sig',
+            'reposlim-diskops.exe',
+            'portable-latest.json',
+          ];
+          const foundForbidden = forbiddenAssets.filter((name) => assetNames.has(name));
+          if (foundForbidden.length > 0) {
+            throw new Error(`Forbidden legacy Windows asset(s) found: ${foundForbidden.join(', ')}`);
           }
 
-          const portableSig = fs.readFileSync('RepoSlim.exe.sig', 'utf8').trim();
-          const decodedSig = decodeMaybeBase64Utf8(portableSig, 'RepoSlim.exe.sig');
-          const signedVersion = extractSignedVersion(decodedSig);
+          const winSetupSigName = `${winSetupName}.sig`;
+          if (!assetNames.has(winSetupName)) {
+            throw new Error(`Missing Windows NSIS asset "${winSetupName}"`);
+          }
+          if (!assetNames.has(winSetupSigName)) {
+            throw new Error(`Missing Windows NSIS signature asset "${winSetupSigName}"`);
+          }
+
+          const winSetupSig = fs.readFileSync('win-setup.sig', 'utf8').trim();
+          const decodedSig = decodeMaybeBase64Utf8(winSetupSig, winSetupSigName);
+          if (!decodedSig.startsWith('untrusted comment:') || !decodedSig.includes('trusted comment:')) {
+            throw new Error(`${winSetupSigName} is not a valid minisign signature`);
+          }
+          const signedVersion = extractOptionalSignedVersion(decodedSig);
           const expectedVersion = normalizeSemver(manifest.version);
-          if (normalizeSemver(signedVersion) !== expectedVersion) {
+          if (signedVersion && normalizeSemver(signedVersion) !== expectedVersion) {
             throw new Error(
-              `RepoSlim.exe.sig version mismatch: signed "${signedVersion}", expected "${expectedVersion}"`,
+              `${winSetupSigName} version mismatch: signed "${signedVersion}", expected "${expectedVersion}"`,
             );
           }
 
-          const portableUrl = `${expectedPrefix}${encodeURIComponent(portableName)}`;
+          const winSetupUrl = `${expectedPrefix}${encodeURIComponent(winSetupName)}`;
           if (
-            portableUrl.includes('api.github.com') ||
-            portableUrl.includes('untagged-') ||
-            !portableUrl.startsWith(expectedPrefix)
+            winSetupUrl.includes('api.github.com') ||
+            winSetupUrl.includes('untagged-') ||
+            !winSetupUrl.startsWith(expectedPrefix)
           ) {
-            throw new Error(`Portable URL is not a valid public tag link: ${portableUrl}`);
+            throw new Error(`Windows NSIS URL is not a valid public tag link: ${winSetupUrl}`);
           }
-          const portableManifest = {
-            version: manifest.version,
-            pub_date: manifest.pub_date || new Date().toISOString(),
-            notes: manifest.notes || '',
-            url: portableUrl,
-            signature: portableSig,
+          finalPlatforms['windows-x86_64'] = {
+            url: winSetupUrl,
+            signature: winSetupSig,
           };
-          const portableOutput = `${JSON.stringify(portableManifest, null, 2)}\n`;
-          if (portableOutput.includes('api.github.com')) {
-            throw new Error('portable-latest.json still contains api.github.com');
+          console.log(
+            `windows-x86_64 -> ${winSetupUrl}${signedVersion ? ` (signed version=${signedVersion})` : ''}`,
+          );
+
+          manifest.platforms = finalPlatforms;
+          const output = `${JSON.stringify(manifest, null, 2)}\n`;
+          if (output.includes('api.github.com')) {
+            throw new Error('Rewritten latest.json still contains api.github.com');
           }
-          console.log(`portable -> ${portableUrl} (signed version=${signedVersion})`);
-          fs.writeFileSync('portable-latest.json', portableOutput, 'utf8');
+          fs.writeFileSync('latest.rewritten.json', output, 'utf8');
           EOF
 
-      - name: Upload verified latest.json and portable-latest.json
+      - name: Upload verified latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -437,4 +447,4 @@ jobs:
         run: |
           set -euo pipefail
           mv latest.rewritten.json latest.json
-          gh release upload "$TAG" latest.json portable-latest.json --clobber
+          gh release upload "$TAG" latest.json --clobber

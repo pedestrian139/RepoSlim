@@ -1,4 +1,4 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 
@@ -15,38 +15,19 @@ export interface UpdateRuntimeInfo {
   writableError?: string | null;
 }
 
-export interface PortableUpdatePayload {
-  currentVersion: string;
-  version: string;
-  date?: string | null;
-  body?: string | null;
-  url: string;
-  signature: string;
-}
-
 export interface UpdateTargetSummary {
   modeLabel: string;
   targetLabel: string;
   writableWarning: string | null;
 }
 
-export type AppUpdate =
-  | {
-      kind: 'plugin';
-      version: string;
-      body?: string | null;
-      runtime: UpdateRuntimeInfo | null;
-      pluginUpdate: Update;
-      close: () => Promise<void>;
-    }
-  | {
-      kind: 'portable';
-      version: string;
-      body?: string | null;
-      runtime: UpdateRuntimeInfo;
-      portable: PortableUpdatePayload;
-      close: () => Promise<void>;
-    };
+export interface AppUpdate {
+  version: string;
+  body?: string | null;
+  runtime: UpdateRuntimeInfo | null;
+  pluginUpdate: Update;
+  close: () => Promise<void>;
+}
 
 export interface DownloadProgress {
   downloaded: number;
@@ -265,17 +246,15 @@ export function formatUpdateTargetSummary(
 
   if (runtime.mode === 'portable') {
     return {
-      modeLabel: 'Windows 便携版（原地热替换）',
-      targetLabel: `将直接原地更新至：${runtime.exePath}`,
-      writableWarning: runtime.writable
-        ? null
-        : '当前目录不可写，请将便携版移出受保护目录（如 Program Files）或以管理员身份运行。',
+      modeLabel: 'Windows 安装包更新（NSIS）',
+      targetLabel: '将下载并启动 NSIS 安装程序以同步更新主程序与写盘助手',
+      writableWarning: null,
     };
   }
 
   return {
-    modeLabel: 'Windows 安装版（原目录覆盖）',
-    targetLabel: `将直接原地更新至：${runtime.exeDir}`,
+    modeLabel: 'Windows 安装版（NSIS 原目录覆盖）',
+    targetLabel: `将通过安装包原子更新主程序与写盘助手至：${runtime.exeDir}`,
     writableWarning: null,
   };
 }
@@ -290,23 +269,9 @@ export async function getUpdateRuntimeInfo(): Promise<UpdateRuntimeInfo | null> 
 
 export async function checkForAppUpdate(): Promise<AppUpdate | null> {
   const runtime = await getUpdateRuntimeInfo();
-  if (runtime?.mode === 'portable') {
-    const portable = await invoke<PortableUpdatePayload | null>('check_portable_update');
-    if (!portable) return null;
-    return {
-      kind: 'portable',
-      version: portable.version,
-      body: portable.body,
-      runtime,
-      portable,
-      close: async () => {},
-    };
-  }
-
   const pluginUpdate = await check();
   if (!pluginUpdate) return null;
   return {
-    kind: 'plugin',
     version: pluginUpdate.version,
     body: pluginUpdate.body,
     runtime,
@@ -325,16 +290,6 @@ export async function downloadAndInstallUpdate(
     state = next.state;
     onProgress?.(next.progress);
   };
-
-  if (update.kind === 'portable') {
-    const channel = new Channel<DownloadEvent>();
-    channel.onmessage = handleEvent;
-    await invoke('install_portable_update', {
-      update: update.portable,
-      onEvent: channel,
-    });
-    return;
-  }
 
   await update.pluginUpdate.downloadAndInstall(handleEvent);
   // macOS/Linux require an explicit relaunch after installing; Windows NSIS exits automatically.
