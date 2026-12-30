@@ -159,11 +159,13 @@ pub struct DiskOpsProgressEvent {
 }
 
 /// Minimum spacing between consecutive non-critical same-stage progress IPC events sent to WebView2.
+#[cfg(any(windows, test))]
 pub const PROGRESS_THROTTLE_MIN_INTERVAL_MS: u64 = 120;
 
 /// Lightweight time throttler for forwarding helper progress events to WebView2.
 /// Always forwards immediately on first event, stage transitions, terminal/100% events,
 /// and keepalive heartbeats (`is_heartbeat_only == true`).
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 pub struct ProgressEventThrottler {
     min_interval_ms: u64,
@@ -171,6 +173,7 @@ pub struct ProgressEventThrottler {
     last_stage: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 impl ProgressEventThrottler {
     pub fn new(min_interval_ms: u64) -> Self {
         Self {
