@@ -710,7 +710,7 @@ where
         warnings,
         bitlocker_status,
         snapshot_sha256: Some(snapshot_sha256),
-        snapshot_matches_live_layout: Some(true),
+        snapshot_matches_live_layout: Some(false),
         restored_segment_count: None,
         verified_virtual_disk: Some(live.is_virtual_disk),
         diagnostics: Some(diagnostics),

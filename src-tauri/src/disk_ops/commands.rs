@@ -50,7 +50,7 @@ use crate::disk_ops::{
 };
 use crate::disk_smart::mbr2gpt_audit::{evaluate_mbr2gpt_compliance, Mbr2GptAuditInput};
 use crate::disk_smart::partition::{
-    BitLockerStatus, DirtyBitStatus, DiskPartitionEntry, DiskPartitionLayout,
+    sanitize_sector_size, BitLockerStatus, DirtyBitStatus, DiskPartitionEntry, DiskPartitionLayout,
     ParsedRawDriveLayout, PartitionTableStyle,
 };
 use crate::disk_smart::shrink_inspector::{ShrinkBlockerEntry, VolumeShrinkInspectReport};
@@ -150,10 +150,53 @@ pub struct DiskOpsProgressEvent {
     pub processed_bytes: u64,
     pub total_bytes: u64,
     pub moved_clusters: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_chunks: Option<u64>,
     pub message: String,
     pub heartbeat_seq: u64,
     pub is_heartbeat_only: bool,
     pub emitted_at_ms: u64,
+}
+
+/// Minimum spacing between consecutive non-critical same-stage progress IPC events sent to WebView2.
+#[cfg(any(windows, test))]
+pub const PROGRESS_THROTTLE_MIN_INTERVAL_MS: u64 = 120;
+
+/// Lightweight time throttler for forwarding helper progress events to WebView2.
+/// Always forwards immediately on first event, stage transitions, terminal/100% events,
+/// and keepalive heartbeats (`is_heartbeat_only == true`).
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+pub struct ProgressEventThrottler {
+    min_interval_ms: u64,
+    last_emit_ms: Option<u64>,
+    last_stage: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl ProgressEventThrottler {
+    pub fn new(min_interval_ms: u64) -> Self {
+        Self {
+            min_interval_ms,
+            last_emit_ms: None,
+            last_stage: None,
+        }
+    }
+
+    pub fn should_emit(&mut self, progress: &DiskOpProgress, now_ms: u64) -> bool {
+        let is_terminal = progress.stage == "completed" || progress.percent >= 100.0;
+        let stage_changed = self.last_stage.as_deref() != Some(progress.stage.as_str());
+        let elapsed_ok = self
+            .last_emit_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= self.min_interval_ms);
+        if progress.is_heartbeat_only || stage_changed || is_terminal || elapsed_ok {
+            self.last_emit_ms = Some(now_ms);
+            self.last_stage = Some(progress.stage.clone());
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Request payload for `diskops_execute_plan_streaming`.
@@ -256,6 +299,7 @@ fn make_progress_event(request_id: &str, p: DiskOpProgress) -> DiskOpsProgressEv
         processed_bytes: p.processed_bytes,
         total_bytes: p.total_bytes,
         moved_clusters: p.moved_clusters,
+        moved_chunks: p.moved_chunks,
         message: p.message,
         heartbeat_seq: p.heartbeat_seq,
         is_heartbeat_only: p.is_heartbeat_only,
@@ -363,13 +407,37 @@ fn map_shrink_blocker(entry: &ShrinkBlockerEntry) -> ShrinkBlockerInfo {
     }
 }
 
-fn find_next_partition_start(partitions: &[DiskPartitionEntry], start_offset: u64, disk_len: u64) -> u64 {
+/// Returns the exclusive usable end byte ceiling for partition growth/shift preflight.
+/// For GPT disks, prefers `layout.usable_end_bytes` and otherwise deducts the standard backup GPT
+/// header + 16 KiB entry array reserve (33 sectors = 16,896 B for 512 B sectors).
+pub fn effective_disk_usable_end_bytes(
+    layout: &DiskPartitionLayout,
+    disk_length_bytes: u64,
+    logical_sector_size: Option<u32>,
+) -> u64 {
+    if layout.table_style == PartitionTableStyle::Gpt {
+        if let Some(end) = layout.usable_end_bytes.filter(|&v| v > 0) {
+            return end.min(disk_length_bytes);
+        }
+        let sec = u64::from(
+            logical_sector_size
+                .or(layout.logical_sector_size)
+                .and_then(sanitize_sector_size)
+                .unwrap_or(512),
+        );
+        let backup_sectors = 1u64.saturating_add(16_384u64.div_ceil(sec));
+        return disk_length_bytes.saturating_sub(backup_sectors.saturating_mul(sec));
+    }
+    disk_length_bytes
+}
+
+fn find_next_partition_start(partitions: &[DiskPartitionEntry], start_offset: u64, usable_end: u64) -> u64 {
     partitions
         .iter()
         .map(|p| p.starting_offset)
         .filter(|&off| off > start_offset)
         .min()
-        .unwrap_or(disk_len)
+        .unwrap_or(usable_end)
 }
 
 fn merge_bitlocker_status(layout: &DiskPartitionLayout) -> HelperBitLockerStatus {
@@ -563,14 +631,14 @@ pub fn evaluate_local_preflight(
                     HelperBitLockerStatus::Locked => blockers.push(DiskOpsPreflightIssue {
                         code: "BITLOCKER_LOCKED".to_string(),
                         title: "检测到已锁定的 BitLocker 加密卷".to_string(),
-                        detail: "严禁对已锁定 BitLocker 卷执行写盘操作。".to_string(),
+                        detail: "严禁对已锁定 BitLocker 卷执行写盘操作；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘。".to_string(),
                         blocking: true,
                     }),
                     HelperBitLockerStatus::EncryptedOrUnlocked => {
                         blockers.push(DiskOpsPreflightIssue {
                             code: "BITLOCKER_ENCRYPTED".to_string(),
                             title: "检测到已启用或已解锁的 BitLocker / 设备加密卷".to_string(),
-                            detail: "写盘底座严禁直接改动 BitLocker 加密卷；请先保存恢复密钥并确认解密后再操作。".to_string(),
+                            detail: "写盘底座严禁直接改动 BitLocker 加密卷；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘。".to_string(),
                             blocking: true,
                         });
                     }
@@ -652,8 +720,8 @@ pub fn evaluate_local_preflight(
                     .as_ref()
                     .and_then(|fp| fp.serial_number.as_deref())
                     .or(plan.expected_fingerprint.serial_number.as_deref());
-                let is_virtual_disk = plan.require_virtual_disk_only
-                    || snap.disk_model.to_ascii_lowercase().contains("virtual");
+                let is_virtual_disk =
+                    plan.require_virtual_disk_only || snap.layout.disk_attributes.is_virtual_disk;
                 if validate_shift_disk_serial_requirement(effective_serial, is_virtual_disk).is_err()
                 {
                     blockers.push(DiskOpsPreflightIssue {
@@ -664,6 +732,11 @@ pub fn evaluate_local_preflight(
                     });
                 }
             }
+            let usable_end = effective_disk_usable_end_bytes(
+                layout,
+                snap.disk_length_bytes,
+                snap.logical_sector_size,
+            );
             match &plan.operation {
                 DiskOpKind::OnlineGrowPartition {
                     expected_starting_offset,
@@ -673,7 +746,7 @@ pub fn evaluate_local_preflight(
                     let next_start = find_next_partition_start(
                         &layout.partitions,
                         *expected_starting_offset,
-                        snap.disk_length_bytes,
+                        usable_end,
                     );
                     let target_end = expected_starting_offset.saturating_add(*target_partition_length);
                     if target_end > next_start {
@@ -697,7 +770,7 @@ pub fn evaluate_local_preflight(
                     let next_start = find_next_partition_start(
                         &layout.partitions,
                         *expected_starting_offset,
-                        snap.disk_length_bytes,
+                        usable_end,
                     );
                     let new_end = new_starting_offset.saturating_add(*expected_partition_length);
                     if new_end > next_start {
@@ -958,9 +1031,15 @@ fn emit_streaming_plan_with_lease(
     request_id: &str,
 ) -> Result<DiskOpReceipt, String> {
     let mut emit_disconnected = false;
+    let mut throttler = ProgressEventThrottler::new(PROGRESS_THROTTLE_MIN_INTERVAL_MS);
+    let started_at = std::time::Instant::now();
     let req_id = request_id.to_string();
     execute_sealed_plan_streaming_with_lease(lease, plan, None, move |progress| {
         if emit_disconnected {
+            return;
+        }
+        let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if !throttler.should_emit(&progress, now_ms) {
             return;
         }
         let evt = make_progress_event(&req_id, progress);
@@ -1023,7 +1102,7 @@ fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTa
         PartitionTableStyle::Unknown => PartitionStyle::Unknown,
     };
     let serial_number = fp.serial_number.clone();
-    let is_virtual_disk = snap.disk_model.to_ascii_lowercase().contains("virtual");
+    let is_virtual_disk = snap.layout.disk_attributes.is_virtual_disk;
     let is_hybrid_or_corrupt = snap.layout.is_hybrid_mbr
         || matches!(partition_style, PartitionStyle::Raw | PartitionStyle::Unknown);
     let live_online_partitions = snap
@@ -1408,6 +1487,7 @@ mod tests {
             has_spanned_volume: false,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_end_bytes: None,
         }
     }
 
@@ -1459,6 +1539,7 @@ mod tests {
                 processed_bytes: 4096,
                 total_bytes: 8192,
                 moved_clusters: 1,
+                moved_chunks: None,
                 message: "moving".to_string(),
                 heartbeat_seq: 7,
                 is_heartbeat_only: false,
@@ -2076,5 +2157,128 @@ mod tests {
         .unwrap();
         let dry_convert = build_elevated_dry_run_plan(&convert).expect("dry convert");
         assert_eq!(dry_convert.rollback_scope, RollbackScope::WholeDiskTableChange);
+    }
+
+    #[test]
+    fn b_p1_6_gpt_last_partition_grow_preflight_deducts_33_sector_backup_gpt() {
+        const DISK_LEN: u64 = 256 * 1024 * 1024;
+        const BACKUP_GPT_RESERVE: u64 = 33 * 512; // 16,896 bytes
+        const USABLE_END: u64 = DISK_LEN - BACKUP_GPT_RESERVE;
+        let part_start = 1024 * 1024;
+        let part_len = 128 * 1024 * 1024;
+
+        let fp = DiskFingerprint {
+            serial_number: Some("GPT-512".to_string()),
+            disk_length_bytes: DISK_LEN,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            raw_layout_sha256: "f".repeat(64),
+        };
+        let make_grow_plan = |target_len: u64| {
+            DiskOpPlan::seal(DiskOpPlanDraft {
+                op_id: "gpt_grow_bound".to_string(),
+                target_disk_number: 2,
+                expected_fingerprint: fp.clone(),
+                operation: DiskOpKind::OnlineGrowPartition {
+                    partition_number: 1,
+                    expected_starting_offset: part_start,
+                    expected_partition_length: part_len,
+                    target_partition_length: target_len,
+                },
+                backup_path: Some(r"E:\bak\g.rslim-diskbak".to_string()),
+                expected_snapshot_sha256: None,
+                rollback_scope: RollbackScope::OnlinePartitionResize,
+                require_virtual_disk_only: true,
+            })
+            .expect("seal")
+        };
+
+        let make_snap = |usable_end_bytes: Option<u64>| {
+            let mut layout = sample_layout(
+                PartitionTableStyle::Gpt,
+                vec![sample_part(
+                    1,
+                    part_start,
+                    part_len,
+                    "Basic Data",
+                    Some("F:"),
+                    None,
+                    BitLockerStatus::NotEncrypted,
+                )],
+                Vec::new(),
+            );
+            layout.usable_end_bytes = usable_end_bytes;
+            LocalDiskPreflightSnapshot {
+                physical_index: 2,
+                disk_model: "Test Disk".to_string(),
+                disk_length_bytes: DISK_LEN,
+                logical_sector_size: Some(512),
+                physical_sector_size: Some(4096),
+                layout,
+                raw_layout: None,
+                partition_free_bytes: BTreeMap::new(),
+                requires_elevation: false,
+                fingerprint: Some(fp.clone()),
+                backup_physical_disks: Some(vec![1]),
+            }
+        };
+
+        let max_valid_len = USABLE_END - part_start;
+        // Both explicit usable_end_bytes and None fallback must reject growing into the 33-sector backup GPT.
+        for opt_usable in [Some(USABLE_END), None] {
+            let snap = make_snap(opt_usable);
+            let ok_report = evaluate_local_preflight(
+                &make_grow_plan(max_valid_len),
+                Some(&snap),
+                Ok(Path::new("helper.exe")),
+                None,
+            );
+            assert!(
+                ok_report.blockers.iter().all(|b| b.code != "RIGHT_GAP_INSUFFICIENT"),
+                "exact usable_end should pass (usable={opt_usable:?})"
+            );
+
+            let over_report = evaluate_local_preflight(
+                &make_grow_plan(max_valid_len + 512),
+                Some(&snap),
+                Ok(Path::new("helper.exe")),
+                None,
+            );
+            assert!(
+                over_report.blockers.iter().any(|b| b.code == "RIGHT_GAP_INSUFFICIENT"),
+                "growing into backup GPT must fail preflight (usable={opt_usable:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn b_p1_8_progress_throttler_coalesces_same_stage_and_passes_stage_changes_and_heartbeats() {
+        let mut throttler = ProgressEventThrottler::new(PROGRESS_THROTTLE_MIN_INTERVAL_MS);
+        let mk = |stage: &str, pct: f32, hb: bool| DiskOpProgress {
+            op_id: "op-t".to_string(),
+            stage: stage.to_string(),
+            percent: pct,
+            processed_bytes: 0,
+            total_bytes: 100,
+            moved_clusters: 0,
+            moved_chunks: None,
+            message: String::new(),
+            heartbeat_seq: 1,
+            is_heartbeat_only: hb,
+        };
+
+        assert!(throttler.should_emit(&mk("copying_data", 10.0, false), 0));
+        assert!(!throttler.should_emit(&mk("copying_data", 11.0, false), 20));
+        assert!(!throttler.should_emit(&mk("copying_data", 12.0, false), 119));
+        // Heartbeat must pass immediately even within interval.
+        assert!(throttler.should_emit(&mk("copying_data", 12.0, true), 50));
+        // Stage transition must pass immediately even within interval.
+        assert!(throttler.should_emit(&mk("patching_vbr", 80.0, false), 55));
+        // Same stage again within 120ms is throttled.
+        assert!(!throttler.should_emit(&mk("patching_vbr", 81.0, false), 100));
+        // After >=120ms elapses, normal update passes.
+        assert!(throttler.should_emit(&mk("patching_vbr", 82.0, false), 175));
+        // Terminal event (completed / 100%) always passes immediately.
+        assert!(throttler.should_emit(&mk("completed", 100.0, false), 180));
     }
 }

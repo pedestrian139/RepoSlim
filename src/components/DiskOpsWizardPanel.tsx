@@ -14,13 +14,16 @@ import {
 } from 'lucide-react';
 import { formatBytes, toErrorMessage } from '../lib/format';
 import {
+  alignBytesDownToBoundary,
   buildDiskOpPlanDraft,
+  classifyDiskOpReceiptOutcome,
   computePartitionRightGapBytes,
   detectSandwichedWinRe,
   DISKOPS_JOURNAL_EXT,
   DISKOPS_SNAPSHOT_EXT,
   formatBitLockerStatusMeta,
   formatCompensationStatusMeta,
+  formatProgressWorkCounter,
   formatRiskLevelMeta,
   generateDiskOpsRequestId,
   isDiskOpsGateBusyError,
@@ -78,23 +81,26 @@ export function DiskOpsReceiptCard({
   const compMeta = receipt.resizeResult
     ? formatCompensationStatusMeta(receipt.resizeResult.compensation)
     : null;
+  const outcome = classifyDiskOpReceiptOutcome(receipt);
+  const pillClass =
+    outcome.kind === 'success'
+      ? 'bg-success/15 text-success'
+      : outcome.kind === 'success_with_warning'
+        ? 'bg-warn/15 text-warn'
+        : 'bg-danger/15 text-danger';
   return (
     <section className="rs-card flex flex-col gap-3 p-4" aria-label="写盘终态回执">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          {receipt.ok ? (
+          {outcome.kind === 'success' ? (
             <ShieldCheck size={16} className="text-success" />
+          ) : outcome.kind === 'success_with_warning' ? (
+            <TriangleAlert size={16} className="text-warn" />
           ) : (
             <ShieldAlert size={16} className="text-danger" />
           )}
-          <h3 className="text-sm font-semibold text-fg">
-            {receipt.ok ? '执行成功（终态回执）' : '执行未完成（已安全拦截或终止）'}
-          </h3>
-          <span
-            className={`rs-pill ${
-              receipt.ok ? 'bg-success/15 text-success' : 'bg-danger/15 text-danger'
-            }`}
-          >
+          <h3 className="text-sm font-semibold text-fg">{outcome.title}</h3>
+          <span className={`rs-pill ${pillClass}`}>
             {receipt.errorCode ?? receipt.stage}
           </span>
         </div>
@@ -105,6 +111,21 @@ export function DiskOpsReceiptCard({
       </div>
 
       <p className="text-xs text-fg">{receipt.message}</p>
+
+      {outcome.guidance && (
+        <Notice
+          tone={outcome.kind === 'failed_after_write' ? 'danger' : 'warn'}
+          title={
+            outcome.kind === 'failed_after_write'
+              ? '重要提示：请勿盲目重复写盘'
+              : outcome.kind === 'blocked_zero_write'
+                ? '安全状态：零写入'
+                : '后续处理提醒'
+          }
+        >
+          {outcome.guidance}
+        </Notice>
+      )}
 
       <div className="grid grid-cols-1 gap-2 rounded-card border border-line bg-hover/30 p-3 text-[11px] sm:grid-cols-2">
         <div>
@@ -257,7 +278,11 @@ export function DiskOpsProgressCard({
         </span>
         <span className="font-mono tabular-nums">
           {progress
-            ? `${formatBytes(progress.processedBytes)} / ${formatBytes(progress.totalBytes)} · movedClusters ${progress.movedClusters.toLocaleString('zh-CN')}`
+            ? (() => {
+                const base = `${formatBytes(progress.processedBytes)} / ${formatBytes(progress.totalBytes)}`;
+                const counter = formatProgressWorkCounter(progress);
+                return counter ? `${base} · ${counter}` : base;
+              })()
             : '—'}
         </span>
       </div>
@@ -376,8 +401,11 @@ export function DiskOpsWizardPanel({
   const deltaBytes = useMemo(() => {
     const num = Number(deltaValue.trim());
     if (!Number.isFinite(num) || num <= 0) return 0;
-    return Math.round(num * (deltaUnit === 'GiB' ? GIB : MIB));
-  }, [deltaValue, deltaUnit]);
+    const rawBytes = num * (deltaUnit === 'GiB' ? GIB : MIB);
+    const logicalSector = selectedDisk?.partitionLayout?.logicalSectorSize || 512;
+    const alignUnit = mode === 'grow_right' ? logicalSector : Math.max(4096, logicalSector);
+    return alignBytesDownToBoundary(rawBytes, alignUnit);
+  }, [deltaValue, deltaUnit, mode, selectedDisk?.partitionLayout?.logicalSectorSize]);
 
   const backupCheck = useMemo(
     () => validateLocalArtifactPath(backupPath, DISKOPS_SNAPSHOT_EXT),

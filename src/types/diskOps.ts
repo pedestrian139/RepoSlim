@@ -106,6 +106,7 @@ export interface DiskOpProgress {
   processedBytes: number;
   totalBytes: number;
   movedClusters: number;
+  movedChunks?: number | null;
   message: string;
   heartbeatSeq: number;
   isHeartbeatOnly: boolean;
@@ -183,6 +184,7 @@ export interface ResizeOpResult {
   compensationDetail?: string | null;
   blockers?: ShrinkBlockerInfo[];
   conservativeMinPartitionLength?: number | null;
+  bitmapScanTruncated?: boolean | null;
 }
 
 export interface ShiftOpResult {

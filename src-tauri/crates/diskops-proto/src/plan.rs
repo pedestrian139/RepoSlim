@@ -924,6 +924,8 @@ pub struct ResizeOpResult {
     pub blockers: Vec<ShrinkBlockerInfo>,
     #[serde(default)]
     pub conservative_min_partition_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap_scan_truncated: Option<bool>,
 }
 
 /// Structured execution details for Stage 3B online right-shift, resume, and reclaim ops.

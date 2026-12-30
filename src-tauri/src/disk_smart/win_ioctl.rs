@@ -43,7 +43,8 @@ use super::partition::{
     classify_layout_error, classify_mbr_partition_type, detect_hybrid_mbr,
     evaluate_partition_alignment, extract_root_drive_letter, format_letterless_volume_display,
     is_gpt_ldm_type, is_mbr_extended_container, is_mbr_ldm_type, parse_dirty_bit_flags,
-    parse_multi_sz_wide, parse_raw_drive_layout_ex_bytes, resolve_alignment_unit,
+    parse_gpt_usable_end_bytes, parse_multi_sz_wide, parse_raw_drive_layout_ex_bytes,
+    resolve_alignment_unit,
     sanitize_sector_size, try_build_verified_hardware_fingerprint, DirtyBitStatus,
     DirtyQueryFailure, DiskAttributesInfo, DiskHardwareFingerprint, DiskPartitionEntry,
     DiskPartitionLayout, MountedVolumeInfo, ParsedRawDriveLayout, PartitionLayoutStatus,
@@ -98,6 +99,7 @@ struct DeviceDescriptorInfo {
     bus_type: String,
     protocol: DiskProtocol,
     is_storage_spaces: bool,
+    is_virtual_disk: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,7 +301,10 @@ pub(crate) fn query_volume_disk_extents(handle: HANDLE) -> Result<Vec<VolumeDisk
             // SAFETY: valid_len >= header_size >= 4.
             let num_extents = unsafe { ptr::read_unaligned(out_buf.as_ptr().cast::<u32>()) } as usize;
             let max_fit = valid_len.saturating_sub(header_size) / extent_size;
-            let count = num_extents.min(max_fit);
+            if num_extents > max_fit {
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            let count = num_extents;
             let mut extents = Vec::with_capacity(count);
             for i in 0..count {
                 let off = header_size.saturating_add(i.saturating_mul(extent_size));
@@ -751,7 +756,11 @@ pub(crate) fn query_drive_letters_for_physical_disk(physical_index: u32) -> Vec<
 
 /// Queries read-only physical disk attributes (`DISK_ATTRIBUTE_READ_ONLY`, `DISK_ATTRIBUTE_OFFLINE`)
 /// via `IOCTL_DISK_GET_DISK_ATTRIBUTES`.
-pub(crate) fn query_disk_attributes(handle: HANDLE, is_storage_spaces: bool) -> DiskAttributesInfo {
+pub(crate) fn query_disk_attributes(
+    handle: HANDLE,
+    is_storage_spaces: bool,
+    is_virtual_disk: bool,
+) -> DiskAttributesInfo {
     let mut attrs = GET_DISK_ATTRIBUTES {
         Version: size_of::<GET_DISK_ATTRIBUTES>() as u32,
         Reserved1: 0,
@@ -776,6 +785,7 @@ pub(crate) fn query_disk_attributes(handle: HANDLE, is_storage_spaces: bool) -> 
             is_read_only: false,
             is_offline: false,
             is_storage_spaces,
+            is_virtual_disk,
             raw_attributes: None,
         };
     }
@@ -783,6 +793,7 @@ pub(crate) fn query_disk_attributes(handle: HANDLE, is_storage_spaces: bool) -> 
         is_read_only: (attrs.Attributes & DISK_ATTR_READ_ONLY) != 0,
         is_offline: (attrs.Attributes & DISK_ATTR_OFFLINE) != 0,
         is_storage_spaces,
+        is_virtual_disk,
         raw_attributes: Some(attrs.Attributes),
     }
 }
@@ -932,17 +943,31 @@ fn query_drive_layout_ex(
         try_build_verified_hardware_fingerprint(serial_number, exact_disk_length_bytes, &parsed);
 
     let effective_sector = logical_sector_size.unwrap_or(512);
+    let lba1 = read_handle.and_then(|rh| {
+        read_physical_sector_aligned(rh, u64::from(effective_sector), effective_sector).ok()
+    });
     let is_hybrid_mbr = if let Some(rh) = read_handle {
         match read_physical_sector_aligned(rh, 0, effective_sector) {
-            Ok(lba0) => {
-                let lba1 = read_physical_sector_aligned(rh, u64::from(effective_sector), effective_sector)
-                    .ok();
-                detect_hybrid_mbr(&lba0, lba1.as_deref())
-            }
+            Ok(lba0) => detect_hybrid_mbr(&lba0, lba1.as_deref()),
             Err(_) => false,
         }
     } else {
         false
+    };
+    let usable_end_bytes = if parsed.table_style == PartitionTableStyle::Gpt {
+        let from_lba1 = match (lba1.as_deref(), logical_sector_size, exact_disk_length_bytes) {
+            (Some(hdr), Some(sec), Some(disk_len)) => {
+                parse_gpt_usable_end_bytes(hdr, sec, disk_len)
+            }
+            _ => None,
+        };
+        from_lba1.or_else(|| {
+            parsed.gpt_usable_end_bytes.and_then(|end| {
+                exact_disk_length_bytes.map_or(Some(end), |dl| (end <= dl).then_some(end))
+            })
+        })
+    } else {
+        None
     };
 
     let mut volumes_updated = disk_volumes.to_vec();
@@ -1105,6 +1130,7 @@ fn query_drive_layout_ex(
         has_spanned_volume,
         disk_attributes,
         hardware_fingerprint,
+        usable_end_bytes,
     };
 
     Ok((layout, parsed))
@@ -1198,6 +1224,7 @@ fn query_device_descriptor(handle: HANDLE) -> Result<DeviceDescriptorInfo, u32> 
     let firmware_version = read_ascii_at(valid, desc.ProductRevisionOffset);
     let serial_number = read_ascii_at(valid, desc.SerialNumberOffset);
     let (bus_label, protocol, is_storage_spaces) = map_bus_type(desc.BusType);
+    let is_virtual_disk = desc.BusType == BusTypeVirtual || desc.BusType == BusTypeFileBackedVirtual;
 
     Ok(DeviceDescriptorInfo {
         model: combine_model(vendor, product),
@@ -1206,6 +1233,7 @@ fn query_device_descriptor(handle: HANDLE) -> Result<DeviceDescriptorInfo, u32> 
         bus_type: bus_label.to_string(),
         protocol,
         is_storage_spaces,
+        is_virtual_disk,
     })
 }
 
@@ -1581,6 +1609,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
                         bus_type: "Unknown".to_string(),
                         protocol: DiskProtocol::Unknown,
                         is_storage_spaces: false,
+                        is_virtual_disk: false,
                     },
                     fallback_capacity,
                     drive_letters,
@@ -1602,6 +1631,7 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             bus_type: "Unknown".to_string(),
             protocol: DiskProtocol::Unknown,
             is_storage_spaces: false,
+            is_virtual_disk: false,
         });
 
         let (read_handle, read_access_denied) = match open_device(&device_path, GENERIC_READ) {
@@ -1619,7 +1649,11 @@ pub fn scan_physical_disks_smart() -> DiskSmartReport {
             logical_sector_size =
                 geom_sector.or_else(|| query_drive_geometry_fallback(layout_handle).and_then(|(_, s)| s));
         }
-        let disk_attributes = query_disk_attributes(layout_handle, descriptor.is_storage_spaces);
+        let disk_attributes = query_disk_attributes(
+            layout_handle,
+            descriptor.is_storage_spaces,
+            descriptor.is_virtual_disk,
+        );
         let partition_layout = match query_drive_layout_ex(
             layout_handle,
             read_handle.as_ref().map(|h| h.0),
@@ -1788,6 +1822,7 @@ pub(crate) fn collect_physical_disk_audit_snapshot(
         bus_type: "Unknown".to_string(),
         protocol: DiskProtocol::Unknown,
         is_storage_spaces: false,
+        is_virtual_disk: false,
     });
 
     let (read_handle, read_access_denied) = match open_device(&device_path, GENERIC_READ) {
@@ -1806,7 +1841,11 @@ pub(crate) fn collect_physical_disk_audit_snapshot(
     }
     let capacity_bytes = exact_disk_length_bytes.unwrap_or(fallback_capacity);
 
-    let disk_attributes = query_disk_attributes(layout_handle, descriptor.is_storage_spaces);
+    let disk_attributes = query_disk_attributes(
+        layout_handle,
+        descriptor.is_storage_spaces,
+        descriptor.is_virtual_disk,
+    );
     let partition_free_bytes: BTreeMap<u64, u64> = maps
         .offset_free_bytes_map
         .iter()

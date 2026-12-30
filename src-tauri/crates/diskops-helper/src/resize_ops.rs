@@ -36,6 +36,8 @@ pub const MAX_LOOKUP_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_LOOKUP_ENTRIES: usize = 256;
 /// Maximum tail evacuation rounds before livelock circuit breaker aborts safely.
 pub const MAX_EVACUATION_ROUNDS: u32 = 32;
+/// Hard safety ceiling on evacuation rounds when each round makes forward progress.
+pub const MAX_PROGRESSING_EVACUATION_ROUNDS: u32 = 4096;
 /// Maximum consecutive rounds with zero tail-cluster reduction before stalling out.
 pub const MAX_STALL_ROUNDS: u32 = 2;
 /// Maximum clusters moved in a single `FSCTL_MOVE_FILE` call.
@@ -388,50 +390,63 @@ pub fn normalize_stream_open_path(raw: &str) -> String {
     base.trim_start_matches(['\\', '/']).replace('/', "\\")
 }
 
+/// Splits a stream path into normalized lowercase volume-root path components,
+/// stripping NTFS attribute suffixes (`::$DATA`, `:$J:$DATA`, etc.) from each component.
+fn normalized_volume_root_components(raw_path: &str) -> Vec<String> {
+    raw_path
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .trim_start_matches('\\')
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let no_double = seg.split("::").next().unwrap_or(seg);
+            no_double.split(':').next().unwrap_or(no_double).to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Returns `(is_immovable_system, reason)` for a stream returned by `FSCTL_LOOKUP_STREAM_FROM_CLUSTER`.
 pub fn classify_tail_stream(raw_path: &str, flags: u32) -> (bool, String) {
-    let lower = raw_path.trim().to_ascii_lowercase();
-    let trimmed = lower.trim_start_matches(['\\', '/']);
+    let comps = normalized_volume_root_components(raw_path);
+    let is_root_page_or_swap = comps.len() == 1
+        && matches!(comps[0].as_str(), "pagefile.sys" | "swapfile.sys");
+    let is_root_hiber = comps.len() == 1 && comps[0] == "hiberfil.sys";
+    let is_root_svi = comps.first().map(String::as_str) == Some("system volume information");
+    let is_root_ntfs_meta = matches!(
+        comps.as_slice(),
+        [c] if matches!(
+            c.as_str(),
+            "$mft"
+                | "$mftmirr"
+                | "$logfile"
+                | "$volume"
+                | "$attrdef"
+                | "$bitmap"
+                | "$boot"
+                | "$badclus"
+                | "$secure"
+                | "$upcase"
+                | "$usnjrnl"
+        )
+    ) || comps.first().map(String::as_str) == Some("$extend");
 
-    if (flags & LOOKUP_FLAG_PAGE_FILE) != 0
-        || trimmed == "pagefile.sys"
-        || trimmed == "swapfile.sys"
-        || trimmed.ends_with("\\pagefile.sys")
-        || trimmed.ends_with("\\swapfile.sys")
-    {
+    if (flags & LOOKUP_FLAG_PAGE_FILE) != 0 || is_root_page_or_swap {
         return (
             true,
             "Windows 虚拟内存分页/交换文件锁定在卷尾，不可在线搬移".to_string(),
         );
     }
-    if trimmed == "hiberfil.sys" || trimmed.ends_with("\\hiberfil.sys") {
+    if is_root_hiber {
         return (
             true,
             "Windows 休眠镜像 hiberfil.sys 锁定在卷尾，不可在线搬移".to_string(),
         );
     }
     if (flags & (LOOKUP_FLAG_FS_SYSTEM_FILE | LOOKUP_FLAG_TXF_SYSTEM_FILE)) != 0
-        || [
-            "$mft",
-            "$mftmirr",
-            "$logfile",
-            "$bitmap",
-            "$badclus",
-            "$secure",
-            "$extend",
-            "$usnjrnl",
-            "$volume",
-            "$attrdef",
-            "$boot",
-            "$upcase",
-        ]
-        .iter()
-        .any(|meta| {
-            trimmed == *meta
-                || trimmed.starts_with(&format!("{meta}:"))
-                || trimmed.starts_with(&format!("{meta}\\"))
-                || trimmed.contains(&format!("\\{meta}"))
-        })
+        || is_root_ntfs_meta
     {
         return (
             true,
@@ -439,7 +454,7 @@ pub fn classify_tail_stream(raw_path: &str, flags: u32) -> (bool, String) {
                 .to_string(),
         );
     }
-    if trimmed.contains("system volume information") {
+    if is_root_svi {
         return (
             true,
             "System Volume Information（卷影副本/系统还原）锁定在卷尾，不可在线搬移".to_string(),
@@ -476,13 +491,16 @@ fn bit_is_allocated(window: &BitmapWindow, lcn: u64) -> bool {
     byte_idx < window.bytes.len() && (window.bytes[byte_idx] & (1u8 << bit_idx)) != 0
 }
 
-struct TailScanSummary {
-    allocated_clusters: u64,
-    highest_allocated_lcn: Option<u64>,
-    sample_lcns: Vec<u64>,
+/// Summary returned by bounded tail bitmap scanning.
+pub struct TailScanSummary {
+    pub allocated_clusters: u64,
+    pub highest_allocated_lcn: Option<u64>,
+    pub sample_lcns: Vec<u64>,
+    pub truncated: bool,
 }
 
-fn scan_tail_bitmap_bounded(
+/// Scans `[cutoff_lcn, total_clusters)` in bounded `BITMAP_WINDOW_BYTES` windows.
+pub fn scan_tail_bitmap_bounded(
     backend: &mut dyn VolumeResizeBackend,
     vol: &mut dyn OnlineVolumeHandle,
     cutoff_lcn: u64,
@@ -494,9 +512,11 @@ fn scan_tail_bitmap_bounded(
     let mut sample_lcns = Vec::new();
     let mut cursor = cutoff_lcn;
     let window_span_clusters = (BITMAP_WINDOW_BYTES as u64).saturating_mul(8);
+    let mut reached_end = cursor >= total_clusters;
 
     for _ in 0..MAX_BITMAP_WINDOWS {
         if cursor >= total_clusters {
+            reached_end = true;
             break;
         }
         let aligned_start = (cursor / 8) * 8;
@@ -535,15 +555,18 @@ fn scan_tail_bitmap_bounded(
         }
 
         if win_end >= total_clusters {
+            reached_end = true;
             break;
         }
         cursor = win_end;
     }
 
+    let truncated = !reached_end && cursor < total_clusters;
     Ok(TailScanSummary {
         allocated_clusters,
         highest_allocated_lcn,
         sample_lcns,
+        truncated,
     })
 }
 
@@ -1077,13 +1100,14 @@ where
         }
     };
 
-    // Step 2: Bounded tail evacuation loop with stall/round circuit breakers.
+    // Step 2: Bounded tail evacuation loop distinguishing steady progress from stalls.
     let mut total_moved_clusters = 0u64;
     let mut initial_tail_clusters = 0u64;
-    let mut prev_tail_clusters = u64::MAX;
+    let mut min_tail_clusters = u64::MAX;
     let mut stall_rounds = 0u32;
+    let mut any_bitmap_truncated = false;
 
-    for round in 0..MAX_EVACUATION_ROUNDS {
+    for round in 0..MAX_PROGRESSING_EVACUATION_ROUNDS {
         let scan = {
             let (b, v) = guard.parts_mut();
             scan_tail_bitmap_bounded(
@@ -1112,6 +1136,9 @@ where
             }
         };
 
+        if scan.truncated {
+            any_bitmap_truncated = true;
+        }
         if round == 0 {
             initial_tail_clusters = scan.allocated_clusters;
         }
@@ -1180,6 +1207,7 @@ where
                     compensation_detail: None,
                     blockers,
                     conservative_min_partition_length: min_len,
+                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                 }),
             );
         }
@@ -1222,6 +1250,7 @@ where
                         compensation_detail: None,
                         blockers,
                         conservative_min_partition_length: min_len,
+                        bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                     }),
                 );
             }
@@ -1263,12 +1292,13 @@ where
                     compensation_detail: None,
                     blockers,
                     conservative_min_partition_length: min_len,
+                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                 }),
             );
         }
 
         // Stall / livelock check before starting another move pass.
-        if scan.allocated_clusters >= prev_tail_clusters {
+        if scan.allocated_clusters >= min_tail_clusters {
             stall_rounds += 1;
             if stall_rounds >= MAX_STALL_ROUNDS {
                 let min_len = compute_conservative_min_partition_len(
@@ -1302,13 +1332,14 @@ where
                         compensation_detail: None,
                         blockers,
                         conservative_min_partition_length: min_len,
+                        bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                     }),
                 );
             }
         } else {
+            min_tail_clusters = scan.allocated_clusters;
             stall_rounds = 0;
         }
-        prev_tail_clusters = scan.allocated_clusters;
 
         let mut unique_paths = BTreeSet::new();
         for m in &matches {
@@ -1377,6 +1408,7 @@ where
                                     compensation_detail: None,
                                     blockers,
                                     conservative_min_partition_length: min_len,
+                                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                                 }),
                             );
                         }
@@ -1464,6 +1496,7 @@ where
                         compensation_detail: None,
                         blockers,
                         conservative_min_partition_length: min_len,
+                        bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                     }),
                 );
             }
@@ -1498,6 +1531,14 @@ where
             );
         }
     };
+    if final_tail.truncated {
+        any_bitmap_truncated = true;
+    }
+    if any_bitmap_truncated {
+        warnings.push(format!(
+            "尾区位图扫描触达窗口上限（MAX_BITMAP_WINDOWS={MAX_BITMAP_WINDOWS}，truncated=true），未覆盖全卷；最终安全性由 NTFS ShrinkCommit 兜底"
+        ));
+    }
     if final_tail.allocated_clusters > 0 {
         let matches = {
             let (b, v) = guard.parts_mut();
@@ -1516,7 +1557,7 @@ where
             "evacuating_tail",
             "SHRINK_BLOCKED_BY_IMMOVABLE_TAIL",
             format!(
-                "达到最大搬移轮次（{MAX_EVACUATION_ROUNDS}），尾区仍余 {} 个已占用簇，已 ShrinkAbort 解冻",
+                "达到最大搬移轮次（{MAX_PROGRESSING_EVACUATION_ROUNDS}），尾区仍余 {} 个已占用簇，已 ShrinkAbort 解冻",
                 final_tail.allocated_clusters
             ),
             bitlocker_status,
@@ -1538,6 +1579,7 @@ where
                 compensation_detail: None,
                 blockers,
                 conservative_min_partition_length: min_len,
+                bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
             }),
         );
     }
@@ -1612,6 +1654,7 @@ where
                     compensation_detail: comp_detail,
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
+                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                 }),
             );
         }
@@ -1656,6 +1699,7 @@ where
                 compensation_detail: comp_detail,
                 blockers: Vec::new(),
                 conservative_min_partition_length: None,
+                bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
             }),
         );
     };
@@ -1708,6 +1752,7 @@ where
                     compensation_detail: comp_detail,
                     blockers: Vec::new(),
                     conservative_min_partition_length: Some(required_min_bytes),
+                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                 }),
             );
         }
@@ -1827,6 +1872,7 @@ where
                 compensation_detail: comp_detail,
                 blockers: Vec::new(),
                 conservative_min_partition_length: None,
+                bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
             }),
         );
     }
@@ -1864,6 +1910,7 @@ where
                     ),
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
+                    bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
                 }),
             );
         }
@@ -1895,6 +1942,7 @@ where
                 compensation_detail: None,
                 blockers: Vec::new(),
                 conservative_min_partition_length: None,
+                bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
             }),
         );
     }
@@ -1921,7 +1969,7 @@ where
         warnings,
         bitlocker_status,
         snapshot_sha256: Some(snapshot_sha256),
-        snapshot_matches_live_layout: Some(true),
+        snapshot_matches_live_layout: Some(false),
         restored_segment_count: None,
         verified_virtual_disk: Some(live.is_virtual_disk),
         diagnostics: Some(diagnostics),
@@ -1940,6 +1988,7 @@ where
             compensation_detail: None,
             blockers: Vec::new(),
             conservative_min_partition_length: None,
+            bitmap_scan_truncated: any_bitmap_truncated.then_some(true),
         }),
         shift_result: None,
         convert_result: None,
@@ -2454,6 +2503,7 @@ where
                     compensation_detail: comp_detail,
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
+                    bitmap_scan_truncated: None,
                 }),
             );
         }
@@ -2508,6 +2558,7 @@ where
                     ),
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
+                    bitmap_scan_truncated: None,
                 }),
             );
         }
@@ -2549,6 +2600,7 @@ where
                     ),
                     blockers: Vec::new(),
                     conservative_min_partition_length: None,
+                    bitmap_scan_truncated: None,
                 }),
             );
         }
@@ -2587,6 +2639,7 @@ where
                 compensation_detail: None,
                 blockers: Vec::new(),
                 conservative_min_partition_length: None,
+                bitmap_scan_truncated: None,
             }),
         );
     }
@@ -2607,7 +2660,7 @@ where
         warnings,
         bitlocker_status,
         snapshot_sha256: Some(snapshot_sha256),
-        snapshot_matches_live_layout: Some(true),
+        snapshot_matches_live_layout: Some(false),
         restored_segment_count: None,
         verified_virtual_disk: Some(live.is_virtual_disk),
         diagnostics: Some(diagnostics),
@@ -2626,6 +2679,7 @@ where
             compensation_detail: None,
             blockers: Vec::new(),
             conservative_min_partition_length: None,
+            bitmap_scan_truncated: None,
         }),
         shift_result: None,
         convert_result: None,

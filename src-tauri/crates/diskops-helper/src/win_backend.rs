@@ -11,7 +11,6 @@
 //! - Overlapped Named Pipe client enforces 30s handshake/IO timeout, `GetNamedPipeServerProcessId`
 //!   match, `CancelIoEx` + blocking `GetOverlappedResult` IRP drain, and strictly One-Shot exit.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_void, OsString};
 use std::io::{self, Read, Write};
@@ -85,8 +84,9 @@ use diskops_proto::{
 
 use crate::block_device::{
     bitlocker_probe_label, classify_wmi_volume_record, normalize_volume_device_id,
-    BitLockerProbeStatus, BlockDevice, LiveDiskInspection, LivePartitionInfo, LiveVolumeInfo,
-    LockedVolumesToken, RollbackPathResolver, VolumeLocker, WmiEncryptableVolumeRecord,
+    BitLockerProbeStatus, BlockDevice, ChunkCopyError, LiveDiskInspection, LivePartitionInfo,
+    LiveVolumeInfo, LockedVolumesToken, ReusableAlignedBuf, RollbackPathResolver, VolumeLocker,
+    WmiEncryptableVolumeRecord,
 };
 use crate::resize_ops::{
     parse_lookup_stream_output, BackendIoError, BitmapWindow, FileClusterExtent,
@@ -191,47 +191,6 @@ impl Drop for OwnedVolumeFindHandle {
             unsafe {
                 FindVolumeClose(self.0);
             }
-        }
-    }
-}
-
-/// Sector-aligned heap buffer for direct physical disk ReadFile/WriteFile I/O.
-struct AlignedSectorBuf {
-    ptr: *mut u8,
-    layout: Layout,
-}
-
-impl AlignedSectorBuf {
-    fn new(len: usize, align: usize) -> Result<Self, String> {
-        if len == 0 || !align.is_power_of_two() {
-            return Err("非法扇区对齐缓冲区参数".to_string());
-        }
-        let layout = Layout::from_size_align(len, align)
-            .map_err(|e| format!("构造对齐内存布局失败：{e}"))?;
-        // SAFETY: layout has non-zero size and power-of-two alignment.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return Err("分配扇区对齐缓冲区失败（内存不足）".to_string());
-        }
-        Ok(Self { ptr, layout })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: ptr is valid for layout.size() initialized bytes.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: ptr is exclusively owned and valid for layout.size() bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
-    }
-}
-
-impl Drop for AlignedSectorBuf {
-    fn drop(&mut self) {
-        // SAFETY: ptr was allocated by alloc_zeroed with the exact same layout.
-        unsafe {
-            dealloc(self.ptr, self.layout);
         }
     }
 }
@@ -768,7 +727,10 @@ fn query_volume_disk_extents(handle: HANDLE) -> Result<Vec<(u32, u64, u64)>, u32
             // SAFETY: valid >= header_size >= 4.
             let num = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
             let max_fit = (valid - header_size) / extent_size;
-            let count = num.min(max_fit);
+            if num > max_fit {
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            let count = num;
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = header_size + i * extent_size;
@@ -1086,7 +1048,7 @@ fn query_storage_device_info(handle: HANDLE) -> (Option<String>, bool, bool) {
     (serial, is_virtual, is_storage_spaces)
 }
 
-fn query_sector_sizes(handle: HANDLE) -> (u32, u32) {
+fn query_sector_sizes(handle: HANDLE) -> Result<(u32, u32), String> {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageAccessAlignmentProperty,
         QueryType: PropertyStandardQuery,
@@ -1112,9 +1074,10 @@ fn query_sector_sizes(handle: HANDLE) -> (u32, u32) {
         let desc = unsafe {
             ptr::read_unaligned(buf.as_ptr().cast::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>())
         };
-        let logical = sanitize_sector_size(desc.BytesPerLogicalSector).unwrap_or(512);
-        let physical = sanitize_sector_size(desc.BytesPerPhysicalSector).unwrap_or(logical);
-        return (logical, physical);
+        if let Some(logical) = sanitize_sector_size(desc.BytesPerLogicalSector) {
+            let physical = sanitize_sector_size(desc.BytesPerPhysicalSector).unwrap_or(logical);
+            return Ok((logical, physical));
+        }
     }
 
     let mut geom_buf = [0u8; 256];
@@ -1135,10 +1098,11 @@ fn query_sector_sizes(handle: HANDLE) -> (u32, u32) {
     if g_ok != 0 && (g_ret as usize) >= size_of::<DISK_GEOMETRY_EX>() {
         // SAFETY: length checked above.
         let geom = unsafe { ptr::read_unaligned(geom_buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
-        let logical = sanitize_sector_size(geom.Geometry.BytesPerSector).unwrap_or(512);
-        return (logical, logical);
+        if let Some(logical) = sanitize_sector_size(geom.Geometry.BytesPerSector) {
+            return Ok((logical, logical));
+        }
     }
-    (512, 512)
+    Err("无法读取目标磁盘的合法扇区大小（512..=4096 且为 2 的幂），拒绝回退到默认值 512B 并中止执行".to_string())
 }
 
 fn query_disk_length(handle: HANDLE) -> Result<u64, String> {
@@ -1282,7 +1246,12 @@ fn parse_layout_summary(raw: &[u8]) -> Result<ParsedLayoutSummary, String> {
     };
 
     let max_fit = (raw.len() - HEADER_SIZE) / ENTRY_SIZE;
-    let count = part_count.min(max_fit);
+    if part_count > max_fit {
+        return Err(format!(
+            "原始分区布局缓冲区截断：内核返回 {part_count} 个分区项但缓冲区仅容纳 {max_fit} 个"
+        ));
+    }
+    let count = part_count;
     let mut offsets = Vec::new();
     let mut partitions = Vec::new();
     let mut is_ldm = false;
@@ -1397,6 +1366,7 @@ pub struct WinBlockDevice {
     physical_sector_size: u32,
     is_virtual_disk: bool,
     writable: bool,
+    io_buf: ReusableAlignedBuf,
 }
 
 impl WinBlockDevice {
@@ -1410,7 +1380,7 @@ impl WinBlockDevice {
         let handle = open_device_raw(&dev_path, access, flags)
             .map_err(|code| format!("打开 {dev_path} 失败（Win32 错误码 {code}）"))?;
         let disk_length_bytes = query_disk_length(handle.raw())?;
-        let (logical_sector_size, physical_sector_size) = query_sector_sizes(handle.raw());
+        let (logical_sector_size, physical_sector_size) = query_sector_sizes(handle.raw())?;
         let (_, is_virtual_disk, _) = query_storage_device_info(handle.raw());
 
         Ok(Self {
@@ -1421,6 +1391,7 @@ impl WinBlockDevice {
             physical_sector_size,
             is_virtual_disk,
             writable,
+            io_buf: ReusableAlignedBuf::new(),
         })
     }
 
@@ -1485,13 +1456,16 @@ impl BlockDevice for WinBlockDevice {
                 unsafe { GetLastError() }
             ));
         }
-        let mut aligned = AlignedSectorBuf::new(buf.len(), self.logical_sector_size as usize)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let aligned = self.io_buf.acquire(buf.len(), self.logical_sector_size as usize)?;
         let mut bytes_read = 0u32;
         // SAFETY: aligned buffer is sector-aligned and matches buf.len().
         let ok = unsafe {
             ReadFile(
                 self.handle.raw(),
-                aligned.as_mut_slice().as_mut_ptr(),
+                aligned.as_mut_ptr(),
                 buf.len() as u32,
                 &mut bytes_read,
                 ptr::null_mut(),
@@ -1511,7 +1485,7 @@ impl BlockDevice for WinBlockDevice {
                 bytes_read
             ));
         }
-        buf.copy_from_slice(aligned.as_slice());
+        buf.copy_from_slice(aligned);
         Ok(())
     }
 
@@ -1539,14 +1513,17 @@ impl BlockDevice for WinBlockDevice {
                 unsafe { GetLastError() }
             ));
         }
-        let mut aligned = AlignedSectorBuf::new(data.len(), self.logical_sector_size as usize)?;
-        aligned.as_mut_slice().copy_from_slice(data);
+        if data.is_empty() {
+            return Ok(());
+        }
+        let aligned = self.io_buf.acquire(data.len(), self.logical_sector_size as usize)?;
+        aligned.copy_from_slice(data);
         let mut bytes_written = 0u32;
         // SAFETY: aligned buffer is sector-aligned and matches data.len().
         let ok = unsafe {
             WriteFile(
                 self.handle.raw(),
-                aligned.as_slice().as_ptr(),
+                aligned.as_ptr(),
                 data.len() as u32,
                 &mut bytes_written,
                 ptr::null_mut(),
@@ -1565,6 +1542,121 @@ impl BlockDevice for WinBlockDevice {
                 data.len(),
                 bytes_written
             ));
+        }
+        Ok(())
+    }
+
+    fn copy_chunk_exact(
+        &mut self,
+        src_offset: u64,
+        dst_offset: u64,
+        len: usize,
+        _scratch: &mut Vec<u8>,
+    ) -> Result<(), ChunkCopyError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if !self.writable {
+            return Err(ChunkCopyError::Write(
+                "当前物理盘句柄为只读模式，禁止写入".to_string(),
+            ));
+        }
+        let sec = u64::from(self.logical_sector_size);
+        let len_u64 = len as u64;
+        if !src_offset.is_multiple_of(sec) || !len_u64.is_multiple_of(sec) {
+            return Err(ChunkCopyError::Read("物理盘读取未按逻辑扇区对齐".to_string()));
+        }
+        if !dst_offset.is_multiple_of(sec) {
+            return Err(ChunkCopyError::Write("物理盘写入未按逻辑扇区对齐".to_string()));
+        }
+        let src_end = src_offset
+            .checked_add(len_u64)
+            .ok_or_else(|| ChunkCopyError::Read("物理盘读偏移溢出".to_string()))?;
+        if src_end > self.disk_length_bytes {
+            return Err(ChunkCopyError::Read("物理盘读取越出磁盘容量边界".to_string()));
+        }
+        let dst_end = dst_offset
+            .checked_add(len_u64)
+            .ok_or_else(|| ChunkCopyError::Write("物理盘写偏移溢出".to_string()))?;
+        if dst_end > self.disk_length_bytes {
+            return Err(ChunkCopyError::Write("物理盘写入越出磁盘容量边界".to_string()));
+        }
+        let src_i64 = i64::try_from(src_offset)
+            .map_err(|_| ChunkCopyError::Read("读偏移超出 i64 范围".to_string()))?;
+        let dst_i64 = i64::try_from(dst_offset)
+            .map_err(|_| ChunkCopyError::Write("写偏移超出 i64 范围".to_string()))?;
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| ChunkCopyError::Read("单块长度超出 u32 范围".to_string()))?;
+
+        let aligned = self
+            .io_buf
+            .acquire(len, self.logical_sector_size as usize)
+            .map_err(ChunkCopyError::Read)?;
+
+        let mut new_pos = 0i64;
+        // SAFETY: handle is valid; new_pos is writable i64.
+        if unsafe { SetFilePointerEx(self.handle.raw(), src_i64, &mut new_pos, FILE_BEGIN) } == 0 {
+            return Err(ChunkCopyError::Read(format!(
+                "SetFilePointerEx 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            )));
+        }
+        let mut bytes_read = 0u32;
+        // SAFETY: aligned buffer is sector-aligned and has `len` writable bytes.
+        let read_ok = unsafe {
+            ReadFile(
+                self.handle.raw(),
+                aligned.as_mut_ptr(),
+                len_u32,
+                &mut bytes_read,
+                ptr::null_mut(),
+            )
+        };
+        if read_ok == 0 {
+            return Err(ChunkCopyError::Read(format!(
+                "ReadFile 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            )));
+        }
+        if (bytes_read as usize) != len {
+            return Err(ChunkCopyError::Read(format!(
+                "ReadFile 短读（期望 {len}B，实际 {bytes_read}B）"
+            )));
+        }
+
+        let mut dst_pos = 0i64;
+        // SAFETY: handle is valid; dst_pos is writable i64.
+        if unsafe { SetFilePointerEx(self.handle.raw(), dst_i64, &mut dst_pos, FILE_BEGIN) } == 0 {
+            return Err(ChunkCopyError::Write(format!(
+                "SetFilePointerEx(写) 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            )));
+        }
+        let mut bytes_written = 0u32;
+        // SAFETY: aligned buffer holds the exact `len` bytes just read from source.
+        let write_ok = unsafe {
+            WriteFile(
+                self.handle.raw(),
+                aligned.as_ptr(),
+                len_u32,
+                &mut bytes_written,
+                ptr::null_mut(),
+            )
+        };
+        if write_ok == 0 {
+            return Err(ChunkCopyError::Write(format!(
+                "WriteFile 失败（Win32 错误码 {}）",
+                // SAFETY: immediate call after failure.
+                unsafe { GetLastError() }
+            )));
+        }
+        if (bytes_written as usize) != len {
+            return Err(ChunkCopyError::Write(format!(
+                "WriteFile 短写（期望 {len}B，实际 {bytes_written}B）"
+            )));
         }
         Ok(())
     }
@@ -1617,7 +1709,7 @@ impl BlockDevice for WinBlockDevice {
     fn query_live_inspection(&mut self) -> Result<LiveDiskInspection, String> {
         let length = query_disk_length(self.handle.raw())?;
         self.disk_length_bytes = length;
-        let (logical_sec, physical_sec) = query_sector_sizes(self.handle.raw());
+        let (logical_sec, physical_sec) = query_sector_sizes(self.handle.raw())?;
         self.logical_sector_size = logical_sec;
         self.physical_sector_size = physical_sec;
 

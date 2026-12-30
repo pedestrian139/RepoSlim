@@ -23,8 +23,8 @@ use diskops_proto::{
 };
 
 use crate::block_device::{
-    BitLockerProbeStatus, BlockDevice, LiveDiskInspection, LiveVolumeInfo, RollbackPathResolver,
-    VolumeLocker,
+    BitLockerProbeStatus, BlockDevice, ChunkCopyError, LiveDiskInspection, LiveVolumeInfo,
+    RollbackPathResolver, VolumeLocker,
 };
 use crate::guards::{
     boot_sector_has_any_bitlocker_signature, run_preflight_guards_stage3b,
@@ -957,41 +957,57 @@ where
         total_chunks: jt_total,
     } = rec.phase.clone()
     {
-        let mut buf = vec![0u8; rec.chunk_size_bytes as usize];
+        let mut scratch = Vec::new();
         while remaining_bytes > 0 {
             let chunk_len = remaining_bytes.min(rec.chunk_size_bytes);
             let rel_off = remaining_bytes - chunk_len;
             let src_off = rec.old_starting_offset + rel_off;
             let dst_off = rec.new_starting_offset + rel_off;
-            let slice = &mut buf[..chunk_len as usize];
-
-            if let Err(e) = device.read_exact_at(src_off, slice) {
+            let Ok(chunk_len_usize) = usize::try_from(chunk_len) else {
                 drop(locked_token);
                 return Err(Box::new(make_shift_error_receipt(
                     plan,
                     "copying_data",
                     "DISK_READ_FAILED",
-                    format!("逆序读取源偏移 0x{src_off:X}（{chunk_len}B）失败：{e}"),
+                    format!("搬移块长度({chunk_len}B)超出 usize 范围"),
                     input.bitlocker_status,
                     input.warnings,
                     Some(input.diagnostics),
                     Some(snap_sha),
                     Some(build_result(rec, chunks_moved_total, false, false, false, None)),
                 )));
-            }
-            if let Err(e) = device.write_exact_at(dst_off, slice) {
-                drop(locked_token);
-                return Err(Box::new(make_shift_error_receipt(
-                    plan,
-                    "copying_data",
-                    "DISK_WRITE_FAILED",
-                    format!("逆序写入目标偏移 0x{dst_off:X}（{chunk_len}B）失败：{e}"),
-                    input.bitlocker_status,
-                    input.warnings,
-                    Some(input.diagnostics),
-                    Some(snap_sha),
-                    Some(build_result(rec, chunks_moved_total, false, false, false, None)),
-                )));
+            };
+
+            match device.copy_chunk_exact(src_off, dst_off, chunk_len_usize, &mut scratch) {
+                Ok(()) => {}
+                Err(ChunkCopyError::Read(e)) => {
+                    drop(locked_token);
+                    return Err(Box::new(make_shift_error_receipt(
+                        plan,
+                        "copying_data",
+                        "DISK_READ_FAILED",
+                        format!("逆序读取源偏移 0x{src_off:X}（{chunk_len}B）失败：{e}"),
+                        input.bitlocker_status,
+                        input.warnings,
+                        Some(input.diagnostics),
+                        Some(snap_sha),
+                        Some(build_result(rec, chunks_moved_total, false, false, false, None)),
+                    )));
+                }
+                Err(ChunkCopyError::Write(e)) => {
+                    drop(locked_token);
+                    return Err(Box::new(make_shift_error_receipt(
+                        plan,
+                        "copying_data",
+                        "DISK_WRITE_FAILED",
+                        format!("逆序写入目标偏移 0x{dst_off:X}（{chunk_len}B）失败：{e}"),
+                        input.bitlocker_status,
+                        input.warnings,
+                        Some(input.diagnostics),
+                        Some(snap_sha),
+                        Some(build_result(rec, chunks_moved_total, false, false, false, None)),
+                    )));
+                }
             }
 
             // Barrier 1: force data written to destination range onto persistent storage.
@@ -1039,7 +1055,7 @@ where
             let moved = rec.partition_length.saturating_sub(remaining_bytes);
             let frac = moved as f32 / rec.partition_length.max(1) as f32;
             let pct = input.progress_base + frac * (input.progress_span * 0.80);
-            progress.report(
+            progress.report_chunks(
                 "copying_data",
                 pct,
                 moved,
@@ -1094,7 +1110,7 @@ where
 
     // 2. Patch primary & backup NTFS VBR `HiddenSectors` at `new_starting_offset`.
     if rec.phase == ShiftJournalPhase::PatchingVbr {
-        progress.report(
+        progress.report_chunks(
             "patching_vbr",
             input.progress_base + input.progress_span * 0.84,
             rec.partition_length,
@@ -1161,7 +1177,7 @@ where
 
     // 3. Update partition table `StartingOffset` (and MBR `HiddenSectors`), preserving GPT fields verbatim.
     if rec.phase == ShiftJournalPhase::UpdatingPartitionTable {
-        progress.report(
+        progress.report_chunks(
             "updating_partition_table",
             input.progress_base + input.progress_span * 0.90,
             rec.partition_length,
@@ -1266,7 +1282,7 @@ where
 
     // 4. Verify & restore drive letter and folder mount points (NEVER assign drive letter to WinRE).
     if rec.phase == ShiftJournalPhase::RestoringMountPoints {
-        progress.report(
+        progress.report_chunks(
             "restoring_mount_points",
             input.progress_base + input.progress_span * 0.95,
             rec.partition_length,
@@ -1344,7 +1360,7 @@ where
         }
     }
 
-    progress.report(
+    progress.report_chunks(
         "completed",
         input.progress_base + input.progress_span,
         rec.partition_length,
@@ -1658,7 +1674,7 @@ where
             warnings: final_warnings,
             bitlocker_status,
             snapshot_sha256: Some(snap_sha),
-            snapshot_matches_live_layout: Some(true),
+            snapshot_matches_live_layout: Some(false),
             restored_segment_count: None,
             verified_virtual_disk: Some(is_virtual),
             diagnostics: Some(diagnostics),
@@ -1868,6 +1884,16 @@ where
     let is_virtual = live.is_virtual_disk;
     let snap_sha = snapshot.file_sha256.clone();
     let should_reenable_winre = journal.record.winre_disabled_by_us;
+    let resume_prog = if should_reenable_winre {
+        progress.scoped(5.0, 90.0, "restoring_mount_points")
+    } else {
+        progress.clone()
+    };
+    let (resume_base, resume_span) = if should_reenable_winre {
+        (0.0, 100.0)
+    } else {
+        (5.0, 95.0)
+    };
     match run_shift_state_machine(
         ShiftExecInput {
             plan,
@@ -1881,19 +1907,19 @@ where
             is_virtual_disk: is_virtual,
             allow_unlocked_shift: true,
             is_resume: true,
-            progress_base: 5.0,
-            progress_span: 95.0,
+            progress_base: resume_base,
+            progress_span: resume_span,
         },
         device,
         locker,
         shift_backend,
-        progress,
+        &resume_prog,
     ) {
         Ok((mut shift_res, mut final_warnings)) => {
             if should_reenable_winre {
-                progress.report(
+                progress.report_chunks(
                     "reenabling_winre",
-                    98.0,
+                    97.0,
                     shift_res.partition_length,
                     shift_res.partition_length,
                     shift_res.chunks_moved,
@@ -1910,6 +1936,14 @@ where
                         ));
                     }
                 }
+                progress.report_chunks(
+                    "completed",
+                    100.0,
+                    shift_res.partition_length,
+                    shift_res.partition_length,
+                    shift_res.chunks_moved,
+                    "断点续传完成",
+                );
             }
             DiskOpReceipt {
                 plan_version: PLAN_VERSION,
@@ -2294,12 +2328,13 @@ where
     };
 
     progress.report("shrinking_right", 12.0, 0, *transfer_bytes, 0, "Step 1/4：正在线右缩右侧分区…");
+    let shrink_prog = progress.scoped(12.0, 18.0, "shrinking_right");
     let shrink_rcpt = execute_online_shrink_with_pre_snapshot(
         &shrink_plan,
         device,
         resolver,
         resize_backend,
-        progress,
+        &shrink_prog,
         Some(&snap_sha),
     );
     warnings.extend(shrink_rcpt.warnings.clone());
@@ -2737,6 +2772,7 @@ where
         winre_disabled_by_us: false,
     };
 
+    let shift_right_prog = progress.scoped(30.0, 38.0, "shifting_right");
     let (mut final_shift_res, w2) = match run_shift_state_machine(
         ShiftExecInput {
             plan,
@@ -2750,13 +2786,13 @@ where
             is_virtual_disk: is_virtual,
             allow_unlocked_shift: false,
             is_resume: false,
-            progress_base: 30.0,
-            progress_span: 38.0,
+            progress_base: 0.0,
+            progress_span: 100.0,
         },
         device,
         locker,
         shift_backend,
-        progress,
+        &shift_right_prog,
     ) {
         Ok(pair) => pair,
         Err(mut err_receipt) => {
@@ -2840,6 +2876,7 @@ where
             was_winre_partition: true,
             winre_disabled_by_us,
         };
+        let winre_shift_prog = progress.scoped(68.0, 16.0, "shifting_winre");
         let (winre_res, w3) = match run_shift_state_machine(
             ShiftExecInput {
                 plan,
@@ -2853,13 +2890,13 @@ where
                 is_virtual_disk: is_virtual,
                 allow_unlocked_shift: true,
                 is_resume: false,
-                progress_base: 68.0,
-                progress_span: 16.0,
+                progress_base: 0.0,
+                progress_span: 100.0,
             },
             device,
             locker,
             shift_backend,
-            progress,
+            &winre_shift_prog,
         ) {
             Ok(pair) => pair,
             Err(mut err_receipt) => {
@@ -2931,13 +2968,14 @@ where
         }
     };
 
-    progress.report("growing_left", 86.0, 0, actual_freed, 0, "Step 4/4：正在联机右扩左侧接收分区…");
+    progress.report("growing_left", 85.0, 0, actual_freed, 0, "Step 4/4：正在联机右扩左侧接收分区…");
+    let grow_prog = progress.scoped(85.0, 11.0, "growing_left");
     let grow_rcpt = execute_online_grow_with_pre_snapshot(
         &grow_plan,
         device,
         resolver,
         resize_backend,
-        progress,
+        &grow_prog,
         Some(&snap_sha),
     );
     warnings.extend(grow_rcpt.warnings.clone());
@@ -2979,7 +3017,7 @@ where
     }
     final_shift_res.winre_status = winre_status_str;
 
-    progress.report("completed", 100.0, actual_freed, actual_freed, final_shift_res.chunks_moved, "免重启 C <- D 全流程完成");
+    progress.report_chunks("completed", 100.0, actual_freed, actual_freed, final_shift_res.chunks_moved, "免重启 C <- D 全流程完成");
 
     DiskOpReceipt {
         plan_version: PLAN_VERSION,
@@ -2995,7 +3033,7 @@ where
         warnings,
         bitlocker_status,
         snapshot_sha256: Some(snap_sha),
-        snapshot_matches_live_layout: Some(true),
+        snapshot_matches_live_layout: Some(false),
         restored_segment_count: None,
         verified_virtual_disk: Some(is_virtual),
         diagnostics: Some(diagnostics),

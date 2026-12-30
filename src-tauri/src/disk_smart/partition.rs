@@ -37,6 +37,8 @@ pub struct DiskAttributesInfo {
     #[serde(default)]
     pub is_storage_spaces: bool,
     #[serde(default)]
+    pub is_virtual_disk: bool,
+    #[serde(default)]
     pub raw_attributes: Option<u64>,
 }
 
@@ -76,6 +78,7 @@ pub struct ParsedRawDriveLayout {
     pub raw_layout_sha256: String,
     pub entries: Vec<RawPartitionEntryInfo>,
     pub has_ldm_partition: bool,
+    pub gpt_usable_end_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +201,8 @@ pub struct DiskPartitionLayout {
     pub disk_attributes: DiskAttributesInfo,
     #[serde(default)]
     pub hardware_fingerprint: Option<DiskHardwareFingerprint>,
+    #[serde(default)]
+    pub usable_end_bytes: Option<u64>,
 }
 
 impl DiskPartitionLayout {
@@ -216,6 +221,7 @@ impl DiskPartitionLayout {
             has_spanned_volume: false,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_end_bytes: None,
         }
     }
 
@@ -239,6 +245,7 @@ impl DiskPartitionLayout {
             has_spanned_volume,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_end_bytes: None,
         }
     }
 
@@ -263,24 +270,50 @@ impl DiskPartitionLayout {
             has_spanned_volume,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_end_bytes: None,
         }
     }
 }
 
-/// Accept only power-of-two sector sizes in the realistic `[512, 65536]` byte range.
+/// Accept only power-of-two sector sizes in `[512, 4096]` bytes (matching `diskops-proto`).
 pub fn sanitize_sector_size(bytes: u32) -> Option<u32> {
-    if (512..=65_536).contains(&bytes) && bytes.is_power_of_two() {
+    if (512..=4096).contains(&bytes) && bytes.is_power_of_two() {
         Some(bytes)
     } else {
         None
     }
 }
 
-/// Effective alignment unit: `max(4096, sanitized physical sector size)`.
+/// Computes the exclusive GPT usable byte ceiling `(last_usable_lba + 1) * logical_sector_size`
+/// from a validated primary GPT header (LBA 1). Returns `None` on invalid signature/CRC/bounds.
+pub fn parse_gpt_usable_end_bytes(
+    lba1: &[u8],
+    logical_sector_size: u32,
+    disk_length_bytes: u64,
+) -> Option<u64> {
+    let sec = u64::from(sanitize_sector_size(logical_sector_size)?);
+    if lba1.len() < 92 || &lba1[0..8] != b"EFI PART" {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(lba1[12..16].try_into().ok()?) as usize;
+    if !(92..=lba1.len()).contains(&header_size) {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(lba1[16..20].try_into().ok()?);
+    let mut crc_buf = lba1[..header_size].to_vec();
+    crc_buf[16..20].fill(0);
+    if crc32_ieee(&crc_buf) != stored_crc {
+        return None;
+    }
+    let last_usable_lba = u64::from_le_bytes(lba1[48..56].try_into().ok()?);
+    let end = last_usable_lba.checked_add(1)?.checked_mul(sec)?;
+    (end > 0 && end <= disk_length_bytes).then_some(end)
+}
+
+/// Effective alignment unit: `max(4096, sanitized physical sector size up to 64 KiB)`.
 pub fn resolve_alignment_unit(physical_sector_size: Option<u32>) -> u32 {
     physical_sector_size
-        .and_then(sanitize_sector_size)
-        .filter(|&sz| sz >= DEFAULT_ALIGNMENT_UNIT_BYTES)
+        .filter(|&sz| (DEFAULT_ALIGNMENT_UNIT_BYTES..=65_536).contains(&sz) && sz.is_power_of_two())
         .unwrap_or(DEFAULT_ALIGNMENT_UNIT_BYTES)
 }
 
@@ -663,8 +696,26 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
         _ => None,
     };
 
+    let gpt_usable_end_bytes = if table_style == PartitionTableStyle::Gpt {
+        let start_usable = i64::from_le_bytes(raw[24..32].try_into().ok()?);
+        let usable_len = i64::from_le_bytes(raw[32..40].try_into().ok()?);
+        if start_usable > 0 && usable_len > 0 {
+            u64::try_from(start_usable)
+                .ok()
+                .zip(u64::try_from(usable_len).ok())
+                .and_then(|(s, l)| s.checked_add(l))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let max_fit = raw.len().saturating_sub(HEADER_SIZE) / ENTRY_SIZE;
-    let count = (partition_count as usize).min(max_fit);
+    let count = usize::try_from(partition_count).ok()?;
+    if count > max_fit {
+        return None;
+    }
     let mut entries = Vec::with_capacity(count);
     let mut has_ldm_partition = false;
 
@@ -732,6 +783,7 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
         raw_layout_sha256: sha256_hex(raw),
         entries,
         has_ldm_partition,
+        gpt_usable_end_bytes,
     })
 }
 
@@ -1096,5 +1148,44 @@ mod tests {
             try_build_verified_hardware_fingerprint(None, Some(TRUNCATED_VOLUME_SUM), &parsed)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn p1_04_rejects_truncated_drive_layout_and_sector_sizes_above_4096() {
+        let mut raw = vec![0u8; 48 + 144];
+        raw[0..4].copy_from_slice(&1u32.to_le_bytes()); // GPT
+        raw[4..8].copy_from_slice(&2u32.to_le_bytes()); // claims 2 entries, buffer only fits 1
+        assert!(
+            parse_raw_drive_layout_ex_bytes(&raw).is_none(),
+            "truncated DRIVE_LAYOUT_INFORMATION_EX must return None instead of clamping"
+        );
+
+        assert_eq!(sanitize_sector_size(512), Some(512));
+        assert_eq!(sanitize_sector_size(4096), Some(4096));
+        assert_eq!(sanitize_sector_size(8192), None);
+        assert_eq!(sanitize_sector_size(65_536), None);
+        assert_eq!(sanitize_sector_size(1000), None);
+    }
+
+    #[test]
+    fn b_p1_6_parse_gpt_usable_end_bytes_validates_crc_and_deducts_33_sectors() {
+        const DISK_4GIB: u64 = 4_294_967_296;
+        let total_lbas = DISK_4GIB / 512;
+        let last_usable_lba = total_lbas - 34; // 33 trailing backup GPT sectors + 0-indexed last
+        let mut lba1 = [0u8; 512];
+        lba1[0..8].copy_from_slice(b"EFI PART");
+        lba1[12..16].copy_from_slice(&92u32.to_le_bytes());
+        lba1[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        let crc = crc32_ieee(&lba1[..92]);
+        lba1[16..20].copy_from_slice(&crc.to_le_bytes());
+
+        assert_eq!(
+            parse_gpt_usable_end_bytes(&lba1, 512, DISK_4GIB),
+            Some(DISK_4GIB - 33 * 512)
+        );
+
+        let mut bad = lba1;
+        bad[16] ^= 0xFF;
+        assert_eq!(parse_gpt_usable_end_bytes(&bad, 512, DISK_4GIB), None);
     }
 }

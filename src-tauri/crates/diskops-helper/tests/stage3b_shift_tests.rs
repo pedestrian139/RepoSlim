@@ -2392,3 +2392,183 @@ fn p1_09_fresh_shift_refuses_to_overwrite_existing_unfinished_journal() {
     assert!(persist_journal_atomically(&jrn, &wrong_tx).is_err());
     assert_eq!(std::fs::read(&jrn).unwrap(), old_bytes);
 }
+
+#[test]
+fn p1_10_reusable_aligned_buf_and_varying_chunk_copy_byte_exact() {
+    use diskops_helper::block_device::ReusableAlignedBuf;
+
+    let mut rbuf = ReusableAlignedBuf::new();
+    let s1 = rbuf.acquire(1024 * 1024, 4096).expect("1 MiB aligned");
+    assert_eq!((s1.as_ptr() as usize) % 4096, 0);
+    s1[0] = 0xAB;
+    s1[1024 * 1024 - 1] = 0xCD;
+    assert_eq!(rbuf.alloc_count(), 1);
+
+    // Smaller acquire must reuse the existing allocation without reallocating.
+    let s2 = rbuf.acquire(512, 512).expect("512B tail reuse");
+    assert_eq!((s2.as_ptr() as usize) % 512, 0);
+    assert_eq!(rbuf.alloc_count(), 1);
+    assert_eq!(rbuf.capacity(), 1024 * 1024);
+
+    // Larger acquire grows once and reuses thereafter.
+    let s3 = rbuf.acquire(4 * 1024 * 1024, 4096).expect("4 MiB grow");
+    assert_eq!((s3.as_ptr() as usize) % 4096, 0);
+    assert_eq!(rbuf.alloc_count(), 2);
+    let _s4 = rbuf.acquire(2 * 1024 * 1024, 4096).expect("2 MiB reuse");
+    assert_eq!(rbuf.alloc_count(), 2);
+
+    // Non-multiple partition length shift (9 MiB shifted by 4 MiB => 4M + 4M + 1M tail chunk).
+    let tmp = TempDir::new().expect("tempdir");
+    let bak = tmp.path().join("var_chunk.rslim-diskbak");
+    let jrn = tmp.path().join("var_chunk.rslim-shiftjournal");
+    let old_off = MIB;
+    let len = 9 * MIB;
+    let new_off = 5 * MIB;
+    let (dev_rc, trace) = build_gpt_shift_disk(
+        512,
+        32 * MIB,
+        &[(old_off, len, GPT_BASIC_DATA_LE, 0u64, Some("G:\\"))],
+        false,
+        true,
+    );
+    // Stamp deterministic pattern across all bytes (outside primary/backup VBR HiddenSectors).
+    {
+        let mut d = dev_rc.borrow_mut();
+        let raw = d.raw_bytes_mut();
+        for i in 512..((len as usize) - 512) {
+            raw[old_off as usize + i] = ((i.wrapping_mul(31)) ^ (i >> 8)) as u8;
+        }
+    }
+    let orig = dev_rc.borrow().raw_bytes()[old_off as usize..(old_off + len) as usize].to_vec();
+    let fp = dev_rc.borrow().compute_live_inspection().fingerprint;
+    let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "var_chunk_shift".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::OnlineShiftPartitionRight {
+            partition_number: 1,
+            expected_starting_offset: old_off,
+            expected_partition_length: len,
+            new_starting_offset: new_off,
+            journal_path: jrn.to_string_lossy().into_owned(),
+            backup_path: bak.to_string_lossy().into_owned(),
+            allow_inactive_winre: false,
+            fault_inject_abort_after_chunks: None,
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal");
+    let rcpt = execute_plan_streaming_full(
+        &plan,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &ProgressReporter::noop(&plan.op_id),
+    );
+    assert!(rcpt.ok, "varying chunk shift failed: {}", rcpt.message);
+    assert_eq!(rcpt.snapshot_matches_live_layout, Some(false));
+    let expected_hidden = compute_ntfs_hidden_sectors(new_off, 512);
+    let mut expected = orig;
+    expected[0x1C..0x20].copy_from_slice(&expected_hidden.to_le_bytes());
+    let bkp_rel = (((len / 512) - 1) * 512) as usize;
+    expected[bkp_rel + 0x1C..bkp_rel + 0x20].copy_from_slice(&expected_hidden.to_le_bytes());
+    assert_eq!(
+        &dev_rc.borrow().raw_bytes()[new_off as usize..(new_off + len) as usize],
+        expected.as_slice()
+    );
+}
+
+#[test]
+fn p2_03_reclaim_c_from_d_progress_is_strictly_monotonic_with_single_terminal_completed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bak = tmp.path().join("mono.rslim-diskbak");
+    let jrn_d = tmp.path().join("mono_d.rslim-shiftjournal");
+    let jrn_w = tmp.path().join("mono_w.rslim-shiftjournal");
+
+    let p1 = (MIB, 16 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("C:\\"));
+    let winre_p = (17 * MIB, 8 * MIB, GPT_WINRE_LE, 0x1u64, None);
+    let p2 = (25 * MIB, 40 * MIB, GPT_BASIC_DATA_LE, 0u64, Some("D:\\"));
+    let (dev_rc, trace) = build_gpt_shift_disk(512, 96 * MIB, &[p1, winre_p, p2], false, true);
+    let fp = dev_rc.borrow().compute_live_inspection().fingerprint;
+
+    let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "reclaim_monotonic".to_string(),
+        target_disk_number: 5,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::ReclaimRightPartitionToLeft {
+            left_partition: PartitionLocator {
+                partition_number: 1,
+                expected_starting_offset: MIB,
+                expected_partition_length: 16 * MIB,
+            },
+            right_partition: PartitionLocator {
+                partition_number: 3,
+                expected_starting_offset: 25 * MIB,
+                expected_partition_length: 40 * MIB,
+            },
+            transfer_bytes: 4 * MIB,
+            sandwiched_winre_partition: Some(PartitionLocator {
+                partition_number: 2,
+                expected_starting_offset: 17 * MIB,
+                expected_partition_length: 8 * MIB,
+            }),
+            backup_path: bak.to_string_lossy().into_owned(),
+            journal_path: jrn_d.to_string_lossy().into_owned(),
+            winre_journal_path: Some(jrn_w.to_string_lossy().into_owned()),
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NonSystemPartitionShift,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal");
+
+    let (reporter, recorded) = ProgressReporter::with_recorder(&plan.op_id);
+    let rcpt = execute_plan_streaming_full(
+        &plan,
+        &mut SharedMemDev(Rc::clone(&dev_rc)),
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &ok_resolver(),
+        &mut SharedMemResizeBackend::new(Rc::clone(&dev_rc)),
+        &mut SharedMemShiftBackend::new(Rc::clone(&dev_rc)),
+        &mut MemoryWinReController::new(MemoryWinReBehavior::Disabled, Arc::clone(&trace)),
+        &reporter,
+    );
+    assert!(rcpt.ok, "reclaim failed: {}", rcpt.message);
+    assert_eq!(rcpt.snapshot_matches_live_layout, Some(false));
+
+    let events = recorded.lock().unwrap();
+    assert!(!events.is_empty(), "expected recorded progress events");
+    for w in events.windows(2) {
+        assert!(
+            w[1].percent >= w[0].percent,
+            "progress regressed: {:?} ({}) -> {:?} ({})",
+            w[0].stage,
+            w[0].percent,
+            w[1].stage,
+            w[1].percent
+        );
+    }
+    let completed_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.stage == "completed")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        completed_indices,
+        vec![events.len() - 1],
+        "stage=='completed' must appear exactly once as the final event"
+    );
+    assert_eq!(events.last().unwrap().percent, 100.0);
+    assert!(
+        events.iter().any(|e| e.stage == "copying_data" && e.moved_chunks.is_some()),
+        "shift copying_data events must expose moved_chunks"
+    );
+}

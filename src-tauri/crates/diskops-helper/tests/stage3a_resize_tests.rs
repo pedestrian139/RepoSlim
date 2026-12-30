@@ -5,8 +5,9 @@ use diskops_helper::block_device::{
     MemoryVolumeLocker, StaticRollbackPathResolver,
 };
 use diskops_helper::resize_ops::{
-    BackendIoError, FileClusterExtent, MemoryVolumeResizeBackend, NtfsVolumeGeometry,
-    LOOKUP_FLAG_PAGE_FILE, WIN32_ERROR_INVALID_PARAMETER,
+    classify_tail_stream, scan_tail_bitmap_bounded, BackendIoError, FileClusterExtent,
+    MemoryVolumeResizeBackend, NtfsVolumeGeometry, VolumeResizeBackend,
+    LOOKUP_FLAG_DENY_DEFRAG_SET, LOOKUP_FLAG_PAGE_FILE, WIN32_ERROR_INVALID_PARAMETER,
 };
 use diskops_helper::snapshot_ops::execute_plan_streaming;
 use diskops_proto::{
@@ -131,6 +132,30 @@ fn build_gpt_disk(
     raw[h + 88..h + 92].copy_from_slice(&arr_crc.to_le_bytes());
     let hcrc = crc32_ieee(&raw[h..h + 92]);
     raw[h + 16..h + 20].copy_from_slice(&hcrc.to_le_bytes());
+
+    // Mirror backup GPT entry array and backup GPT header so strict auto-snapshot validation passes.
+    let arr_sectors = (arr_len / sec as usize) as u64;
+    let bak_hdr_lba = total_lbas - 1;
+    let bak_arr_lba = bak_hdr_lba - arr_sectors;
+    let bak_arr_off = (bak_arr_lba as usize) * sec as usize;
+    let pri_entries = raw[arr_off..arr_off + arr_len].to_vec();
+    raw[bak_arr_off..bak_arr_off + arr_len].copy_from_slice(&pri_entries);
+
+    let bh = (bak_hdr_lba as usize) * sec as usize;
+    raw[bh..bh + 8].copy_from_slice(b"EFI PART");
+    raw[bh + 8..bh + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    raw[bh + 12..bh + 16].copy_from_slice(&92u32.to_le_bytes());
+    raw[bh + 24..bh + 32].copy_from_slice(&bak_hdr_lba.to_le_bytes());
+    raw[bh + 32..bh + 40].copy_from_slice(&1u64.to_le_bytes());
+    raw[bh + 40..bh + 48].copy_from_slice(&34u64.to_le_bytes());
+    raw[bh + 48..bh + 56].copy_from_slice(&last_usable.to_le_bytes());
+    raw[bh + 56] = 0xAA;
+    raw[bh + 72..bh + 80].copy_from_slice(&bak_arr_lba.to_le_bytes());
+    raw[bh + 80..bh + 84].copy_from_slice(&128u32.to_le_bytes());
+    raw[bh + 84..bh + 88].copy_from_slice(&128u32.to_le_bytes());
+    raw[bh + 88..bh + 92].copy_from_slice(&arr_crc.to_le_bytes());
+    let bhcrc = crc32_ieee(&raw[bh..bh + 92]);
+    raw[bh + 16..bh + 20].copy_from_slice(&bhcrc.to_le_bytes());
 
     (dev, trace)
 }
@@ -272,6 +297,7 @@ fn shrink_happy_path_evacuates_straddling_tail_creates_snapshot_and_uses_grow_ne
         &ProgressReporter::noop(&plan.op_id),
     );
     assert!(receipt.ok, "expected ok, got: {:?}", receipt);
+    assert_eq!(receipt.snapshot_matches_live_layout, Some(false));
     assert!(bak.exists(), "auto snapshot must be persisted");
     assert!(receipt.snapshot_sha256.is_some());
     assert!(!backend.frozen);
@@ -1023,4 +1049,157 @@ fn b_p1_3_post_resize_length_query_error_never_fabricates_success_or_reverses() 
         );
         assert_eq!(rcpt.resize_result.unwrap().partition_length_after, 0);
     }
+}
+
+#[test]
+fn b_p1_5_evacuates_35_contiguous_tail_small_files_and_aborts_on_stalled_immovable() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bak_ok = tmp.path().join("shrink_35.rslim-diskbak");
+    let p1_off = MIB;
+    let p1_len = 64 * MIB;
+    let target_len = 48 * MIB;
+    let cutoff_lcn = ((target_len / 512) - 1) / 8; // 12287
+
+    // 1. 35 contiguous 1-cluster movable small files right at cutoff_lcn (1 single bitmap run).
+    let (mut dev, trace) = build_gpt_disk(&[(p1_off, p1_len, GPT_BASIC_DATA_LE)], None, false, None);
+    let fp = dev.query_live_inspection().expect("inspect").fingerprint;
+    let mut backend =
+        MemoryVolumeResizeBackend::new(ntfs_geom_for_len(p1_len), p1_len, Arc::clone(&trace));
+    for i in 0..35u64 {
+        let name = format!(r"small\f_{i:02}.bin");
+        let stream = format!(r"\{name}::$DATA");
+        backend.add_file(
+            &name,
+            &stream,
+            0,
+            vec![FileClusterExtent {
+                vcn: 0,
+                lcn: cutoff_lcn + i,
+                cluster_count: 1,
+            }],
+        );
+    }
+    let plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "shrink_35_small".to_string(),
+        target_disk_number: 9,
+        expected_fingerprint: fp,
+        operation: DiskOpKind::OnlineShrinkPartition {
+            partition_number: 1,
+            expected_starting_offset: p1_off,
+            expected_partition_length: p1_len,
+            target_partition_length: target_len,
+            max_move_clusters_budget: None,
+            allow_legacy_layout_fallback: false,
+        },
+        backup_path: Some(bak_ok.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::OnlinePartitionResize,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal");
+    let rcpt = execute_plan_streaming(
+        &plan,
+        &mut dev,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace)),
+        &clean_resolver(0, false),
+        &mut backend,
+        &ProgressReporter::noop(&plan.op_id),
+    );
+    assert!(rcpt.ok, "35 contiguous small files must evacuate cleanly: {:?}", rcpt);
+    assert_eq!(rcpt.snapshot_matches_live_layout, Some(false));
+    assert_eq!(rcpt.resize_result.unwrap().moved_clusters, 35);
+
+    // 2. Truly stalled immovable file must still abort promptly with SHRINK_BLOCKED_BY_IMMOVABLE_TAIL.
+    let bak_stall = tmp.path().join("shrink_35_stall.rslim-diskbak");
+    let (mut dev2, trace2) =
+        build_gpt_disk(&[(p1_off, p1_len, GPT_BASIC_DATA_LE)], None, false, None);
+    let fp2 = dev2.query_live_inspection().expect("inspect").fingerprint;
+    let mut backend2 =
+        MemoryVolumeResizeBackend::new(ntfs_geom_for_len(p1_len), p1_len, Arc::clone(&trace2));
+    backend2.inject_move_file_always_fail = true;
+    backend2.add_file(
+        r"small\stuck.bin",
+        r"\small\stuck.bin::$DATA",
+        0,
+        vec![FileClusterExtent {
+            vcn: 0,
+            lcn: cutoff_lcn + 5,
+            cluster_count: 1,
+        }],
+    );
+    let plan2 = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "shrink_stall_check".to_string(),
+        target_disk_number: 9,
+        expected_fingerprint: fp2,
+        operation: DiskOpKind::OnlineShrinkPartition {
+            partition_number: 1,
+            expected_starting_offset: p1_off,
+            expected_partition_length: p1_len,
+            target_partition_length: target_len,
+            max_move_clusters_budget: None,
+            allow_legacy_layout_fallback: false,
+        },
+        backup_path: Some(bak_stall.to_string_lossy().into_owned()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::OnlinePartitionResize,
+        require_virtual_disk_only: true,
+    })
+    .expect("seal");
+    let rcpt2 = execute_plan_streaming(
+        &plan2,
+        &mut dev2,
+        &mut MemoryVolumeLocker::new(Arc::clone(&trace2)),
+        &clean_resolver(0, false),
+        &mut backend2,
+        &ProgressReporter::noop(&plan2.op_id),
+    );
+    assert!(!rcpt2.ok);
+    assert_eq!(
+        rcpt2.error_code.as_deref(),
+        Some("SHRINK_BLOCKED_BY_IMMOVABLE_TAIL")
+    );
+
+    // 3. scan_tail_bitmap_bounded reports truncated=true when total_clusters exceeds bitmap coverage.
+    let mut vol = backend2
+        .open_volume_online(&dev2.query_live_inspection().expect("inspect").volumes[0])
+        .expect("open");
+    let truncated_scan =
+        scan_tail_bitmap_bounded(&mut backend2, vol.as_mut(), cutoff_lcn, u64::MAX / 2, 16)
+            .expect("scan");
+    assert!(truncated_scan.truncated, "partial scan must report truncated=true");
+}
+
+#[test]
+fn b_p1_7_user_files_with_meta_substrings_are_movable_while_root_ntfs_meta_blocked() {
+    for user_file in [
+        r"\Projects\$mft_notes.txt",
+        r"\Projects\$mft_notes.txt::$DATA",
+        r"\Docs\System Volume Information Guide.txt",
+        r"\$mft_notes.txt",
+        r"\System Volume Information Guide.txt",
+        r"\Backup\pagefile.sys",
+        r"\Backup\hiberfil.sys",
+    ] {
+        assert!(
+            !classify_tail_stream(user_file, 0).0,
+            "user file misclassified as immovable metadata: {user_file}"
+        );
+    }
+
+    for meta in [
+        r"\$Mft",
+        r"\$Mft::$DATA",
+        r"\$Extend\$UsnJrnl:$J:$DATA",
+        r"\System Volume Information\{guid}",
+        r"\pagefile.sys",
+        r"\swapfile.sys",
+        r"\hiberfil.sys",
+    ] {
+        assert!(
+            classify_tail_stream(meta, 0).0,
+            "core NTFS/system path must remain immovable: {meta}"
+        );
+    }
+
+    assert!(classify_tail_stream(r"\Projects\$mft_notes.txt", LOOKUP_FLAG_DENY_DEFRAG_SET).0);
 }

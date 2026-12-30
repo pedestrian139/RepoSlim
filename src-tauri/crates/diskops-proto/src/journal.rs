@@ -252,6 +252,11 @@ pub fn validate_shift_journal_record(rec: &ShiftJournalRecord) -> Result<(), Shi
     if rec.chunk_size_bytes > rec.shift_distance_bytes {
         return Err(ShiftJournalError::ChunkExceedsShiftDistance);
     }
+    if rec.chunk_size_bytes > MAX_SHIFT_CHUNK_BYTES {
+        return Err(ShiftJournalError::InvalidField(
+            "chunk_size_bytes 超过最大块上限 16 MiB",
+        ));
+    }
     if !rec.chunk_size_bytes.is_multiple_of(sec) {
         return Err(ShiftJournalError::Misaligned("chunk_size_bytes"));
     }
@@ -339,10 +344,14 @@ pub fn encode_shift_journal(rec: &ShiftJournalRecord) -> Result<(Vec<u8>, String
             max: MAX_SHIFT_JOURNAL_BYTES,
         });
     }
+    let json_len_u32 = u32::try_from(json_bytes.len()).map_err(|_| ShiftJournalError::TooLarge {
+        len: json_bytes.len(),
+        max: MAX_SHIFT_JOURNAL_BYTES,
+    })?;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&SHIFT_JOURNAL_MAGIC);
     out.extend_from_slice(&SHIFT_JOURNAL_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json_len_u32.to_le_bytes());
     out.extend_from_slice(&json_bytes);
     let pkg_hash = sha256_bytes(&out);
     out.extend_from_slice(&pkg_hash);
@@ -378,8 +387,14 @@ pub fn decode_and_verify_shift_journal(bytes: &[u8]) -> Result<VerifiedShiftJour
         return Err(ShiftJournalError::HashMismatch);
     }
 
-    let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-    if json_len == 0 || SHIFT_JOURNAL_HEADER_LEN.saturating_add(json_len) != body_end {
+    let json_len_u32 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let json_len = usize::try_from(json_len_u32)
+        .map_err(|_| ShiftJournalError::PayloadLengthOutOfBounds)?;
+    if json_len == 0
+        || SHIFT_JOURNAL_HEADER_LEN
+            .checked_add(json_len)
+            .is_none_or(|end| end != body_end)
+    {
         return Err(ShiftJournalError::PayloadLengthOutOfBounds);
     }
 

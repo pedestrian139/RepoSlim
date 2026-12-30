@@ -700,6 +700,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
         processed_bytes: 0,
         total_bytes: 0,
         moved_clusters: 0,
+        moved_chunks: None,
         message: String::new(),
         heartbeat_seq: 1,
         is_heartbeat_only: false,
@@ -1293,4 +1294,57 @@ fn legacy_snapshot_manifest_without_provenance_deserializes_and_blocks_truncatio
         require_virtual_disk_only: false,
     });
     assert!(dry_ok.is_ok());
+}
+
+#[test]
+fn journal_rejects_chunk_size_above_16mib_cap() {
+    use diskops_proto::{
+        decode_and_verify_shift_journal, sha256_bytes, validate_shift_journal_record,
+        ShiftJournalPhase, ShiftJournalRecord, SHIFT_JOURNAL_FORMAT_VERSION, SHIFT_JOURNAL_MAGIC,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    let oversized_chunk = 17 * MIB;
+    let rec = ShiftJournalRecord {
+        format_version: SHIFT_JOURNAL_FORMAT_VERSION,
+        created_at_unix_ms: 1,
+        updated_at_unix_ms: 1,
+        op_id: "oversized_chunk_test".to_string(),
+        target_disk_number: 2,
+        serial_number: Some("SN-1".to_string()),
+        disk_length_bytes: 256 * MIB,
+        logical_sector_size: 512,
+        partition_style: PartitionStyle::Gpt,
+        partition_number: 1,
+        old_starting_offset: MIB,
+        new_starting_offset: 33 * MIB,
+        partition_length: 64 * MIB,
+        shift_distance_bytes: 32 * MIB,
+        chunk_size_bytes: oversized_chunk,
+        phase: ShiftJournalPhase::CopyingData {
+            remaining_bytes: 64 * MIB,
+            chunks_completed: 0,
+            total_chunks: (64 * MIB).div_ceil(oversized_chunk),
+        },
+        backup_path: r"E:\bak\t.rslim-diskbak".to_string(),
+        snapshot_sha256: "a".repeat(64),
+        original_volume_guid_path: None,
+        original_drive_letter: None,
+        original_mount_points: Vec::new(),
+        was_winre_partition: false,
+        winre_disabled_by_us: false,
+    };
+
+    assert!(validate_shift_journal_record(&rec).is_err());
+
+    // Hand-frame a validly-signed container carrying chunk_size_bytes > 16 MiB and ensure decode rejects it.
+    let json = serde_json::to_vec(&rec).expect("serialize");
+    let mut framed = Vec::new();
+    framed.extend_from_slice(&SHIFT_JOURNAL_MAGIC);
+    framed.extend_from_slice(&SHIFT_JOURNAL_FORMAT_VERSION.to_le_bytes());
+    framed.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&json);
+    let digest = sha256_bytes(&framed);
+    framed.extend_from_slice(&digest);
+    assert!(decode_and_verify_shift_journal(&framed).is_err());
 }

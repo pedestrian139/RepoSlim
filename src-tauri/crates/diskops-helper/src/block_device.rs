@@ -1,6 +1,7 @@
 //! Abstract `BlockDevice`, `VolumeLocker`, and `RollbackPathResolver` traits plus an in-memory
 //! `Cursor<Vec<u8>>`-backed implementation for zero-risk isolated testing.
 
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,116 @@ use diskops_proto::{
     PartitionStyle, RollbackPathContext,
 };
 
+/// Sector-aligned heap buffer for direct physical disk I/O (cross-platform, zero Win32 FFI).
+pub struct AlignedSectorBuf {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: `AlignedSectorBuf` exclusively owns its heap allocation and never aliases it across threads.
+unsafe impl Send for AlignedSectorBuf {}
+
+impl AlignedSectorBuf {
+    pub fn new(len: usize, align: usize) -> Result<Self, String> {
+        if len == 0 || !align.is_power_of_two() {
+            return Err("非法扇区对齐缓冲区参数".to_string());
+        }
+        let layout = Layout::from_size_align(len, align)
+            .map_err(|e| format!("构造对齐内存布局失败：{e}"))?;
+        // SAFETY: layout has non-zero size and power-of-two alignment.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err("分配扇区对齐缓冲区失败（内存不足）".to_string());
+        }
+        Ok(Self { ptr, layout })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub fn alignment(&self) -> usize {
+        self.layout.align()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is valid for layout.size() initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is exclusively owned and valid for layout.size() bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedSectorBuf {
+    fn drop(&mut self) {
+        // SAFETY: ptr was allocated by alloc_zeroed with the exact same layout.
+        unsafe {
+            dealloc(self.ptr, self.layout);
+        }
+    }
+}
+
+/// Reusable grow-on-demand sector-aligned working buffer eliminating per-chunk allocation overhead.
+#[derive(Default)]
+pub struct ReusableAlignedBuf {
+    inner: Option<AlignedSectorBuf>,
+    alloc_count: u64,
+}
+
+impl ReusableAlignedBuf {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a mutable slice of at least `len` bytes aligned to `align`, reallocating only when
+    /// current capacity or alignment is insufficient.
+    pub fn acquire(&mut self, len: usize, align: usize) -> Result<&mut [u8], String> {
+        if len == 0 || !align.is_power_of_two() {
+            return Err("非法扇区对齐缓冲区参数".to_string());
+        }
+        let need_alloc = match self.inner {
+            Some(ref buf) => buf.capacity() < len || buf.alignment() < align,
+            None => true,
+        };
+        if need_alloc {
+            let new_cap = match self.inner {
+                Some(ref buf) => len.max(buf.capacity()),
+                None => len,
+            };
+            let new_align = match self.inner {
+                Some(ref buf) => align.max(buf.alignment()),
+                None => align,
+            };
+            self.inner = Some(AlignedSectorBuf::new(new_cap, new_align)?);
+            self.alloc_count = self.alloc_count.saturating_add(1);
+        }
+        let buf = self.inner.as_mut().expect("buffer allocated above");
+        Ok(&mut buf.as_mut_slice()[..len])
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner.as_ref().map_or(0, AlignedSectorBuf::capacity)
+    }
+
+    pub fn alignment(&self) -> usize {
+        self.inner.as_ref().map_or(0, AlignedSectorBuf::alignment)
+    }
+
+    pub fn alloc_count(&self) -> u64 {
+        self.alloc_count
+    }
+}
+
+/// Error returned by [`BlockDevice::copy_chunk_exact`], preserving read vs. write stage attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkCopyError {
+    Read(String),
+    Write(String),
+}
+
 /// Result of Layer 2 (WMI `Win32_EncryptableVolume`) read-only encryption check on a volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitLockerProbeStatus {
@@ -17,7 +128,8 @@ pub enum BitLockerProbeStatus {
     NotEncrypted,
     /// Volume is BitLocker-encrypted (unlocked, suspended, waiting activation, converting, or hardware FVE).
     EncryptedOrActive,
-    /// Volume is BitLocker-encrypted and currently locked (`ProtectionStatus == 2`).
+    /// Volume is BitLocker-encrypted and currently locked (reserved for explicit locked probes;
+    /// WMI `ProtectionStatus == 2` maps to `Unknown` per Microsoft documentation).
     Locked,
     /// WMI query succeeded, but volume is absent from `Win32_EncryptableVolume` (requires Layer 1 proof).
     UnlistedInWmi,
@@ -58,8 +170,8 @@ pub fn classify_wmi_volume_record(
 
     if rec.protection_status == Some(2) {
         return (
-            BitLockerProbeStatus::Locked,
-            Some("Win32_EncryptableVolume.ProtectionStatus == 2 (已锁定)".to_string()),
+            BitLockerProbeStatus::Unknown,
+            Some("Win32_EncryptableVolume.ProtectionStatus == 2 (状态未知/可能已锁定，按 Fail-Closed 拦截)".to_string()),
         );
     }
 
@@ -204,6 +316,26 @@ pub trait BlockDevice {
 
     /// Sector-aligned write at `byte_offset` of `data`.
     fn write_exact_at(&mut self, byte_offset: u64, data: &[u8]) -> Result<(), String>;
+
+    /// Copies `len` sector-aligned bytes from `src_offset` to `dst_offset`.
+    /// Default implementation reuses caller-provided `scratch`; real block backends can override
+    /// to read and write directly using an internal reusable aligned buffer without extra copy.
+    fn copy_chunk_exact(
+        &mut self,
+        src_offset: u64,
+        dst_offset: u64,
+        len: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), ChunkCopyError> {
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        let slice = &mut scratch[..len];
+        self.read_exact_at(src_offset, slice)
+            .map_err(ChunkCopyError::Read)?;
+        self.write_exact_at(dst_offset, slice)
+            .map_err(ChunkCopyError::Write)
+    }
 
     /// Flushes OS/device buffers (`FlushFileBuffers(hDisk)` on Windows).
     fn flush(&mut self) -> Result<(), String>;

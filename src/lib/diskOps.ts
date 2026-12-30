@@ -4,6 +4,7 @@ import type {
   CompensationStatus,
   DiskFingerprint,
   DiskOpPlanDraft,
+  DiskOpReceipt,
   DiskOpsProgressEvent,
   DiskOpsRiskLevel,
   DiskOpsWizardMode,
@@ -150,22 +151,50 @@ export function detectSandwichedWinRe(
   );
 }
 
+export function alignBytesDownToBoundary(bytes: number, boundaryBytes: number): number {
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  const boundary =
+    Number.isFinite(boundaryBytes) && boundaryBytes >= 512 ? Math.floor(boundaryBytes) : 512;
+  return Math.floor(bytes / boundary) * boundary;
+}
+
+export function resolveDiskUsableEndBytes(disk: DiskSmartEntry): number {
+  const layout = disk.partitionLayout;
+  const effectiveDiskLength =
+    layout?.hardwareFingerprint?.diskLengthBytes || disk.capacityBytes;
+  if (layout?.tableStyle === 'GPT') {
+    if (typeof layout.usableEndBytes === 'number' && layout.usableEndBytes > 0) {
+      return Math.min(layout.usableEndBytes, effectiveDiskLength);
+    }
+    const sec =
+      layout.logicalSectorSize && layout.logicalSectorSize >= 512
+        ? layout.logicalSectorSize
+        : 512;
+    const backupSectors = 1 + Math.ceil(16_384 / sec);
+    return Math.max(0, effectiveDiskLength - backupSectors * sec);
+  }
+  return effectiveDiskLength;
+}
+
 export function computePartitionRightGapBytes(
   disk: DiskSmartEntry,
   part: DiskPartitionEntry,
 ): number {
   const layout = disk.partitionLayout;
-  const effectiveDiskLength =
-    layout?.hardwareFingerprint?.diskLengthBytes || disk.capacityBytes;
+  const usableEnd = resolveDiskUsableEndBytes(disk);
   const partEnd = part.startingOffset + part.sizeBytes;
-  if (!layout || effectiveDiskLength <= partEnd) return 0;
-  let nextStart = effectiveDiskLength;
+  if (!layout || usableEnd <= partEnd) return 0;
+  let nextStart = usableEnd;
   for (const other of layout.partitions) {
     if (other.startingOffset > part.startingOffset && other.startingOffset < nextStart) {
       nextStart = other.startingOffset;
     }
   }
-  return Math.max(0, nextStart - partEnd);
+  const sec =
+    layout.logicalSectorSize && layout.logicalSectorSize >= 512
+      ? layout.logicalSectorSize
+      : 512;
+  return alignBytesDownToBoundary(Math.max(0, nextStart - partEnd), sec);
 }
 
 export function toPartitionLocator(part: DiskPartitionEntry): PartitionLocator {
@@ -206,10 +235,12 @@ export function buildDiskOpPlanDraft(
     case 'shrink_right': {
       const p = input.targetPart;
       if (!p) return { draft: null, error: '请选择要在线右缩的分区' };
-      if (!Number.isFinite(input.deltaBytes) || input.deltaBytes < MIN_SHIFT_TRANSFER_BYTES) {
+      const clusterAlign = Math.max(4096, input.disk.partitionLayout?.logicalSectorSize ?? 512);
+      const alignedDelta = alignBytesDownToBoundary(input.deltaBytes, clusterAlign);
+      if (!Number.isFinite(input.deltaBytes) || alignedDelta < MIN_SHIFT_TRANSFER_BYTES) {
         return { draft: null, error: '收缩容量必须至少为 1 MiB' };
       }
-      const targetLen = p.sizeBytes - Math.floor(input.deltaBytes);
+      const targetLen = p.sizeBytes - alignedDelta;
       if (targetLen <= 0) {
         return { draft: null, error: '收缩容量必须严格小于当前分区容量' };
       }
@@ -237,15 +268,22 @@ export function buildDiskOpPlanDraft(
     case 'grow_right': {
       const p = input.targetPart;
       if (!p) return { draft: null, error: '请选择要在线右扩的分区' };
-      if (!Number.isFinite(input.deltaBytes) || input.deltaBytes < MIN_SHIFT_TRANSFER_BYTES) {
+      const sectorAlign = input.disk.partitionLayout?.logicalSectorSize || 512;
+      const alignedDelta = alignBytesDownToBoundary(input.deltaBytes, sectorAlign);
+      if (!Number.isFinite(input.deltaBytes) || alignedDelta < MIN_SHIFT_TRANSFER_BYTES) {
         return { draft: null, error: '扩容容量必须至少为 1 MiB' };
       }
-      const targetLen = p.sizeBytes + Math.floor(input.deltaBytes);
+      const targetLen = p.sizeBytes + alignedDelta;
       const maxEnd = p.startingOffset + targetLen;
-      const effectiveDiskLength =
-        input.fingerprint.diskLengthBytes || input.disk.capacityBytes;
-      if (maxEnd > effectiveDiskLength) {
-        return { draft: null, error: '扩容后分区末尾超出目标磁盘容量' };
+      const usableEnd = resolveDiskUsableEndBytes(input.disk);
+      if (maxEnd > usableEnd) {
+        return {
+          draft: null,
+          error:
+            input.disk.partitionLayout?.tableStyle === 'GPT'
+              ? '扩容后分区末尾超出 GPT 可用空间上限（已扣除末尾备份 GPT 分区表保留区）'
+              : '扩容后分区末尾超出目标磁盘容量',
+        };
       }
       return {
         draft: {
@@ -280,8 +318,9 @@ export function buildDiskOpPlanDraft(
       if (left.startingOffset >= right.startingOffset) {
         return { draft: null, error: '左侧分区必须位于右侧分区之前' };
       }
-      const transferBytes = Math.floor(input.deltaBytes);
-      if (!Number.isFinite(transferBytes) || transferBytes < MIN_SHIFT_TRANSFER_BYTES) {
+      const clusterAlign = Math.max(4096, input.disk.partitionLayout?.logicalSectorSize ?? 512);
+      const transferBytes = alignBytesDownToBoundary(input.deltaBytes, clusterAlign);
+      if (!Number.isFinite(input.deltaBytes) || transferBytes < MIN_SHIFT_TRANSFER_BYTES) {
         return { draft: null, error: '转移容量必须至少为 1 MiB' };
       }
       if (transferBytes >= right.sizeBytes) {
@@ -481,4 +520,103 @@ export function formatShiftPhaseLabel(phase: string | null): string {
     default:
       return phase || '未知阶段';
   }
+}
+
+const SHIFT_PROGRESS_STAGES = new Set([
+  'copying_data',
+  'patching_vbr',
+  'updating_partition_table',
+  'restoring_mount_points',
+  'shifting_right',
+  'shifting_winre',
+]);
+
+const SHRINK_PROGRESS_STAGES = new Set([
+  'evacuating_tail',
+  'committing_shrink',
+  'shrinking_right',
+]);
+
+/** Formats the work-unit counter without confusing shift chunks with NTFS clusters. */
+export function formatProgressWorkCounter(progress: DiskOpsProgressEvent): string {
+  if (typeof progress.movedChunks === 'number' || SHIFT_PROGRESS_STAGES.has(progress.stage)) {
+    const chunks = progress.movedChunks ?? progress.movedClusters;
+    return `已搬移数据块 ${chunks.toLocaleString('zh-CN')} 块`;
+  }
+  if (SHRINK_PROGRESS_STAGES.has(progress.stage)) {
+    return `已迁移 NTFS 簇 ${progress.movedClusters.toLocaleString('zh-CN')}`;
+  }
+  if (
+    (progress.stage === 'writing_partition_table' || progress.stage === 'verifying_sectors') &&
+    progress.movedClusters > 0
+  ) {
+    return `已处理区段 ${progress.movedClusters.toLocaleString('zh-CN')}`;
+  }
+  return '';
+}
+
+export type ReceiptOutcomeKind =
+  | 'success'
+  | 'success_with_warning'
+  | 'blocked_zero_write'
+  | 'failed_after_write';
+
+const ZERO_WRITE_FAILURE_STAGES = new Set([
+  'dispatch',
+  'preflight',
+  'topology',
+  'bitlocker',
+  'rollback_policy',
+  'geometry',
+  'open_volume',
+  'probe_lock',
+  'lock_volume',
+  'locking_volumes',
+  'verify_layout',
+  'snapshot',
+  'creating_snapshot',
+  'journal',
+  'winre',
+  'resume',
+]);
+
+/** Classifies a terminal receipt accurately so post-write failures are never labeled "safely blocked". */
+export function classifyDiskOpReceiptOutcome(receipt: DiskOpReceipt): {
+  kind: ReceiptOutcomeKind;
+  title: string;
+  guidance: string | null;
+} {
+  if (receipt.ok) {
+    if (receipt.shiftResult?.winreStatus === 'disabled_shifted_reenable_failed') {
+      return {
+        kind: 'success_with_warning',
+        title: '执行已完成（WinRE 重启用失败，请按警告处理）',
+        guidance: '分区调整已全部完成且未执行回滚；请在管理员终端手动执行 reagentc /enable 并核查恢复环境状态。',
+      };
+    }
+    return {
+      kind: 'success',
+      title: '执行成功（终态回执）',
+      guidance: null,
+    };
+  }
+
+  const hasShiftWrite = Boolean(receipt.shiftResult && receipt.shiftResult.bytesMoved > 0);
+  const hasResizeComp = Boolean(
+    receipt.resizeResult && receipt.resizeResult.compensation !== 'none',
+  );
+  if (ZERO_WRITE_FAILURE_STAGES.has(receipt.stage) && !hasShiftWrite && !hasResizeComp) {
+    return {
+      kind: 'blocked_zero_write',
+      title: '已安全拦截（磁盘未发生任何写入）',
+      guidance: '本次操作在写盘前已被安全护栏拦截，目标磁盘未发生任何写入。',
+    };
+  }
+
+  return {
+    kind: 'failed_after_write',
+    title: '写入阶段中途终止或待核验（请勿盲目重复写盘）',
+    guidance:
+      '操作在写入阶段中途终止或处于回读待核验状态，请勿盲目重复写盘；请先刷新硬盘拓扑核对状态，或前往「断点续传与救盘」使用已落盘快照/日志处理。',
+  };
 }

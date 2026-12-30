@@ -910,6 +910,7 @@ mod tests {
                 gpt_partition_id: None,
             }],
             has_ldm_partition: false,
+            gpt_usable_end_bytes: None,
         };
         let mut free_map = BTreeMap::new();
         free_map.insert(part_start, 20 * GIB);
@@ -934,6 +935,7 @@ mod tests {
                 has_spanned_volume: false,
                 disk_attributes: DiskAttributesInfo::default(),
                 hardware_fingerprint: None,
+                usable_end_bytes: None,
             },
             raw_layout: Some(raw),
             partition_free_bytes: free_map,

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  alignBytesDownToBoundary,
   buildDiskOpPlanDraft,
+  classifyDiskOpReceiptOutcome,
   computePartitionRightGapBytes,
   detectSandwichedWinRe,
+  formatProgressWorkCounter,
   isDiskOpsGateBusyError,
   isDiskOpsUnsupportedPlatformError,
   reduceDiskOpsProgress,
@@ -280,7 +283,144 @@ describe('diskOps pure helpers', () => {
       expect(res.draft?.expectedFingerprint.diskLengthBytes).toBe(DISK_4GIB);
     }
 
-    // Right gap calculation must use authoritative fingerprint diskLengthBytes (16,896 bytes reserved by backup GPT).
-    expect(computePartitionRightGapBytes(disk, fPart)).toBe(16_896);
+    // Right gap calculation must deduct the 33-sector (16,896B) backup GPT reserve, leaving 0 gap at LastUsableLba.
+    expect(computePartitionRightGapBytes(disk, fPart)).toBe(0);
+
+    // Growing past LastUsableLba into backup GPT reserve must be rejected cleanly.
+    const overGrow = buildDiskOpPlanDraft({
+      mode: 'grow_right',
+      disk,
+      fingerprint: fp,
+      targetPart: fPart,
+      deltaBytes: MIB,
+      backupPath: 'D:\\bak\\vhdx3.rslim-diskbak',
+      requireVirtualDiskOnly: true,
+    });
+    expect(overGrow.draft).toBeNull();
+    expect(overGrow.error).toContain('GPT');
+  });
+
+  it('aligns grow delta to sector boundary and deducts 33-sector backup GPT reserve', () => {
+    const DISK_256MIB = 256 * MIB;
+    const BACKUP_GPT = 33 * 512; // 16,896 bytes
+    const USABLE_END = DISK_256MIB - BACKUP_GPT;
+    const pStart = MIB;
+    const pLen = 128 * MIB;
+    const p1 = makePart(1, pStart, pLen, 'Basic Data', 'F:', null);
+    const fp: DiskFingerprint = {
+      serialNumber: 'VHDX-GPT-ALIGN',
+      diskLengthBytes: DISK_256MIB,
+      partitionStyle: 'GPT',
+      diskId: 'aabbccdd-1122-3344-5566-778899aabbcc',
+      rawLayoutSha256: 'd'.repeat(64),
+    };
+    const disk = makeDisk([p1]);
+    disk.capacityBytes = DISK_256MIB;
+    disk.partitionLayout = {
+      ...disk.partitionLayout!,
+      tableStyle: 'GPT',
+      logicalSectorSize: 512,
+      usableEndBytes: USABLE_END,
+      hardwareFingerprint: fp,
+    };
+
+    expect(computePartitionRightGapBytes(disk, p1)).toBe(USABLE_END - (pStart + pLen));
+    expect(alignBytesDownToBoundary(MIB + 333, 512)).toBe(MIB);
+
+    const grow = buildDiskOpPlanDraft({
+      mode: 'grow_right',
+      disk,
+      fingerprint: fp,
+      targetPart: p1,
+      deltaBytes: MIB + 333,
+      backupPath: 'E:\\bak\\g.rslim-diskbak',
+      requireVirtualDiskOnly: true,
+    });
+    expect(grow.error).toBeNull();
+    expect(grow.draft?.operation).toEqual({
+      online_grow_partition: {
+        partitionNumber: 1,
+        expectedStartingOffset: pStart,
+        expectedPartitionLength: pLen,
+        targetPartitionLength: pLen + MIB,
+      },
+    });
+  });
+
+  it('distinguishes shift chunks from shrink clusters and layers receipt failure messages', () => {
+    const baseEvt: DiskOpsProgressEvent = {
+      requestId: 'req-1',
+      opId: 'op-1',
+      stage: 'copying_data',
+      percent: 40,
+      processedBytes: 1024,
+      totalBytes: 2048,
+      movedClusters: 4,
+      movedChunks: 4,
+      message: 'moving',
+      heartbeatSeq: 2,
+      isHeartbeatOnly: false,
+      emittedAtMs: 1,
+    };
+    expect(formatProgressWorkCounter(baseEvt)).toContain('已搬移数据块');
+    expect(
+      formatProgressWorkCounter({ ...baseEvt, stage: 'evacuating_tail', movedChunks: undefined }),
+    ).toContain('已迁移 NTFS 簇');
+
+    const zeroWrite = classifyDiskOpReceiptOutcome({
+      planVersion: 1,
+      opId: 'op-1',
+      planSha256: 'a'.repeat(64),
+      ok: false,
+      stage: 'bitlocker',
+      errorCode: 'BITLOCKER_ACTIVE_BLOCKED',
+      message: 'blocked',
+      bitlockerStatus: 'encrypted_or_unlocked',
+    });
+    expect(zeroWrite.kind).toBe('blocked_zero_write');
+    expect(zeroWrite.title).toContain('未发生任何写入');
+
+    const midWrite = classifyDiskOpReceiptOutcome({
+      planVersion: 1,
+      opId: 'op-1',
+      planSha256: 'a'.repeat(64),
+      ok: false,
+      stage: 'copying_data',
+      errorCode: 'DISK_WRITE_FAILED',
+      message: 'write failed',
+      bitlockerStatus: 'not_encrypted',
+    });
+    expect(midWrite.kind).toBe('failed_after_write');
+    expect(midWrite.title).toContain('请勿盲目重复写盘');
+
+    const winreWarn = classifyDiskOpReceiptOutcome({
+      planVersion: 1,
+      opId: 'op-1',
+      planSha256: 'a'.repeat(64),
+      ok: true,
+      stage: 'completed',
+      errorCode: null,
+      message: 'done with winre warn',
+      bitlockerStatus: 'not_encrypted',
+      shiftResult: {
+        partitionNumber: 3,
+        oldStartingOffset: 1024,
+        newStartingOffset: 2048,
+        partitionLength: 4096,
+        shiftDistanceBytes: 1024,
+        chunkSizeBytes: 1024,
+        chunksMoved: 4,
+        totalChunks: 4,
+        bytesMoved: 4096,
+        primaryVbrPatched: true,
+        backupVbrPatched: true,
+        mountPointRestored: true,
+        restoredDriveLetter: 'D:\\',
+        winreStatus: 'disabled_shifted_reenable_failed',
+        journalPath: 'E:\\j.rslim-shiftjournal',
+        finalPhase: 'completed',
+      },
+    });
+    expect(winreWarn.kind).toBe('success_with_warning');
   });
 });
