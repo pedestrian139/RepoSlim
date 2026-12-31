@@ -879,6 +879,8 @@ mod tests {
             is_ldm_dynamic: false,
             mbr_type: Some(0x07),
             mbr_boot_indicator: true,
+            gpt_type_guid: None,
+            gpt_attributes: 0,
         };
         let vol = MountedVolumeInfo {
             drive_letter: "C:".to_string(),
@@ -908,8 +910,10 @@ mod tests {
                 mbr_boot_indicator: true,
                 gpt_type_guid: None,
                 gpt_partition_id: None,
+                gpt_attributes: 0,
             }],
             has_ldm_partition: false,
+            gpt_usable_start_bytes: None,
             gpt_usable_end_bytes: None,
         };
         let mut free_map = BTreeMap::new();
@@ -935,6 +939,7 @@ mod tests {
                 has_spanned_volume: false,
                 disk_attributes: DiskAttributesInfo::default(),
                 hardware_fingerprint: None,
+                usable_start_bytes: None,
                 usable_end_bytes: None,
             },
             raw_layout: Some(raw),
@@ -983,6 +988,7 @@ mod tests {
                 mbr_boot_indicator: i == 0,
                 gpt_type_guid: None,
                 gpt_partition_id: None,
+                gpt_attributes: 0,
             })
             .collect();
         let r = evaluate_mbr2gpt_compliance(&four_prim);
@@ -1007,6 +1013,7 @@ mod tests {
                 mbr_boot_indicator: false,
                 gpt_type_guid: None,
                 gpt_partition_id: None,
+                gpt_attributes: 0,
             });
         let r = evaluate_mbr2gpt_compliance(&ext);
         assert_eq!(r.overall_status, Mbr2GptOverallStatus::Blocked);

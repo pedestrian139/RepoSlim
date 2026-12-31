@@ -230,6 +230,106 @@ pub fn detect_hybrid_mbr_kind(lba0: &[u8], lba1: Option<&[u8]>) -> HybridMbrKind
     }
 }
 
+/// Verifies from raw sectors that a 0-partition, 0-volume disk holds a clean, empty GPT or MBR
+/// partition table with zero BitLocker signatures and zero leftover partition entries.
+fn verify_clean_empty_partition_table<D: BlockDevice>(
+    device: &mut D,
+    live: &LiveDiskInspection,
+    hybrid_kind: HybridMbrKind,
+    lba0: &[u8],
+    lba1: Option<&[u8]>,
+) -> bool {
+    if !live.partitions.is_empty()
+        || !live.partition_offsets.is_empty()
+        || !live.volumes.is_empty()
+        || live.is_ldm_dynamic
+        || hybrid_kind != HybridMbrKind::None
+    {
+        return false;
+    }
+    if boot_sector_has_any_bitlocker_signature(lba0).is_some()
+        || lba1.is_some_and(|b| boot_sector_has_any_bitlocker_signature(b).is_some())
+    {
+        return false;
+    }
+    if lba0.len() < 512 || lba0[510..512] != [0x55, 0xAA] {
+        return false;
+    }
+    match live.fingerprint.partition_style {
+        PartitionStyle::Gpt => {
+            let mut ee_count = 0usize;
+            for slot in 0..4usize {
+                let entry = &lba0[446 + slot * 16..446 + (slot + 1) * 16];
+                if entry[4] == 0xEE {
+                    ee_count += 1;
+                } else if entry.iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            if ee_count != 1 {
+                return false;
+            }
+            let Some(hdr) = lba1 else {
+                return false;
+            };
+            if !is_valid_efi_part_header(hdr) {
+                return false;
+            }
+            let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+            let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
+            let entry_sz = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_le_bytes(hdr[88..92].try_into().unwrap());
+            if entry_sz < 128 || !(1..=1024).contains(&num_entries) || entries_lba < 2 {
+                return false;
+            }
+            let sec = u64::from(live.logical_sector_size);
+            if sec == 0 {
+                return false;
+            }
+            let Some(arr_len) = num_entries.checked_mul(entry_sz) else {
+                return false;
+            };
+            let arr_len_u64 = arr_len as u64;
+            let rem = arr_len_u64 % sec;
+            let Some(aligned_len_u64) = arr_len_u64.checked_add(if rem == 0 { 0 } else { sec - rem })
+            else {
+                return false;
+            };
+            let Some(entries_off) = entries_lba.checked_mul(sec) else {
+                return false;
+            };
+            let Some(entries_end) = entries_off.checked_add(aligned_len_u64) else {
+                return false;
+            };
+            if entries_end > live.fingerprint.disk_length_bytes {
+                return false;
+            }
+            let Ok(aligned_len) = usize::try_from(aligned_len_u64) else {
+                return false;
+            };
+            let mut arr_buf = vec![0u8; aligned_len];
+            if device.read_exact_at(entries_off, &mut arr_buf).is_err() {
+                return false;
+            }
+            let arr = &arr_buf[..arr_len];
+            if crc32_ieee(arr) != expected_crc {
+                return false;
+            }
+            for i in 0..num_entries {
+                let e = &arr[i * entry_sz..(i + 1) * entry_sz];
+                if e[0..16].iter().any(|&b| b != 0) || e[32..48].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            true
+        }
+        PartitionStyle::Mbr => {
+            lba0[446..510].iter().all(|&b| b == 0) && !lba1.is_some_and(is_valid_efi_part_header)
+        }
+        PartitionStyle::Raw | PartitionStyle::Unknown => false,
+    }
+}
+
 /// Detects standard Hybrid MBR or GPT/MBR pseudo-Hybrid split-brain directly from raw sectors.
 pub fn detect_hybrid_mbr(lba0: &[u8], lba1: Option<&[u8]>) -> bool {
     detect_hybrid_mbr_kind(lba0, lba1) != HybridMbrKind::None
@@ -990,6 +1090,16 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
             "目标盘当前枚举到 0 个已挂载卷（分区表损坏救盘态），已改用第一层实盘首扇区 BitLocker/To-Go 双特征核验（共核查 {} 个原始分区偏移）",
             layer1_checked_offsets.len()
         ));
+    } else if !live.wmi_available
+        && verify_clean_empty_partition_table(device, &live, hybrid_kind, &lba0, lba1.as_deref())
+    {
+        // Verified clean empty GPT/MBR disk (0 partitions, 0 volumes, no BitLocker signatures or
+        // leftover entries): do not falsely fail-closed when WMI is disabled on minimal Windows.
+        zero_volume_layer1_fallback_used = true;
+        layer2_unknown = false;
+        warnings.push(
+            "目标盘为已核验的干净空 GPT/MBR 磁盘（0 分区、0 挂载卷，LBA 0/LBA 1 无 -FVE-FS- 或残余分区）；尽管 WMI 不可用，仍判定为 NotEncrypted".to_string(),
+        );
     } else {
         layer2_unknown = !live.wmi_available;
         for vol in &live.volumes {

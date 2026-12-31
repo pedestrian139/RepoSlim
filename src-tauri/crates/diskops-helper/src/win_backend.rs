@@ -76,8 +76,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use diskops_proto::{
-    crc32_ieee, is_valid_diskops_pipe_name, is_valid_session_nonce, run_helper_streaming,
-    sanitize_sector_size, sha256_hex, BitLockerVolumeDiag, DiskFingerprint, DiskOpPlan,
+    crc32_ieee, is_valid_diskops_pipe_name, is_valid_session_nonce, normalize_disk_serial,
+    run_helper_streaming, sanitize_sector_size, BitLockerVolumeDiag, DiskFingerprint, DiskOpPlan,
     DiskOpReceipt, HelperBitLockerStatus, PartitionStyle, ProgressReporter, RollbackPathContext,
     IPC_HANDSHAKE_TIMEOUT_MS, PLAN_VERSION,
 };
@@ -1007,12 +1007,7 @@ fn read_ascii_at(buf: &[u8], offset: u32) -> Option<String> {
     }
     let slice = &buf[off..];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    normalize_disk_serial(Some(String::from_utf8_lossy(&slice[..end]).as_ref()))
 }
 
 fn query_storage_device_info(handle: HANDLE) -> (Option<String>, bool, bool) {
@@ -1719,7 +1714,6 @@ impl BlockDevice for WinBlockDevice {
         let (is_read_only, is_offline) = query_disk_attributes_readonly(self.handle.raw());
 
         let raw_layout = query_raw_drive_layout(self.handle.raw())?;
-        let raw_layout_sha256 = sha256_hex(&raw_layout);
         let summary = parse_layout_summary(&raw_layout)?;
         let partition_style = summary.partition_style;
         let disk_id = summary.disk_id;
@@ -1728,6 +1722,7 @@ impl BlockDevice for WinBlockDevice {
         let is_ldm_dynamic = summary.is_ldm_dynamic;
         let has_active_boot = summary.has_active_boot;
 
+        let mut gpt_first_usable_lba: Option<u64> = None;
         let mut gpt_last_usable_lba: Option<u64> = None;
         if partition_style == PartitionStyle::Gpt && length >= u64::from(logical_sec).saturating_mul(2) {
             let mut lba1 = vec![0u8; logical_sec as usize];
@@ -1741,6 +1736,8 @@ impl BlockDevice for WinBlockDevice {
                     let mut crc_buf = lba1[..hdr_sz].to_vec();
                     crc_buf[16..20].fill(0);
                     if crc32_ieee(&crc_buf) == stored_crc {
+                        gpt_first_usable_lba =
+                            Some(u64::from_le_bytes(lba1[40..48].try_into().unwrap()));
                         gpt_last_usable_lba =
                             Some(u64::from_le_bytes(lba1[48..56].try_into().unwrap()));
                     }
@@ -1764,13 +1761,13 @@ impl BlockDevice for WinBlockDevice {
             || has_active_boot;
 
         Ok(LiveDiskInspection {
-            fingerprint: DiskFingerprint {
-                serial_number,
-                disk_length_bytes: length,
+            fingerprint: DiskFingerprint::from_raw_layout(
+                serial_number.as_deref(),
+                length,
                 partition_style,
                 disk_id,
-                raw_layout_sha256,
-            },
+                &raw_layout,
+            ),
             logical_sector_size: logical_sec,
             physical_sector_size: physical_sec,
             is_virtual_disk,
@@ -1786,6 +1783,7 @@ impl BlockDevice for WinBlockDevice {
             wmi_total_volumes: wmi_snap.wmi_total_volumes,
             partition_offsets,
             partitions,
+            gpt_first_usable_lba,
             gpt_last_usable_lba,
             volumes,
         })

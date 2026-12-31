@@ -1535,3 +1535,204 @@ fn p1_08_auto_snapshot_aborts_on_corrupt_gpt_or_ebr_while_manual_rescue_succeeds
         "read-only rescue snapshot must still capture damaged MBR EBR best-effort"
     );
 }
+
+fn build_empty_gpt_memory_disk(
+    sector_size: u32,
+    total_sectors: usize,
+    mut config: MemoryDiskConfig,
+) -> MemoryBlockDevice {
+    config.logical_sector_size = sector_size;
+    let sec = sector_size as usize;
+    let disk_bytes = total_sectors * sec;
+    let mut dev = MemoryBlockDevice::new(disk_bytes, config).expect("create empty gpt disk");
+
+    // 1. Protective MBR at LBA 0 (single 0xEE entry, slots 1..4 zeroed).
+    {
+        let raw = dev.raw_bytes_mut();
+        raw[446 + 4] = 0xEE;
+        raw[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        raw[446 + 12..446 + 16].copy_from_slice(&((total_sectors - 1) as u32).to_le_bytes());
+        raw[510] = 0x55;
+        raw[511] = 0xAA;
+    }
+
+    // 2. All-zero 128-entry GPT partition array with valid CRC-32.
+    let entry_array_bytes = 128 * 128;
+    let entry_array_sectors = entry_array_bytes / sec;
+    let entries = vec![0u8; entry_array_bytes];
+    let entries_crc = crc32_ieee(&entries);
+
+    let first_lba: u64 = 64;
+    let last_lba: u64 = (total_sectors as u64) - (entry_array_sectors as u64) - 10;
+    let primary_entries_lba: u64 = 2;
+    let backup_hdr_lba: u64 = (total_sectors - 1) as u64;
+    let backup_entries_lba: u64 = backup_hdr_lba - (entry_array_sectors as u64);
+
+    let make_gpt_header = |my_lba: u64, alt_lba: u64, part_entries_lba: u64| -> Vec<u8> {
+        let mut h = vec![0u8; sec];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&first_lba.to_le_bytes());
+        h[48..56].copy_from_slice(&last_lba.to_le_bytes());
+        h[56..72].copy_from_slice(&[
+            0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x00,
+        ]);
+        h[72..80].copy_from_slice(&part_entries_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hdr_crc = crc32_ieee(&h[..92]);
+        h[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+        h
+    };
+
+    let pri_hdr = make_gpt_header(1, backup_hdr_lba, primary_entries_lba);
+    let bak_hdr = make_gpt_header(backup_hdr_lba, 1, backup_entries_lba);
+    {
+        let raw = dev.raw_bytes_mut();
+        raw[sec..sec * 2].copy_from_slice(&pri_hdr);
+        let pe_off = (primary_entries_lba as usize) * sec;
+        raw[pe_off..pe_off + entries.len()].copy_from_slice(&entries);
+        let be_off = (backup_entries_lba as usize) * sec;
+        raw[be_off..be_off + entries.len()].copy_from_slice(&entries);
+        let bh_off = (backup_hdr_lba as usize) * sec;
+        raw[bh_off..bh_off + sec].copy_from_slice(&bak_hdr);
+    }
+
+    dev
+}
+
+fn build_empty_mbr_memory_disk(total_sectors: usize, mut config: MemoryDiskConfig) -> MemoryBlockDevice {
+    config.logical_sector_size = 512;
+    let mut dev = MemoryBlockDevice::new(total_sectors * 512, config).expect("create empty mbr disk");
+    let raw = dev.raw_bytes_mut();
+    raw[440..444].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    raw[510] = 0x55;
+    raw[511] = 0xAA;
+    dev
+}
+
+#[test]
+fn clean_empty_gpt_and_mbr_disks_allow_not_encrypted_when_wmi_unavailable_while_dirty_or_raw_fail_closed() {
+    let mut locker = MemoryVolumeLocker::new(Arc::new(Mutex::new(Vec::new())));
+    let resolver = cross_disk_resolver();
+    let wmi_off = || MemoryDiskConfig {
+        wmi_available: false,
+        wmi_query_hr: Some("0x80041003".to_string()),
+        wmi_error: Some("WMI disabled on minimal OS".to_string()),
+        volumes: Vec::new(),
+        ..Default::default()
+    };
+
+    // 1. Clean 0-partition 0-volume GPT disk + wmi_available = false -> NotEncrypted + warning.
+    let mut empty_gpt = build_empty_gpt_memory_disk(512, 256, wmi_off());
+    let gpt_live = empty_gpt.compute_live_inspection();
+    assert!(gpt_live.partitions.is_empty());
+    assert!(gpt_live.volumes.is_empty());
+    assert_eq!(gpt_live.gpt_first_usable_lba, Some(64));
+    let gpt_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "empty_gpt_wmi_off".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: gpt_live.fingerprint,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let gpt_rcpt = execute_plan(&gpt_plan, &mut empty_gpt, &mut locker, &resolver);
+    assert!(gpt_rcpt.ok, "clean empty GPT must pass: {}", gpt_rcpt.message);
+    assert_eq!(gpt_rcpt.bitlocker_status, HelperBitLockerStatus::NotEncrypted);
+    assert!(!gpt_rcpt.warnings.is_empty());
+    assert!(gpt_rcpt
+        .diagnostics
+        .expect("diagnostics")
+        .bitlocker
+        .zero_volume_layer1_fallback_used);
+
+    // 2. Clean 0-partition 0-volume MBR disk + wmi_available = false -> NotEncrypted + warning.
+    let mut empty_mbr = build_empty_mbr_memory_disk(256, wmi_off());
+    let mbr_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "empty_mbr_wmi_off".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: empty_mbr.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let mbr_rcpt = execute_plan(&mbr_plan, &mut empty_mbr, &mut locker, &resolver);
+    assert!(mbr_rcpt.ok, "clean empty MBR must pass: {}", mbr_rcpt.message);
+    assert_eq!(mbr_rcpt.bitlocker_status, HelperBitLockerStatus::NotEncrypted);
+    assert!(!mbr_rcpt.warnings.is_empty());
+
+    // 3. Corrupted / RAW 0-volume disk + wmi_available = false -> MUST still fail-closed.
+    let mut raw_disk = MemoryBlockDevice::new(256 * 512, wmi_off()).expect("raw disk");
+    raw_disk.raw_bytes_mut()[0..8].copy_from_slice(b"\xEB\x52\x90NTFS ");
+    let raw_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "raw_unknown_wmi_off".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_disk.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let raw_rcpt = execute_plan(&raw_plan, &mut raw_disk, &mut locker, &resolver);
+    assert!(!raw_rcpt.ok);
+    assert_eq!(
+        raw_rcpt.error_code.as_deref(),
+        Some("BITLOCKER_UNKNOWN_FAIL_CLOSED")
+    );
+
+    // 4. 0-partition MBR with `-FVE-FS-` signature in LBA 0 + wmi_available = false -> MUST fail-closed.
+    let mut fve_mbr = build_empty_mbr_memory_disk(256, wmi_off());
+    fve_mbr.raw_bytes_mut()[3..11].copy_from_slice(b"-FVE-FS-");
+    let fve_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "fve_mbr_wmi_off".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: fve_mbr.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let fve_rcpt = execute_plan(&fve_plan, &mut fve_mbr, &mut locker, &resolver);
+    assert!(!fve_rcpt.ok);
+    assert_eq!(
+        fve_rcpt.error_code.as_deref(),
+        Some("BITLOCKER_UNKNOWN_FAIL_CLOSED")
+    );
+
+    // 5. Empty GPT with corrupted partition array CRC + wmi_available = false -> MUST fail-closed.
+    let mut bad_gpt = build_empty_gpt_memory_disk(512, 256, wmi_off());
+    bad_gpt.raw_bytes_mut()[2 * 512] ^= 0xFF;
+    let bad_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "bad_crc_gpt_wmi_off".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: bad_gpt.compute_live_inspection().fingerprint,
+        operation: DiskOpKind::VerifyPlanDryRun,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .unwrap();
+    let bad_rcpt = execute_plan(&bad_plan, &mut bad_gpt, &mut locker, &resolver);
+    assert!(!bad_rcpt.ok);
+    assert_eq!(
+        bad_rcpt.error_code.as_deref(),
+        Some("BITLOCKER_UNKNOWN_FAIL_CLOSED")
+    );
+}

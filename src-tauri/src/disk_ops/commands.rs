@@ -1166,16 +1166,66 @@ pub fn apply_elevated_dry_run_receipt(
     report.can_proceed = report.blockers.is_empty();
 }
 
+/// Appends hard-blocker and strong-warning preflight issues produced by auditing `migrator`
+/// journal/ledger state against the target disk's drive letters.
+pub fn apply_migrator_audit_to_preflight_issues(
+    audit: &crate::disk_ops::DiskOpsMigrationAudit,
+    blockers: &mut Vec<DiskOpsPreflightIssue>,
+    warnings: &mut Vec<DiskOpsPreflightIssue>,
+) {
+    if audit.has_incomplete_journal {
+        let detail = audit.incomplete_journal_detail.clone().unwrap_or_else(|| {
+            "检测到未完成的应用搬家事务，必须先完成搬家崩溃恢复后再执行写盘操作".to_string()
+        });
+        blockers.push(DiskOpsPreflightIssue {
+            code: "MIGRATION_JOURNAL_INCOMPLETE".to_string(),
+            title: "存在未完成的软件搬家事务（硬阻断）".to_string(),
+            detail,
+            blocking: true,
+        });
+    }
+    if !audit.affected_migrations.is_empty() {
+        let apps: Vec<&str> = audit
+            .affected_migrations
+            .iter()
+            .map(|item| item.record.app_name.as_str())
+            .collect();
+        let summaries: Vec<&str> = audit
+            .affected_migrations
+            .iter()
+            .map(|item| item.impact_summary.as_str())
+            .collect();
+        warnings.push(DiskOpsPreflightIssue {
+            code: "MIGRATION_JUNCTION_DEPENDENCIES".to_string(),
+            title: format!(
+                "检测到 {} 个已搬家软件依赖目标盘符（强提醒）",
+                audit.affected_migrations.len()
+            ),
+            detail: format!("受影响软件：{}。{}", apps.join("、"), summaries.join("；")),
+            blocking: false,
+        });
+    }
+    if let Some(ref msg) = audit.ledger_read_warning {
+        warnings.push(DiskOpsPreflightIssue {
+            code: "MIGRATION_LEDGER_UNREADABLE".to_string(),
+            title: "无法完整读取搬家账本 migrations.json".to_string(),
+            detail: msg.clone(),
+            blocking: false,
+        });
+    }
+}
+
 /// Seals a draft plan, runs read-only local preflight (and optional elevated `VerifyPlanDryRun`),
 /// and returns risk level, BitLocker/WinRE status, blockers, and `plan_sha256`.
 #[tauri::command]
 pub async fn diskops_preflight_plan(
     request: DiskOpsPreflightRequest,
+    app: tauri::AppHandle,
     gate: tauri::State<'_, DiskTaskGate>,
 ) -> Result<DiskOpsPreflightReport, String> {
     #[cfg(not(windows))]
     {
-        let _ = (request, gate);
+        let _ = (request, app, gate);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 底层写盘预检"
         ))
@@ -1183,6 +1233,7 @@ pub async fn diskops_preflight_plan(
     #[cfg(windows)]
     {
         let sealed = DiskOpPlan::seal(request.draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))?;
+        let app_data_dir = app.path().app_data_dir().ok();
         let lease = acquire_diskops_lease(
             gate.inner(),
             sealed.target_disk_number,
@@ -1207,6 +1258,36 @@ pub async fn diskops_preflight_plan(
                 helper_res.as_deref().map_err(String::as_str),
                 shrink_report.as_ref(),
             );
+
+            if let Some(dir) = app_data_dir.as_deref() {
+                let mut drive_letters = std::collections::BTreeSet::new();
+                if let Some(ref snap) = live {
+                    for vol in &snap.layout.volumes {
+                        if vol.has_drive_letter && !vol.drive_letter.trim().is_empty() {
+                            drive_letters.insert(vol.drive_letter.clone());
+                        }
+                    }
+                    for part in &snap.layout.partitions {
+                        if let Some(ref drv) = part.drive_letter {
+                            if !drv.trim().is_empty() {
+                                drive_letters.insert(drv.clone());
+                            }
+                        }
+                    }
+                }
+                let letters_vec: Vec<String> = drive_letters.into_iter().collect();
+                let audit = crate::disk_ops::audit_migrator_state_for_drives(
+                    dir,
+                    &letters_vec,
+                    Some(sealed.target_disk_number),
+                );
+                apply_migrator_audit_to_preflight_issues(
+                    &audit,
+                    &mut report.blockers,
+                    &mut report.warnings,
+                );
+                report.can_proceed = report.blockers.is_empty();
+            }
 
             let mut dry_run_lease = Some(lease);
             if run_dry_run && helper_res.is_ok() {
@@ -1487,6 +1568,7 @@ mod tests {
             has_spanned_volume: false,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_start_bytes: None,
             usable_end_bytes: None,
         }
     }
@@ -1520,6 +1602,8 @@ mod tests {
             is_ldm_dynamic: false,
             mbr_type,
             mbr_boot_indicator: drive == Some("C:"),
+            gpt_type_guid: None,
+            gpt_attributes: 0,
         }
     }
 

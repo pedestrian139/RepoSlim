@@ -79,6 +79,67 @@ pub fn fingerprint_from_stage1(fp: &DiskHardwareFingerprint) -> DiskFingerprint 
     }
 }
 
+/// Read-only `migrator` WAL journal & ledger dependency audit summary for DiskOps preflight.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskOpsMigrationAudit {
+    /// `true` when `<AppData>/migration_journal.json` exists or cannot be read (Fail-Closed).
+    pub has_incomplete_journal: bool,
+    pub incomplete_journal_tx_id: Option<String>,
+    pub incomplete_journal_detail: Option<String>,
+    pub affected_migrations: Vec<crate::migrator::journal::MigrationDriveDependencyItem>,
+    pub ledger_read_warning: Option<String>,
+}
+
+/// Strictly read-only audit of `<app_data_dir>/migration_journal.json` and `migrations.json`
+/// for a set of target drive letters.
+pub fn audit_migrator_state_for_drives(
+    app_data_dir: &Path,
+    target_drive_letters: &[String],
+    physical_disk_index: Option<u32>,
+) -> DiskOpsMigrationAudit {
+    let (has_incomplete_journal, incomplete_journal_tx_id, incomplete_journal_detail) =
+        match crate::migrator::journal::read_journal(app_data_dir) {
+            Ok(Some(journal)) => (
+                true,
+                Some(journal.tx_id.clone()),
+                Some(format!(
+                    "检测到未完成的应用搬家事务（tx_id={}，应用「{}」，阶段 {:?}），必须先完成搬家崩溃恢复再执行磁盘写操作",
+                    journal.tx_id, journal.app_name, journal.stage
+                )),
+            ),
+            Ok(None) => (false, None, None),
+            Err(err) => (
+                true,
+                None,
+                Some(format!(
+                    "无法读取或解析 migration_journal.json（Fail-Closed 硬阻断）：{err}"
+                )),
+            ),
+        };
+
+    let (affected_migrations, ledger_read_warning) =
+        match crate::migrator::journal::audit_migrations_file_for_drives(
+            app_data_dir,
+            target_drive_letters,
+            physical_disk_index,
+        ) {
+            Ok(report) => (report.affected_items, None),
+            Err(err) => (
+                Vec::new(),
+                Some(format!("无法读取 migrations.json 搬家账本：{err}")),
+            ),
+        };
+
+    DiskOpsMigrationAudit {
+        has_incomplete_journal,
+        incomplete_journal_tx_id,
+        incomplete_journal_detail,
+        affected_migrations,
+        ledger_read_warning,
+    }
+}
+
 /// Binary name of the target-triple-qualified Windows sidecar executable.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub const DISKOPS_SIDECAR_BIN_NAME: &str = "reposlim-diskops-x86_64-pc-windows-msvc.exe";
@@ -390,5 +451,105 @@ mod tests {
         converted
             .verify_against(&helper_fp)
             .expect("stage1 fingerprint must match diskops-helper 1:1");
+    }
+
+    #[test]
+    fn migrator_audit_blocks_incomplete_or_corrupt_journal_and_reports_affected_records() {
+        use crate::disk_ops::commands::apply_migrator_audit_to_preflight_issues;
+        use crate::migrator::journal::{
+            journal_file_path, ledger_file_path, write_journal_atomic, JournalStage,
+            MigrationJournal,
+        };
+        use crate::migrator::MigrationRecord;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let empty = audit_migrator_state_for_drives(tmp.path(), &["D:".to_string()], Some(1));
+        assert!(!empty.has_incomplete_journal);
+        assert!(empty.affected_migrations.is_empty());
+        assert!(empty.ledger_read_warning.is_none());
+
+        // Write two ledger records: one touching D:, one only touching E:/F:.
+        let records = vec![
+            MigrationRecord {
+                id: "rec-d".to_string(),
+                app_name: "DemoToolD".to_string(),
+                source_path: r"C:\Users\Demo\AppData\Local\DemoToolD".to_string(),
+                target_path: r"D:\Migrated\DemoToolD".to_string(),
+                total_bytes: 4096,
+                total_files: 3,
+                migrated_at: 100,
+                requires_admin: false,
+            },
+            MigrationRecord {
+                id: "rec-ef".to_string(),
+                app_name: "OtherTool".to_string(),
+                source_path: r"E:\Apps\OtherTool".to_string(),
+                target_path: r"F:\Moved\OtherTool".to_string(),
+                total_bytes: 2048,
+                total_files: 2,
+                migrated_at: 200,
+                requires_admin: false,
+            },
+        ];
+        fs::write(
+            ledger_file_path(tmp.path()),
+            serde_json::to_vec(&records).expect("serialize ledger"),
+        )
+        .expect("write ledger");
+
+        let ledger_only =
+            audit_migrator_state_for_drives(tmp.path(), &["d:".to_string()], Some(1));
+        assert!(!ledger_only.has_incomplete_journal);
+        assert_eq!(ledger_only.affected_migrations.len(), 1);
+        assert_eq!(ledger_only.affected_migrations[0].record.id, "rec-d");
+
+        let mut blockers = Vec::new();
+        let mut warnings = Vec::new();
+        apply_migrator_audit_to_preflight_issues(&ledger_only, &mut blockers, &mut warnings);
+        assert!(blockers.is_empty());
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "MIGRATION_JUNCTION_DEPENDENCIES" && !w.blocking));
+
+        // Active WAL journal must hard-block.
+        let journal = MigrationJournal {
+            tx_id: "tx-active-01".to_string(),
+            app_name: "DemoToolD".to_string(),
+            source_path: r"C:\Users\Demo\AppData\Local\DemoToolD".to_string(),
+            target_path: r"D:\Migrated\DemoToolD".to_string(),
+            staging_path: r"D:\Migrated\DemoToolD.__staging".to_string(),
+            backup_path: r"C:\Users\Demo\AppData\Local\DemoToolD.__bak".to_string(),
+            restore_path: None,
+            stage: JournalStage::Copying,
+            started_at: 300,
+            total_files: 3,
+            total_bytes: 4096,
+            requires_admin: false,
+        };
+        write_journal_atomic(tmp.path(), &journal).expect("write journal");
+
+        let blocked = audit_migrator_state_for_drives(tmp.path(), &["D:".to_string()], Some(1));
+        assert!(blocked.has_incomplete_journal);
+        assert_eq!(
+            blocked.incomplete_journal_tx_id.as_deref(),
+            Some("tx-active-01")
+        );
+        assert_eq!(blocked.affected_migrations.len(), 1);
+
+        blockers.clear();
+        warnings.clear();
+        apply_migrator_audit_to_preflight_issues(&blocked, &mut blockers, &mut warnings);
+        assert!(blockers
+            .iter()
+            .any(|b| b.code == "MIGRATION_JOURNAL_INCOMPLETE" && b.blocking));
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "MIGRATION_JUNCTION_DEPENDENCIES"));
+
+        // Corrupted WAL journal must fail-closed as incomplete.
+        fs::write(journal_file_path(tmp.path()), b"{not valid json").expect("corrupt journal");
+        let corrupt = audit_migrator_state_for_drives(tmp.path(), &["D:".to_string()], Some(1));
+        assert!(corrupt.has_incomplete_journal);
+        assert!(corrupt.incomplete_journal_tx_id.is_none());
     }
 }

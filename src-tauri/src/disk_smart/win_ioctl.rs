@@ -41,10 +41,10 @@ use super::parser::{
 use super::partition::{
     build_readonly_chkdsk_command, classify_bitlocker_status, classify_gpt_partition_type,
     classify_layout_error, classify_mbr_partition_type, detect_hybrid_mbr,
-    evaluate_partition_alignment, extract_root_drive_letter, format_letterless_volume_display,
-    is_gpt_ldm_type, is_mbr_extended_container, is_mbr_ldm_type, parse_dirty_bit_flags,
-    parse_gpt_usable_end_bytes, parse_multi_sz_wide, parse_raw_drive_layout_ex_bytes,
-    resolve_alignment_unit,
+    evaluate_partition_alignment, extract_root_drive_letter, format_guid_rfc4122,
+    format_letterless_volume_display, is_gpt_ldm_type, is_mbr_extended_container, is_mbr_ldm_type,
+    parse_dirty_bit_flags, parse_gpt_usable_end_bytes, parse_gpt_usable_start_bytes,
+    parse_multi_sz_wide, parse_raw_drive_layout_ex_bytes, resolve_alignment_unit,
     sanitize_sector_size, try_build_verified_hardware_fingerprint, DirtyBitStatus,
     DirtyQueryFailure, DiskAttributesInfo, DiskHardwareFingerprint, DiskPartitionEntry,
     DiskPartitionLayout, MountedVolumeInfo, ParsedRawDriveLayout, PartitionLayoutStatus,
@@ -954,6 +954,21 @@ fn query_drive_layout_ex(
     } else {
         false
     };
+    let usable_start_bytes = if parsed.table_style == PartitionTableStyle::Gpt {
+        let from_lba1 = match (lba1.as_deref(), logical_sector_size, exact_disk_length_bytes) {
+            (Some(hdr), Some(sec), Some(disk_len)) => {
+                parse_gpt_usable_start_bytes(hdr, sec, disk_len)
+            }
+            _ => None,
+        };
+        from_lba1.or_else(|| {
+            parsed.gpt_usable_start_bytes.and_then(|start| {
+                exact_disk_length_bytes.map_or(Some(start), |dl| (start <= dl).then_some(start))
+            })
+        })
+    } else {
+        None
+    };
     let usable_end_bytes = if parsed.table_style == PartitionTableStyle::Gpt {
         let from_lba1 = match (lba1.as_deref(), logical_sector_size, exact_disk_length_bytes) {
             (Some(hdr), Some(sec), Some(disk_len)) => {
@@ -1106,6 +1121,10 @@ fn query_drive_layout_ex(
             is_ldm_dynamic: entry_is_ldm,
             mbr_type: raw_entry.mbr_type,
             mbr_boot_indicator: raw_entry.mbr_boot_indicator,
+            gpt_type_guid: raw_entry
+                .gpt_type_guid
+                .map(|(d1, d2, d3, d4)| format_guid_rfc4122(d1, d2, d3, d4)),
+            gpt_attributes: raw_entry.gpt_attributes,
         });
     }
 
@@ -1130,6 +1149,7 @@ fn query_drive_layout_ex(
         has_spanned_volume,
         disk_attributes,
         hardware_fingerprint,
+        usable_start_bytes,
         usable_end_bytes,
     };
 
