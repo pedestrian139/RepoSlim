@@ -55,10 +55,12 @@ use crate::disk_ops::{
 };
 use crate::disk_smart::mbr2gpt_audit::{evaluate_mbr2gpt_compliance, Mbr2GptAuditInput};
 use crate::disk_smart::partition::{
-    sanitize_sector_size, BitLockerStatus, DirtyBitStatus, DiskPartitionEntry, DiskPartitionLayout,
-    ParsedRawDriveLayout, PartitionTableStyle,
+    sanitize_sector_size, AlignmentStatus, BitLockerStatus, DirtyBitStatus, DiskAttributesInfo,
+    DiskPartitionEntry, DiskPartitionLayout, MountedVolumeInfo, ParsedRawDriveLayout,
+    PartitionLayoutStatus, PartitionTableStyle,
 };
 use crate::disk_smart::shrink_inspector::{ShrinkBlockerEntry, VolumeShrinkInspectReport};
+use crate::recovery::part_search::PartSearchSessionEntry;
 
 /// Tauri event emitted for live DiskOps progress and keepalive heartbeat frames.
 pub const DISKOPS_PROGRESS_EVENT: &str = "diskops://progress";
@@ -399,6 +401,257 @@ pub fn collect_user_session_occupied_letters() -> Vec<String> {
     {
         Vec::new()
     }
+}
+
+/// Returns the non-elevated user session's currently occupied Windows drive letters
+/// (`GetLogicalDrives()`), so the frontend never submits an empty `[]` list and bypasses
+/// Split-Token conflict checks.
+#[tauri::command]
+pub fn diskops_list_user_session_drive_letters() -> Result<Vec<String>, String> {
+    #[cfg(not(windows))]
+    {
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持查询 Windows 用户会话已占盘符"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        Ok(collect_user_session_occupied_letters())
+    }
+}
+
+/// Verifies that plans assigning a drive letter include every live user-session occupied letter
+/// in `user_session_occupied_letters` (prevents bypassing Split-Token checks with `[]`).
+pub fn check_draft_user_session_occupied_letters(
+    op: &DiskOpKind,
+    live_user_occupied: &[String],
+) -> Option<DiskOpsPreflightIssue> {
+    let (requested_new_letter, draft_occupied) = match op {
+        DiskOpKind::ChangeDriveLetter {
+            new_drive_letter,
+            user_session_occupied_letters,
+            ..
+        } => (new_drive_letter.as_deref(), user_session_occupied_letters.as_slice()),
+        DiskOpKind::SetPartitionHidden {
+            hidden: false,
+            assign_drive_letter_on_unhide,
+            user_session_occupied_letters,
+            ..
+        } => (
+            assign_drive_letter_on_unhide.as_deref(),
+            user_session_occupied_letters.as_slice(),
+        ),
+        DiskOpKind::CreatePartition {
+            drive_letter,
+            user_session_occupied_letters,
+            ..
+        } => (drive_letter.as_deref(), user_session_occupied_letters.as_slice()),
+        _ => return None,
+    };
+
+    if requested_new_letter.is_none() || live_user_occupied.is_empty() {
+        return None;
+    }
+
+    let draft_set: std::collections::BTreeSet<String> = draft_occupied
+        .iter()
+        .filter_map(|s| canonicalize_drive_letter(s))
+        .collect();
+    let missing: Vec<String> = live_user_occupied
+        .iter()
+        .filter_map(|s| canonicalize_drive_letter(s))
+        .filter(|ltr| !draft_set.contains(ltr))
+        .collect();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(DiskOpsPreflightIssue {
+            code: "USER_SESSION_OCCUPIED_LETTERS_STALE".to_string(),
+            title: "缺少完整的用户会话已占盘符清单".to_string(),
+            detail: format!(
+                "计划携带的 userSessionOccupiedLetters 缺少当前用户会话已占盘符（{}），已拦截以防 Split-Token 盘符冲突。请刷新盘符占用列表后重新提交。",
+                missing.join("、")
+            ),
+            blocking: true,
+        })
+    }
+}
+
+/// Converts a verified read-only `PartSearchSessionEntry` (including RAW disk 5-tuple
+/// fingerprint and geometry) into a `LocalDiskPreflightSnapshot` for `RebuildPartitionTable`.
+pub fn build_preflight_snapshot_from_part_search_session(
+    session: &PartSearchSessionEntry,
+    disk_model: Option<String>,
+    backup_physical_disks: Option<Vec<u32>>,
+) -> LocalDiskPreflightSnapshot {
+    let meta = &session.open_meta;
+    let table_style = match session.fingerprint.partition_style {
+        PartitionStyle::Gpt => PartitionTableStyle::Gpt,
+        PartitionStyle::Mbr => PartitionTableStyle::Mbr,
+        PartitionStyle::Raw => PartitionTableStyle::Raw,
+        PartitionStyle::Unknown => PartitionTableStyle::Unknown,
+    };
+    let mut partitions = Vec::with_capacity(
+        meta.live_partitions.len() + meta.mbr_extended_containers.len(),
+    );
+    let mut next_part_num = 1u32;
+    for range in &meta.live_partitions {
+        partitions.push(DiskPartitionEntry {
+            partition_number: next_part_num,
+            starting_offset: range.start,
+            size_bytes: range.len(),
+            type_label: "Live Partition".to_string(),
+            drive_letter: None,
+            volume_label: None,
+            filesystem: None,
+            alignment_status: AlignmentStatus::Unknown,
+            alignment_unit_bytes: meta.physical_sector_size.max(4096),
+            dirty_bit: DirtyBitStatus::Unknown,
+            dirty_note: None,
+            chkdsk_command: None,
+            volume_guid: None,
+            mount_points: Vec::new(),
+            is_spanned: false,
+            bitlocker_status: BitLockerStatus::Unknown,
+            is_ldm_dynamic: meta.is_ldm_dynamic,
+            mbr_type: None,
+            mbr_boot_indicator: false,
+            gpt_type_guid: None,
+            gpt_attributes: 0,
+        });
+        next_part_num = next_part_num.saturating_add(1);
+    }
+    for ext in &meta.mbr_extended_containers {
+        partitions.push(DiskPartitionEntry {
+            partition_number: next_part_num,
+            starting_offset: ext.start,
+            size_bytes: ext.len(),
+            type_label: "Extended Container".to_string(),
+            drive_letter: None,
+            volume_label: None,
+            filesystem: None,
+            alignment_status: AlignmentStatus::Unknown,
+            alignment_unit_bytes: meta.physical_sector_size.max(4096),
+            dirty_bit: DirtyBitStatus::Unknown,
+            dirty_note: None,
+            chkdsk_command: None,
+            volume_guid: None,
+            mount_points: Vec::new(),
+            is_spanned: false,
+            bitlocker_status: BitLockerStatus::Unknown,
+            is_ldm_dynamic: meta.is_ldm_dynamic,
+            mbr_type: Some(0x0F),
+            mbr_boot_indicator: false,
+            gpt_type_guid: None,
+            gpt_attributes: 0,
+        });
+        next_part_num = next_part_num.saturating_add(1);
+    }
+    let volumes = if meta.is_system_disk {
+        vec![MountedVolumeInfo {
+            drive_letter: "C:".to_string(),
+            volume_label: None,
+            filesystem: None,
+            dirty_bit: DirtyBitStatus::Clean,
+            dirty_note: None,
+            chkdsk_command: None,
+            volume_guid: None,
+            mount_points: Vec::new(),
+            has_drive_letter: true,
+            is_spanned: false,
+            extent_count: 1,
+            bitlocker_status: BitLockerStatus::Unknown,
+        }]
+    } else {
+        Vec::new()
+    };
+    let sec = u64::from(meta.logical_sector_size);
+    let usable_start_bytes = meta.gpt_first_usable_lba.and_then(|lba| lba.checked_mul(sec));
+    let usable_end_bytes = meta
+        .gpt_last_usable_lba
+        .and_then(|lba| lba.checked_add(1)?.checked_mul(sec));
+
+    LocalDiskPreflightSnapshot {
+        physical_index: session.disk_number,
+        disk_model: disk_model.unwrap_or_else(|| format!("PhysicalDrive{}", session.disk_number)),
+        disk_length_bytes: meta.disk_size_bytes,
+        logical_sector_size: Some(meta.logical_sector_size),
+        physical_sector_size: Some(meta.physical_sector_size),
+        layout: DiskPartitionLayout {
+            status: PartitionLayoutStatus::Available,
+            table_style,
+            logical_sector_size: Some(meta.logical_sector_size),
+            physical_sector_size: Some(meta.physical_sector_size),
+            alignment_unit_bytes: meta.physical_sector_size.max(4096),
+            status_note: None,
+            partitions,
+            volumes,
+            is_hybrid_mbr: false,
+            is_ldm_dynamic: meta.is_ldm_dynamic,
+            has_spanned_volume: false,
+            disk_attributes: DiskAttributesInfo {
+                is_read_only: meta.is_read_only,
+                is_offline: meta.is_offline,
+                is_storage_spaces: meta.is_storage_spaces,
+                is_virtual_disk: meta.is_virtual_disk,
+                raw_attributes: None,
+            },
+            hardware_fingerprint: None,
+            usable_start_bytes,
+            usable_end_bytes,
+        },
+        raw_layout: None,
+        partition_free_bytes: std::collections::BTreeMap::new(),
+        requires_elevation: false,
+        fingerprint: Some(session.fingerprint.clone()),
+        backup_physical_disks,
+    }
+}
+
+/// Resolves the live preflight snapshot for `RebuildPartitionTable` when non-elevated
+/// `disk_smart` cannot read the RAW disk's 5-tuple fingerprint or layout.
+/// Falls back strictly to a matching `PartSearchSessionEntry`; missing or mismatched sessions
+/// fail closed with `RAW_DISK_PART_SEARCH_SESSION_MISSING`.
+pub fn resolve_preflight_snapshot_with_part_search_handoff(
+    plan: &DiskOpPlan,
+    live: Option<LocalDiskPreflightSnapshot>,
+    part_search_session: Option<&PartSearchSessionEntry>,
+    fallback_backup_disks: Option<Vec<u32>>,
+) -> Result<Option<LocalDiskPreflightSnapshot>, DiskOpsPreflightIssue> {
+    if !plan.operation.is_rebuild_partition_table() {
+        return Ok(live);
+    }
+    if live
+        .as_ref()
+        .is_some_and(|snap| !snap.requires_elevation && snap.fingerprint.is_some())
+    {
+        return Ok(live);
+    }
+    if let Some(session) = part_search_session {
+        if session.disk_number == plan.target_disk_number {
+            let (disk_model, backup_disks) = match live {
+                Some(snap) => (
+                    Some(snap.disk_model),
+                    snap.backup_physical_disks.or(fallback_backup_disks),
+                ),
+                None => (None, fallback_backup_disks),
+            };
+            return Ok(Some(build_preflight_snapshot_from_part_search_session(
+                session,
+                disk_model,
+                backup_disks,
+            )));
+        }
+    }
+    Err(DiskOpsPreflightIssue {
+        code: "RAW_DISK_PART_SEARCH_SESSION_MISSING".to_string(),
+        title: "缺少 RAW 盘只读扫描会话指纹（硬拒绝）".to_string(),
+        detail: format!(
+            "非提权状态下无法获取 PhysicalDrive{} 的完整布局与 5 元组指纹，且未找到匹配的丢失分区搜索会话；请先执行一次只读「丢失分区搜索」扫描后再进行重建预检。",
+            plan.target_disk_number
+        ),
+        blocking: true,
+    })
 }
 
 /// Returns `true` when `diskops_preflight_plan` should skip spawning an elevated
@@ -1670,10 +1923,11 @@ pub async fn diskops_preflight_plan(
     request: DiskOpsPreflightRequest,
     app: tauri::AppHandle,
     gate: tauri::State<'_, DiskTaskGate>,
+    part_search: tauri::State<'_, crate::recovery::part_search::PartSearchSessionManager>,
 ) -> Result<DiskOpsPreflightReport, String> {
     #[cfg(not(windows))]
     {
-        let _ = (request, app, gate);
+        let _ = (request, app, gate, part_search);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 底层写盘预检"
         ))
@@ -1682,6 +1936,7 @@ pub async fn diskops_preflight_plan(
     {
         let sealed = DiskOpPlan::seal(request.draft).map_err(|e| format!("PLAN_SEAL_FAILED: {e}"))?;
         let app_data_dir = app.path().app_data_dir().ok();
+        let part_search_session = part_search.get_session(sealed.target_disk_number);
         let lease = acquire_diskops_lease(
             gate.inner(),
             sealed.target_disk_number,
@@ -1692,6 +1947,34 @@ pub async fn diskops_preflight_plan(
 
         tauri::async_runtime::spawn_blocking(move || {
             let live = collect_local_preflight_snapshot(sealed.target_disk_number, &sealed);
+            let fallback_backup_disks = if live
+                .as_ref()
+                .is_none_or(|snap| snap.backup_physical_disks.is_none())
+            {
+                sealed
+                    .operation
+                    .embedded_backup_path()
+                    .or(sealed.backup_path.as_deref())
+                    .and_then(|raw| {
+                        let disks =
+                            crate::disk_smart::win_ioctl::resolve_physical_disks_for_mount_path(
+                                Path::new(raw),
+                            );
+                        (!disks.is_empty()).then_some(disks)
+                    })
+            } else {
+                None
+            };
+            let (effective_live, handoff_blocker) =
+                match resolve_preflight_snapshot_with_part_search_handoff(
+                    &sealed,
+                    live,
+                    part_search_session.as_ref(),
+                    fallback_backup_disks,
+                ) {
+                    Ok(resolved) => (resolved, None),
+                    Err(issue) => (None, Some(issue)),
+                };
             let helper_res = resolve_diskops_helper_path(None);
             let shrink_report = inspect_drive.as_deref().and_then(|drv| {
                 let trimmed = drv.trim();
@@ -1702,13 +1985,23 @@ pub async fn diskops_preflight_plan(
 
             let mut report = evaluate_local_preflight(
                 &sealed,
-                live.as_ref(),
+                effective_live.as_ref(),
                 helper_res.as_deref().map_err(String::as_str),
                 shrink_report.as_ref(),
             );
+            if let Some(ref issue) = handoff_blocker {
+                report.blockers.push(issue.clone());
+                report.can_proceed = false;
+            }
 
             let user_occupied = collect_user_session_occupied_letters();
             report.user_session_occupied_letters = user_occupied.clone();
+            if let Some(stale_issue) =
+                check_draft_user_session_occupied_letters(&sealed.operation, &user_occupied)
+            {
+                report.blockers.push(stale_issue);
+                report.can_proceed = report.blockers.is_empty();
+            }
             let requested_new_letter = match &sealed.operation {
                 DiskOpKind::ChangeDriveLetter { new_drive_letter, .. } => new_drive_letter.as_deref(),
                 DiskOpKind::SetPartitionHidden {
@@ -1732,7 +2025,8 @@ pub async fn diskops_preflight_plan(
             }
 
             if let Some(dir) = app_data_dir.as_deref() {
-                let letters_vec = collect_migrator_audit_drive_letters(&sealed, live.as_ref());
+                let letters_vec =
+                    collect_migrator_audit_drive_letters(&sealed, effective_live.as_ref());
                 let audit = crate::disk_ops::audit_migrator_state_for_drives(
                     dir,
                     &letters_vec,
@@ -1747,7 +2041,11 @@ pub async fn diskops_preflight_plan(
             }
 
             let mut dry_run_lease = Some(lease);
-            if run_dry_run && helper_res.is_ok() && !should_skip_elevated_dry_run(&sealed.operation) {
+            if handoff_blocker.is_none()
+                && run_dry_run
+                && helper_res.is_ok()
+                && !should_skip_elevated_dry_run(&sealed.operation)
+            {
                 if let Ok(dry_plan) = build_elevated_dry_run_plan(&sealed) {
                     report.elevated_dry_run_executed = true;
                     if let Some(exec_lease) = dry_run_lease.take() {
@@ -3182,5 +3480,232 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.code == "SYSTEM_DISK_REBUILD_FORBIDDEN"));
+    }
+
+    #[test]
+    fn batch4a1_raw_disk_rebuild_handoff_from_part_search_session() {
+        use crate::recovery::part_search::types::{
+            CandidateConfidence, CandidateFsKind, PartSearchResult, PartitionCandidate, SearchMode,
+            WritebackEligibility,
+        };
+        use crate::recovery::worker_protocol::PhysicalDiskOpenMeta;
+        use diskops_proto::{RebuildPartitionFsHint, RebuildPartitionSpec};
+
+        let mib = 1024 * 1024u64;
+        let disk_len = 256 * mib;
+        let raw_fp = DiskFingerprint {
+            serial_number: Some("SN-RAW-3".to_string()),
+            disk_length_bytes: disk_len,
+            partition_style: PartitionStyle::Raw,
+            disk_id: None,
+            raw_layout_sha256: "e".repeat(64),
+        };
+        let make_session = |disk_number: u32, is_system_disk: bool| PartSearchSessionEntry {
+            disk_number,
+            fingerprint: raw_fp.clone(),
+            open_meta: PhysicalDiskOpenMeta {
+                disk_size_bytes: disk_len,
+                logical_sector_size: 512,
+                physical_sector_size: 4096,
+                buffer_align_bytes: 4096,
+                fingerprint: raw_fp.clone(),
+                is_read_only: false,
+                is_offline: false,
+                is_virtual_disk: true,
+                is_ldm_dynamic: false,
+                is_storage_spaces: false,
+                is_system_disk,
+                live_partitions: Vec::new(),
+                mbr_extended_containers: Vec::new(),
+                gpt_first_usable_lba: Some(34),
+                gpt_last_usable_lba: Some((disk_len / 512) - 34),
+            },
+            scan_result: PartSearchResult {
+                mode: SearchMode::Quick,
+                tier0_backup_gpt_hit: false,
+                ldm_detected: false,
+                storage_spaces_detected: false,
+                skipped_hit_ranges: false,
+                cancelled: false,
+                scanned_gaps: Vec::new(),
+                candidates: vec![PartitionCandidate {
+                    id: "cand-raw-1".to_string(),
+                    starting_offset: mib,
+                    partition_length: 64 * mib,
+                    fs_kind: CandidateFsKind::Ntfs,
+                    confidence: CandidateConfidence::High,
+                    writeback_eligibility: WritebackEligibility::Eligible,
+                    volume_label: Some("RESCUED".to_string()),
+                    conflict_group_id: None,
+                    backup_gpt_meta: None,
+                    warnings: Vec::new(),
+                }],
+                warnings: Vec::new(),
+            },
+            scanned_at_unix_ms: 1234,
+        };
+
+        let make_rebuild_plan = |fp: DiskFingerprint| {
+            DiskOpPlan::seal(DiskOpPlanDraft {
+                op_id: "b4a1-raw-rb".to_string(),
+                target_disk_number: 3,
+                expected_fingerprint: fp,
+                operation: DiskOpKind::RebuildPartitionTable {
+                    target_style: PartitionStyle::Gpt,
+                    preserve_existing_partitions: false,
+                    preserved_gpt_disk_guid: None,
+                    partitions_to_add: vec![RebuildPartitionSpec {
+                        starting_offset: mib,
+                        partition_length: 64 * mib,
+                        fs_hint: RebuildPartitionFsHint::Ntfs,
+                        gpt_type_guid: None,
+                        gpt_unique_guid: None,
+                        gpt_attributes: None,
+                        gpt_name: None,
+                        mbr_type: None,
+                    }],
+                    backup_path: r"E:\bak\raw.rslim-diskbak".to_string(),
+                },
+                backup_path: None,
+                expected_snapshot_sha256: None,
+                rollback_scope: RollbackScope::WholeDiskTableChange,
+                require_virtual_disk_only: true,
+            })
+            .expect("seal raw rebuild")
+        };
+
+        let plan = make_rebuild_plan(raw_fp.clone());
+
+        // Missing session or mismatched disk number -> hard blocker.
+        let missing_err =
+            resolve_preflight_snapshot_with_part_search_handoff(&plan, None, None, Some(vec![0]))
+                .expect_err("missing session must fail closed");
+        assert_eq!(missing_err.code, "RAW_DISK_PART_SEARCH_SESSION_MISSING");
+        assert!(missing_err.blocking);
+
+        let wrong_disk_session = make_session(4, false);
+        let wrong_err = resolve_preflight_snapshot_with_part_search_handoff(
+            &plan,
+            None,
+            Some(&wrong_disk_session),
+            Some(vec![0]),
+        )
+        .expect_err("mismatched disk session must fail closed");
+        assert_eq!(wrong_err.code, "RAW_DISK_PART_SEARCH_SESSION_MISSING");
+
+        // Matching non-elevated RAW disk session -> handoff succeeds and local preflight passes.
+        let ok_session = make_session(3, false);
+        let handed_off = resolve_preflight_snapshot_with_part_search_handoff(
+            &plan,
+            None,
+            Some(&ok_session),
+            Some(vec![0]),
+        )
+        .expect("matching session must hand off")
+        .expect("snapshot populated");
+        let report =
+            evaluate_local_preflight(&plan, Some(&handed_off), Ok(Path::new("h.exe")), None);
+        assert!(
+            report.can_proceed,
+            "RAW handoff preflight should pass: {:?}",
+            report.blockers
+        );
+
+        // Drifted fingerprint still blocked.
+        let mut drifted_fp = raw_fp.clone();
+        drifted_fp.raw_layout_sha256 = "f".repeat(64);
+        let drifted_plan = make_rebuild_plan(drifted_fp);
+        let drifted_report =
+            evaluate_local_preflight(&drifted_plan, Some(&handed_off), Ok(Path::new("h.exe")), None);
+        assert!(drifted_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "FINGERPRINT_MISMATCH"));
+
+        // Same-disk backup still blocked.
+        let same_disk_snap = resolve_preflight_snapshot_with_part_search_handoff(
+            &plan,
+            None,
+            Some(&ok_session),
+            Some(vec![3]),
+        )
+        .expect("handoff ok")
+        .expect("snapshot populated");
+        let same_disk_report =
+            evaluate_local_preflight(&plan, Some(&same_disk_snap), Ok(Path::new("h.exe")), None);
+        assert!(same_disk_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "CROSS_DISK_BACKUP_REQUIRED"));
+
+        // System disk still blocked.
+        let sys_session = make_session(3, true);
+        let sys_snap = resolve_preflight_snapshot_with_part_search_handoff(
+            &plan,
+            None,
+            Some(&sys_session),
+            Some(vec![0]),
+        )
+        .expect("handoff ok")
+        .expect("snapshot populated");
+        let sys_report =
+            evaluate_local_preflight(&plan, Some(&sys_snap), Ok(Path::new("h.exe")), None);
+        assert!(sys_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "SYSTEM_DISK_REBUILD_FORBIDDEN"));
+    }
+
+    #[test]
+    fn batch4a1_user_session_occupied_letters_and_serde_wire_names() {
+        let target = PartitionLocator {
+            partition_number: 1,
+            expected_starting_offset: 1024 * 1024,
+            expected_partition_length: 64 * 1024 * 1024,
+        };
+        let live_occ = vec!["C:".to_string(), "D:".to_string(), "M:".to_string()];
+
+        // Empty list when assigning Z: -> hard blocker.
+        let assign_empty = DiskOpKind::ChangeDriveLetter {
+            target,
+            expected_old_drive_letter: Some("F:".to_string()),
+            new_drive_letter: Some("Z:".to_string()),
+            user_session_occupied_letters: Vec::new(),
+        };
+        let issue = check_draft_user_session_occupied_letters(&assign_empty, &live_occ)
+            .expect("empty occupied letters must be blocked");
+        assert_eq!(issue.code, "USER_SESSION_OCCUPIED_LETTERS_STALE");
+        assert!(issue.blocking);
+
+        // Complete list -> passes.
+        let assign_complete = DiskOpKind::ChangeDriveLetter {
+            target,
+            expected_old_drive_letter: Some("F:".to_string()),
+            new_drive_letter: Some("Z:".to_string()),
+            user_session_occupied_letters: vec!["c:\\".to_string(), "D:".to_string(), "m:".to_string()],
+        };
+        assert!(check_draft_user_session_occupied_letters(&assign_complete, &live_occ).is_none());
+
+        // Removing a drive letter (new_drive_letter: None) -> exempt.
+        let remove_only = DiskOpKind::ChangeDriveLetter {
+            target,
+            expected_old_drive_letter: Some("F:".to_string()),
+            new_drive_letter: None,
+            user_session_occupied_letters: Vec::new(),
+        };
+        assert!(check_draft_user_session_occupied_letters(&remove_only, &live_occ).is_none());
+
+        // Exact Rust serde wire names consumed by TS contracts.
+        assert_eq!(
+            serde_json::to_string(&diskops_proto::TargetFileSystem::ExFat).unwrap(),
+            "\"ex_fat\""
+        );
+        assert_eq!(
+            serde_json::to_string(
+                &crate::recovery::part_search::types::CandidateFsKind::BitLockerProtectedBoundary
+            )
+            .unwrap(),
+            "\"bit_locker_protected_boundary\""
+        );
     }
 }

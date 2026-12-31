@@ -56,19 +56,33 @@ import {
   startDiskSurfaceScan,
 } from '../lib/tauri';
 import type { RuntimeOS } from '../types/contract';
+import {
+  canChangeDriveLetter,
+  canChangeVolumeLabel,
+  canCreatePartitionOnDisk,
+  canDeletePartition,
+  canFormatPartition,
+  canTogglePartitionHidden,
+  computeUnallocatedGaps,
+  isGptPartitionHidden,
+} from '../lib/diskCrud';
 import { DiskOpsRecoveryPanel } from './DiskOpsRecoveryPanel';
 import { DiskOpsWizardPanel } from './DiskOpsWizardPanel';
+import { LostPartitionSearchPanel } from './LostPartitionSearchPanel';
+import { PartitionCrudModal, type PartitionCrudAction } from './PartitionCrudModal';
 import type { ToastInput } from './DynamicIslandToast';
 import { Notice } from './Notice';
 import { Segmented } from './Segmented';
 
-type DiskSmartSubTab = 'health' | 'diskops' | 'recovery';
+export type DiskSmartSubTab = 'health' | 'diskops' | 'partSearch' | 'recovery';
 
 type Props = {
   active: boolean;
   os: RuntimeOS;
   onNotify: (toast: ToastInput) => void;
   initialReport?: DiskSmartReport | null;
+  requestedSubTab?: { tab: DiskSmartSubTab; diskNumber?: number; seq: number } | null;
+  onOpenLostPartitionSearch?: (diskNumber: number) => void;
 };
 
 function formatAnomalySummary(disk: DiskSmartEntry): string {
@@ -101,7 +115,14 @@ const EMPTY_BUCKETS: SurfaceBucket[] = Array.from({ length: DEFAULT_SURFACE_BUCK
   errorCount: 0,
 }));
 
-export function DiskSmartView({ active, os, onNotify, initialReport = null }: Props) {
+export function DiskSmartView({
+  active,
+  os,
+  onNotify,
+  initialReport = null,
+  requestedSubTab = null,
+  onOpenLostPartitionSearch,
+}: Props) {
   const [report, setReport] = useState<DiskSmartReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,15 +142,55 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
   const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<DiskSmartSubTab>('health');
   const [wizardBusy, setWizardBusy] = useState(false);
+  const [partSearchBusy, setPartSearchBusy] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
-  const diskOpsBusy = wizardBusy || recoveryBusy;
+  const [requestedPartSearchDisk, setRequestedPartSearchDisk] = useState<{
+    diskNumber: number;
+    seq: number;
+  } | null>(null);
+  const [crudBusyDisks, setCrudBusyDisks] = useState<Record<number, boolean>>({});
+  const [crudAction, setCrudAction] = useState<PartitionCrudAction | null>(null);
+  const diskOpsBusy =
+    wizardBusy || partSearchBusy || recoveryBusy || Object.values(crudBusyDisks).some(Boolean);
+  const handleCrudDiskBusyChange = useCallback((diskIndex: number, busy: boolean) => {
+    setCrudBusyDisks((prev) => {
+      if (Boolean(prev[diskIndex]) === busy) return prev;
+      return { ...prev, [diskIndex]: busy };
+    });
+  }, []);
+  const handleOpenLostPartitionSearch = useCallback(
+    (diskNumber?: number) => {
+      setSubTab('partSearch');
+      if (typeof diskNumber === 'number') {
+        setRequestedPartSearchDisk((prev) => ({
+          diskNumber,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+        onOpenLostPartitionSearch?.(diskNumber);
+      }
+    },
+    [onOpenLostPartitionSearch],
+  );
   const initialLoadedRef = useRef(initialReport !== null);
   const startingScanRef = useRef(false);
   const cancellingScanRef = useRef(false);
   const latestScanIdRef = useRef<number>(0);
+  const lastRequestedSubTabSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!requestedSubTab || requestedSubTab.seq === lastRequestedSubTabSeqRef.current) return;
+    lastRequestedSubTabSeqRef.current = requestedSubTab.seq;
+    setSubTab(requestedSubTab.tab);
+    if (requestedSubTab.tab === 'partSearch' && typeof requestedSubTab.diskNumber === 'number') {
+      setRequestedPartSearchDisk((prev) => ({
+        diskNumber: requestedSubTab.diskNumber!,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    }
+  }, [requestedSubTab]);
 
   const runScan = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false): Promise<DiskSmartReport | null> => {
       setLoading(true);
       setError(null);
       try {
@@ -143,12 +204,14 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
               : '当前系统不支持原生 Win32 S.M.A.R.T. 体检',
           });
         }
+        return next;
       } catch (e) {
         const msg = toErrorMessage(e);
         setError(msg);
         if (forceRefresh) {
           onNotify({ type: 'error', message: `硬盘体检失败：${msg}` });
         }
+        return null;
       } finally {
         setLoading(false);
       }
@@ -422,6 +485,7 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                 options={[
                   { value: 'health', label: '硬盘体检' },
                   { value: 'diskops', label: '底层写盘向导' },
+                  { value: 'partSearch', label: '丢失分区搜索' },
                   { value: 'recovery', label: '断点续传与救盘' },
                 ]}
                 onChange={setSubTab}
@@ -436,6 +500,21 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                 disks={report?.disks ?? []}
                 onRefreshDisks={() => void runScan(true)}
                 onBusyChange={setWizardBusy}
+                onNotify={onNotify}
+              />
+            </div>
+
+            <div className="flex flex-col gap-4" hidden={subTab !== 'partSearch'}>
+              <LostPartitionSearchPanel
+                os={os}
+                disks={report?.disks ?? []}
+                requestedDisk={requestedPartSearchDisk}
+                onRefreshDisksAndReturn={() => runScan(true)}
+                onOpenChangeDriveLetter={(disk, part) =>
+                  setCrudAction({ kind: 'change_letter', disk, part })
+                }
+                onOpenRecoveryPanel={() => setSubTab('recovery')}
+                onBusyChange={setPartSearchBusy}
                 onNotify={onNotify}
               />
             </div>
@@ -1019,6 +1098,7 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                                         <th className="px-3 py-2 font-medium">文件系统</th>
                                         <th className="px-3 py-2 font-medium">4K 对齐</th>
                                         <th className="px-3 py-2 font-medium">Dirty Bit</th>
+                                        <th className="px-3 py-2 text-right font-medium">操作</th>
                                       </tr>
                                     </thead>
                                     <tbody className="divide-y divide-line">
@@ -1027,6 +1107,21 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                                           part.alignmentStatus,
                                         );
                                         const dirtyMeta = getDirtyBitStatusMeta(part.dirtyBit);
+                                        const gptHidden =
+                                          layout.tableStyle === 'GPT' &&
+                                          isGptPartitionHidden(part.gptAttributes);
+                                        const isHidden =
+                                          layout.tableStyle === 'GPT'
+                                            ? gptHidden
+                                            : !part.driveLetter;
+                                        const diskBusy =
+                                          Boolean(crudBusyDisks[disk.physicalIndex]) ||
+                                          diskOpsBusy;
+                                        const labelElig = canChangeVolumeLabel(disk, part);
+                                        const letterElig = canChangeDriveLetter(disk, part);
+                                        const hideElig = canTogglePartitionHidden(disk, part);
+                                        const fmtElig = canFormatPartition(disk, part);
+                                        const delElig = canDeletePartition(disk, part);
                                         return (
                                           <tr
                                             key={`${part.partitionNumber}-${part.startingOffset}`}
@@ -1035,14 +1130,25 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                                               {part.partitionNumber > 0 ? part.partitionNumber : '—'}
                                             </td>
                                             <td className="px-3 py-1.5 text-fg">
-                                              {part.driveLetter ? (
-                                                <span className="font-mono">
-                                                  {part.driveLetter}
-                                                  {part.volumeLabel ? ` (${part.volumeLabel})` : ''}
-                                                </span>
-                                              ) : (
-                                                <span className="text-muted">—</span>
-                                              )}
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                {part.driveLetter ? (
+                                                  <span className="font-mono">
+                                                    {part.driveLetter}
+                                                    {part.volumeLabel
+                                                      ? ` (${part.volumeLabel})`
+                                                      : ''}
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-muted">
+                                                    {part.volumeLabel || '—'}
+                                                  </span>
+                                                )}
+                                                {gptHidden && (
+                                                  <span className="rs-pill bg-hover text-[10px] text-muted">
+                                                    已隐藏
+                                                  </span>
+                                                )}
+                                              </div>
                                             </td>
                                             <td className="px-3 py-1.5 text-fg">{part.typeLabel}</td>
                                             <td className="px-3 py-1.5 text-right font-mono tabular-nums text-fg">
@@ -1063,6 +1169,131 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
                                               >
                                                 {dirtyMeta.label}
                                               </span>
+                                            </td>
+                                            <td className="px-3 py-1.5">
+                                              <div className="flex flex-wrap justify-end gap-1">
+                                                <button
+                                                  type="button"
+                                                  className="rs-btn rs-btn-ghost rs-btn-sm px-1.5 py-0.5 text-[11px]"
+                                                  disabled={diskBusy || !labelElig.allowed}
+                                                  title={labelElig.reason ?? '修改卷标'}
+                                                  onClick={() =>
+                                                    setCrudAction({
+                                                      kind: 'change_label',
+                                                      disk,
+                                                      part,
+                                                    })
+                                                  }
+                                                >
+                                                  改卷标
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="rs-btn rs-btn-ghost rs-btn-sm px-1.5 py-0.5 text-[11px]"
+                                                  disabled={diskBusy || !letterElig.allowed}
+                                                  title={letterElig.reason ?? '修改/分配/移除盘符'}
+                                                  onClick={() =>
+                                                    setCrudAction({
+                                                      kind: 'change_letter',
+                                                      disk,
+                                                      part,
+                                                    })
+                                                  }
+                                                >
+                                                  盘符
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="rs-btn rs-btn-ghost rs-btn-sm px-1.5 py-0.5 text-[11px]"
+                                                  disabled={diskBusy || !hideElig.allowed}
+                                                  title={
+                                                    hideElig.reason ??
+                                                    (isHidden ? '取消隐藏分区' : '隐藏分区')
+                                                  }
+                                                  onClick={() =>
+                                                    setCrudAction({
+                                                      kind: 'toggle_hidden',
+                                                      disk,
+                                                      part,
+                                                      targetHidden: !isHidden,
+                                                    })
+                                                  }
+                                                >
+                                                  {isHidden ? '取消隐藏' : '隐藏'}
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="rs-btn rs-btn-ghost rs-btn-sm px-1.5 py-0.5 text-[11px] text-warn"
+                                                  disabled={diskBusy || !fmtElig.allowed}
+                                                  title={fmtElig.reason ?? '快速格式化'}
+                                                  onClick={() =>
+                                                    setCrudAction({
+                                                      kind: 'format',
+                                                      disk,
+                                                      part,
+                                                    })
+                                                  }
+                                                >
+                                                  格式化
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="rs-btn rs-btn-ghost rs-btn-sm px-1.5 py-0.5 text-[11px] text-danger"
+                                                  disabled={diskBusy || !delElig.allowed}
+                                                  title={delElig.reason ?? '安全删除分区'}
+                                                  onClick={() =>
+                                                    setCrudAction({
+                                                      kind: 'delete',
+                                                      disk,
+                                                      part,
+                                                    })
+                                                  }
+                                                >
+                                                  删除
+                                                </button>
+                                              </div>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                      {computeUnallocatedGaps(disk).map((gap) => {
+                                        const createElig = canCreatePartitionOnDisk(disk);
+                                        const diskBusy =
+                                          Boolean(crudBusyDisks[disk.physicalIndex]) ||
+                                          diskOpsBusy;
+                                        return (
+                                          <tr
+                                            key={`gap-${gap.alignedStartBytes}-${gap.alignedEndBytes}`}
+                                            className="bg-hover/20"
+                                          >
+                                            <td className="px-3 py-1.5 font-mono text-muted">—</td>
+                                            <td className="px-3 py-1.5 text-muted" colSpan={2}>
+                                              未分配空间（0x
+                                              {gap.alignedStartBytes.toString(16).toUpperCase()} –
+                                              0x{gap.alignedEndBytes.toString(16).toUpperCase()}）
+                                            </td>
+                                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-fg">
+                                              {formatBytes(gap.alignedLengthBytes)}
+                                            </td>
+                                            <td className="px-3 py-1.5 text-muted" colSpan={3}>
+                                              1 MiB 对齐可用
+                                            </td>
+                                            <td className="px-3 py-1.5 text-right">
+                                              <button
+                                                type="button"
+                                                className="rs-btn rs-btn-sm px-2 py-0.5 text-[11px]"
+                                                disabled={diskBusy || !createElig.allowed}
+                                                title={createElig.reason ?? '在此未分配空间新建分区'}
+                                                onClick={() =>
+                                                  setCrudAction({
+                                                    kind: 'create',
+                                                    disk,
+                                                    gap,
+                                                  })
+                                                }
+                                              >
+                                                新建分区
+                                              </button>
                                             </td>
                                           </tr>
                                         );
@@ -1289,6 +1520,16 @@ export function DiskSmartView({ active, os, onNotify, initialReport = null }: Pr
           </>
         )}
       </div>
+
+      <PartitionCrudModal
+        action={crudAction}
+        onClose={() => setCrudAction(null)}
+        onSwitchAction={(next) => setCrudAction(next)}
+        onDiskBusyChange={handleCrudDiskBusyChange}
+        onRefreshDisks={() => void runScan(true)}
+        onNotify={onNotify}
+        onOpenLostPartitionSearch={handleOpenLostPartitionSearch}
+      />
     </div>
   );
 }

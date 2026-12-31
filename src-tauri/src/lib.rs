@@ -138,6 +138,7 @@ pub fn run() {
             disk_smart::surface_scan::start_disk_surface_scan,
             disk_smart::surface_scan::cancel_disk_surface_scan,
             disk_ops::commands::diskops_preflight_plan,
+            disk_ops::commands::diskops_list_user_session_drive_letters,
             disk_ops::commands::diskops_execute_plan_streaming,
             disk_ops::commands::diskops_scan_recovery_artifacts,
             disk_ops::commands::diskops_resume_shift_journal,

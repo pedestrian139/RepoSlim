@@ -151,7 +151,7 @@ pub struct RebuildPartitionSpec {
     pub gpt_type_guid: Option<String>,
     #[serde(default)]
     pub gpt_unique_guid: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::option_u64_hex_serde")]
     pub gpt_attributes: Option<u64>,
     #[serde(default)]
     pub gpt_name: Option<String>,

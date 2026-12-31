@@ -210,6 +210,72 @@ export function DiskOpsReceiptCard({
         </div>
       )}
 
+      {receipt.crudResult && (
+        <div className="rounded-card border border-line p-3 text-xs">
+          <div className="mb-1.5 flex flex-wrap items-center gap-2 font-medium text-fg">
+            <span>分区/卷操作结果：{receipt.crudResult.operationTag}</span>
+            {receipt.crudResult.compensation !== 'none' && (
+              <span
+                className={`rs-pill ${formatCompensationStatusMeta(receipt.crudResult.compensation).badgeClass}`}
+              >
+                {formatCompensationStatusMeta(receipt.crudResult.compensation).label}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-4">
+            <div>生效盘符：{receipt.crudResult.effectiveDriveLetter ?? '—'}</div>
+            <div>应用卷标：{receipt.crudResult.appliedLabel ?? '—'}</div>
+            <div>
+              隐藏状态：
+              {receipt.crudResult.hiddenState === null ||
+              receipt.crudResult.hiddenState === undefined
+                ? '—'
+                : receipt.crudResult.hiddenState
+                  ? '已隐藏'
+                  : '可见'}
+            </div>
+            <div>文件系统：{receipt.crudResult.formattedFilesystem ?? '—'}</div>
+            {receipt.crudResult.formatBackendUsed && (
+              <div>格式化后端：{receipt.crudResult.formatBackendUsed}</div>
+            )}
+            {receipt.crudResult.partialState && (
+              <div className="text-warn sm:col-span-2">
+                半完成态：{receipt.crudResult.partialState}
+              </div>
+            )}
+          </div>
+          {receipt.crudResult.compensationDetail && (
+            <p className="mt-1.5 text-[11px] text-warn">{receipt.crudResult.compensationDetail}</p>
+          )}
+        </div>
+      )}
+
+      {receipt.rebuildResult && (
+        <div className="rounded-card border border-line p-3 text-xs">
+          <div className="mb-1.5 font-medium text-fg">
+            分区表重建结果：{receipt.rebuildResult.sourceStyle} → {receipt.rebuildResult.targetStyle}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-4">
+            <div>保留现存：{receipt.rebuildResult.preservedExistingCount}</div>
+            <div>新增写入：{receipt.rebuildResult.addedPartitionCount}</div>
+            <div>实盘回读：{receipt.rebuildResult.verifiedLiveStyle}</div>
+            <div>旧 GPT 擦除：{receipt.rebuildResult.oldGptWiped ? '是' : '否'}</div>
+          </div>
+          {receipt.rebuildResult.addedPartitions &&
+            receipt.rebuildResult.addedPartitions.length > 0 && (
+              <div className="mt-2 space-y-1 text-[11px] text-muted">
+                {receipt.rebuildResult.addedPartitions.map((ap) => (
+                  <div key={`${ap.partitionNumber}-${ap.startingOffset}`} className="font-mono">
+                    #{ap.partitionNumber} · 0x{ap.startingOffset.toString(16).toUpperCase()} ·{' '}
+                    {formatBytes(ap.partitionLength)} · {ap.fsHint} · 盘符{' '}
+                    {ap.assignedDriveLetter ?? (ap.needsDriveLetter ? '待分配' : '—')}
+                  </div>
+                ))}
+              </div>
+            )}
+        </div>
+      )}
+
       {receipt.warnings && receipt.warnings.length > 0 && (
         <Notice tone="warn" title="执行警告">
           <ul className="list-disc space-y-0.5 pl-4">
@@ -579,6 +645,7 @@ export function DiskOpsWizardPanel({
         confirmedDiskNumber: preflightReport.targetDiskNumber,
       });
       setReceipt(result);
+      onRefreshDisks();
       onNotify({
         type: result.ok ? 'success' : 'error',
         message: result.ok ? '底层写盘操作完成' : `操作未完成：${result.errorCode ?? result.message}`,

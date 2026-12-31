@@ -1,7 +1,9 @@
 /**
- * Stage 3C-2 DiskOps TypeScript contracts mirroring `diskops-proto`,
+ * DiskOps TypeScript contracts mirroring `diskops-proto`,
  * `src-tauri/src/disk_ops/artifacts.rs`, and `src-tauri/src/disk_ops/commands.rs` 1:1.
  */
+
+import type { MigrationRecord } from './contract';
 
 export type PartitionStyle = 'GPT' | 'MBR' | 'RAW' | 'Unknown';
 
@@ -22,7 +24,33 @@ export interface PartitionLocator {
 export type RollbackScope =
   | 'whole_disk_table_change'
   | 'non_system_partition_shift'
-  | 'online_partition_resize';
+  | 'online_partition_resize'
+  | 'single_partition_table_change'
+  | 'no_snapshot_required';
+
+/** Target filesystem matching `diskops_proto::TargetFileSystem` (`serde(rename_all = "snake_case")`). */
+export type TargetFileSystem = 'ntfs' | 'ex_fat' | 'fat32';
+
+export interface QuickFormatSpec {
+  filesystem: TargetFileSystem;
+  volumeLabel: string;
+  allocationUnitSize?: number | null;
+}
+
+/** Filesystem hint matching `diskops_proto::RebuildPartitionFsHint` (`serde(rename_all = "snake_case")`). */
+export type RebuildPartitionFsHint = 'ntfs' | 'exfat' | 'fat32' | 'backup_gpt_preserved';
+
+export interface RebuildPartitionSpec {
+  startingOffset: number;
+  partitionLength: number;
+  fsHint: RebuildPartitionFsHint;
+  gptTypeGuid?: string | null;
+  gptUniqueGuid?: string | null;
+  /** Lossless 64-bit hex string (`"0x{:016x}"`) from `diskops_proto::option_u64_hex_serde`. */
+  gptAttributes?: string | null;
+  gptName?: string | null;
+  mbrType?: number | null;
+}
 
 export type DiskOpKind =
   | 'verify_plan_dry_run'
@@ -84,6 +112,61 @@ export type DiskOpKind =
     }
   | {
       convert_gpt_to_mbr: {
+        backupPath: string;
+      };
+    }
+  | {
+      change_volume_label: {
+        target: PartitionLocator;
+        expectedFilesystem: string;
+        newLabel: string;
+      };
+    }
+  | {
+      change_drive_letter: {
+        target: PartitionLocator;
+        expectedOldDriveLetter?: string | null;
+        newDriveLetter?: string | null;
+        userSessionOccupiedLetters?: string[];
+      };
+    }
+  | {
+      set_partition_hidden: {
+        target: PartitionLocator;
+        hidden: boolean;
+        assignDriveLetterOnUnhide?: string | null;
+        userSessionOccupiedLetters?: string[];
+        backupPath: string;
+      };
+    }
+  | {
+      create_partition: {
+        startingOffset: number;
+        partitionLength: number;
+        format?: QuickFormatSpec | null;
+        driveLetter?: string | null;
+        userSessionOccupiedLetters?: string[];
+        backupPath: string;
+      };
+    }
+  | {
+      format_partition: {
+        target: PartitionLocator;
+        format: QuickFormatSpec;
+      };
+    }
+  | {
+      delete_partition: {
+        target: PartitionLocator;
+        backupPath: string;
+      };
+    }
+  | {
+      rebuild_partition_table: {
+        targetStyle: PartitionStyle;
+        preserveExistingPartitions: boolean;
+        preservedGptDiskGuid?: string | null;
+        partitionsToAdd: RebuildPartitionSpec[];
         backupPath: string;
       };
     };
@@ -220,6 +303,43 @@ export interface ConvertOpResult {
   verifiedLiveStyle: PartitionStyle;
 }
 
+export interface CrudOpResult {
+  operationTag: string;
+  affectedPartition?: PartitionLocator | null;
+  volumeGuid?: string | null;
+  effectiveDriveLetter?: string | null;
+  appliedLabel?: string | null;
+  hiddenState?: boolean | null;
+  formattedFilesystem?: string | null;
+  formatBackendUsed?: string | null;
+  partialState?: string | null;
+  compensation: CompensationStatus;
+  compensationDetail?: string | null;
+}
+
+export interface RebuiltPartitionStatus {
+  partitionNumber: number;
+  startingOffset: number;
+  partitionLength: number;
+  fsHint: RebuildPartitionFsHint;
+  volumeGuidPath?: string | null;
+  assignedDriveLetter?: string | null;
+  needsDriveLetter: boolean;
+}
+
+export interface RebuildOpResult {
+  sourceStyle: PartitionStyle;
+  targetStyle: PartitionStyle;
+  preserveExistingPartitions: boolean;
+  preservedExistingCount: number;
+  addedPartitionCount: number;
+  diskId: string;
+  oldGptWiped: boolean;
+  restoredExistingMountPoints?: string[];
+  addedPartitions?: RebuiltPartitionStatus[];
+  verifiedLiveStyle: PartitionStyle;
+}
+
 export interface DiskOpReceipt {
   planVersion: number;
   opId: string;
@@ -238,6 +358,8 @@ export interface DiskOpReceipt {
   resizeResult?: ResizeOpResult | null;
   shiftResult?: ShiftOpResult | null;
   convertResult?: ConvertOpResult | null;
+  crudResult?: CrudOpResult | null;
+  rebuildResult?: RebuildOpResult | null;
 }
 
 export type DiskOpsRiskLevel = 'low' | 'medium' | 'high' | 'critical';
@@ -284,6 +406,7 @@ export interface DiskOpsPreflightReport {
   dryRunReceipt?: DiskOpReceipt | null;
   helperAvailable: boolean;
   helperStatusNote?: string | null;
+  userSessionOccupiedLetters?: string[];
   checkedAtMs: number;
 }
 
@@ -299,6 +422,19 @@ export type ArtifactHardwareMatch =
   | 'mismatched'
   | 'disk_not_found'
   | 'unchecked';
+
+export type SnapshotSourceOp =
+  | 'manual_snapshot'
+  | 'online_shrink'
+  | 'online_grow'
+  | 'online_shift'
+  | 'reclaim_right_to_left'
+  | 'convert_mbr_to_gpt'
+  | 'convert_gpt_to_mbr'
+  | 'set_partition_hidden'
+  | 'create_partition'
+  | 'delete_partition'
+  | 'rebuild_partition_table';
 
 export interface SnapshotArtifactSummary {
   filePath: string;
@@ -321,6 +457,24 @@ export interface SnapshotArtifactSummary {
   hardwareMatch: ArtifactHardwareMatch;
   hardwareMatchReason: string | null;
   canExecute: boolean;
+  sourceOperation?: SnapshotSourceOp | null;
+}
+
+export type MigrationAffectedSide = 'source' | 'target' | 'both';
+
+export interface MigrationDriveDependencyItem {
+  record: MigrationRecord;
+  sourceDrive: string | null;
+  targetDrive: string | null;
+  affectedSide: MigrationAffectedSide;
+  impactSummary: string;
+}
+
+export interface MigrationDriveAuditReport {
+  physicalDiskIndex: number | null;
+  affectedDriveLetters: string[];
+  totalRecordsChecked: number;
+  affectedItems: MigrationDriveDependencyItem[];
 }
 
 export interface ShiftJournalArtifactSummary {

@@ -181,7 +181,7 @@ pub struct DiskPartitionEntry {
     pub mbr_boot_indicator: bool,
     #[serde(default)]
     pub gpt_type_guid: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "diskops_proto::u64_hex_serde")]
     pub gpt_attributes: u64,
 }
 
@@ -1264,5 +1264,54 @@ mod tests {
             parsed.raw_layout_sha256,
             diskops_proto::compute_raw_layout_sha256(&raw)
         );
+    }
+
+    #[test]
+    fn gpt_attributes_serde_preserves_full_64bit_precision() {
+        let entry = DiskPartitionEntry {
+            partition_number: 4,
+            starting_offset: 1_048_576,
+            size_bytes: 512 * 1024 * 1024,
+            type_label: "WinRE".to_string(),
+            drive_letter: None,
+            volume_label: None,
+            filesystem: Some("NTFS".to_string()),
+            alignment_status: AlignmentStatus::Aligned,
+            alignment_unit_bytes: 4096,
+            dirty_bit: DirtyBitStatus::Clean,
+            dirty_note: None,
+            chkdsk_command: None,
+            volume_guid: None,
+            mount_points: Vec::new(),
+            is_spanned: false,
+            bitlocker_status: BitLockerStatus::NotEncrypted,
+            is_ldm_dynamic: false,
+            mbr_type: None,
+            mbr_boot_indicator: false,
+            gpt_type_guid: Some("de94bba4-06d1-4d40-a16a-bfd50179d6ac".to_string()),
+            gpt_attributes: 0x8000_0000_0000_0001,
+        };
+
+        let json_val = serde_json::to_value(&entry).expect("serialize DiskPartitionEntry");
+        assert_eq!(
+            json_val["gptAttributes"],
+            serde_json::Value::String("0x8000000000000001".to_string())
+        );
+
+        let from_hex: DiskPartitionEntry =
+            serde_json::from_value(json_val).expect("deserialize from hex string");
+        assert_eq!(from_hex.gpt_attributes, 0x8000_0000_0000_0001);
+
+        let mut int_val = serde_json::to_value(&from_hex).expect("serialize again");
+        int_val["gptAttributes"] = serde_json::json!(0x8000_0000_0000_0001u64);
+        let from_int: DiskPartitionEntry =
+            serde_json::from_value(int_val).expect("deserialize from integer");
+        assert_eq!(from_int.gpt_attributes, 0x8000_0000_0000_0001);
+
+        let mut dec_val = serde_json::to_value(&from_hex).expect("serialize again");
+        dec_val["gptAttributes"] = serde_json::json!("9223372036854775809");
+        let from_dec: DiskPartitionEntry =
+            serde_json::from_value(dec_val).expect("deserialize from decimal string");
+        assert_eq!(from_dec.gpt_attributes, 0x8000_0000_0000_0001);
     }
 }

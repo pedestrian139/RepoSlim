@@ -8,3 +8,4 @@ export type {
   TargetMatch,
 } from './cleaner';
 export * from './diskOps';
+export * from './partSearch';

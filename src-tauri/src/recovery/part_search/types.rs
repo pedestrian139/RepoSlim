@@ -168,6 +168,7 @@ pub struct BackupGptEntryMeta {
     pub unique_partition_guid: [u8; 16],
     pub first_lba: u64,
     pub last_lba: u64,
+    #[serde(with = "diskops_proto::u64_hex_serde")]
     pub attributes: u64,
     pub name: Option<String>,
 }
