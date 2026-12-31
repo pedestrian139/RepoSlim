@@ -29,11 +29,21 @@ import type {
   DiskOpsPreflightReport,
   DiskOpsPreflightRequest,
   DiskOpsProgressEvent,
+  MigrationDriveAuditReport,
   RecoveryArtifactsScanResult,
   RestoreDiskSnapshotRequest,
   ResumeShiftJournalRequest,
   ScanRecoveryArtifactsRequest,
 } from '../types/diskOps';
+import type {
+  LiveDirListing,
+  LiveExportRequest,
+  PartSearchExportProgressEvent,
+  PartSearchExportResult,
+  PartSearchProgressEvent,
+  PartSearchScanResponse,
+  SearchMode,
+} from '../types/partSearch';
 import { DISKOPS_PROGRESS_EVENT, reduceDiskOpsProgress } from './diskOps';
 import {
   RECOVERY_EXPORT_PROGRESS_EVENT,
@@ -1336,6 +1346,30 @@ export const diskopsPreflightPlan = (request: DiskOpsPreflightRequest) =>
     { request },
   );
 
+export const diskopsListUserSessionDriveLetters = () =>
+  tauriStrict<string[]>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法查询用户会话已占盘符',
+    'diskops_list_user_session_drive_letters',
+  );
+
+export const auditMigrationDriveDependencies = (options: {
+  physicalDiskIndex?: number | null;
+  driveLetters?: string[] | null;
+}) =>
+  tauriOr<MigrationDriveAuditReport>(
+    {
+      physicalDiskIndex: options.physicalDiskIndex ?? null,
+      affectedDriveLetters: options.driveLetters ?? [],
+      totalRecordsChecked: 0,
+      affectedItems: [],
+    },
+    'audit_migration_drive_dependencies',
+    {
+      physicalDiskIndex: options.physicalDiskIndex ?? null,
+      driveLetters: options.driveLetters ?? null,
+    },
+  );
+
 export const diskopsExecutePlanStreaming = (request: DiskOpsExecuteRequest) =>
   tauriStrict<DiskOpReceipt>(
     'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行底层写盘操作',
@@ -1391,3 +1425,59 @@ export async function subscribeDiskOpsProgress(
     unlisten();
   };
 }
+
+// ---------------------------------------------------------------------------
+// Read-Only Lost-Partition Search (Batch 3-RO / 4A) IPC Wrappers
+// ---------------------------------------------------------------------------
+
+export const PART_SEARCH_PROGRESS_EVENT = 'part-search-progress';
+export const PART_SEARCH_EXPORT_PROGRESS_EVENT = 'part-search-export-progress';
+
+export const recoveryPartSearchScan = (diskNumber: number, mode: SearchMode) =>
+  tauriStrict<PartSearchScanResponse>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法执行物理磁盘丢失分区搜索',
+    'recovery_part_search_scan',
+    { diskNumber, mode },
+  );
+
+export const recoveryPartSearchCancel = () =>
+  tauriStrict<boolean>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法取消丢失分区搜索',
+    'recovery_part_search_cancel',
+  );
+
+export const recoveryPartSearchBrowseDir = (
+  diskNumber: number,
+  candidateId: string,
+  dirId?: number | null,
+  dirNoFatChain?: boolean | null,
+) =>
+  tauriStrict<LiveDirListing>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法预览丢失分区目录树',
+    'recovery_part_search_browse_dir',
+    {
+      diskNumber,
+      candidateId,
+      dirId: dirId ?? null,
+      dirNoFatChain: dirNoFatChain ?? null,
+    },
+  );
+
+export const recoveryPartSearchExportFiles = (
+  diskNumber: number,
+  candidateId: string,
+  fileRefs: LiveExportRequest[],
+  destDir: string,
+) =>
+  tauriStrict<PartSearchExportResult>(
+    'UNSUPPORTED_PLATFORM: 当前为浏览器预览模式，无法导出丢失分区文件',
+    'recovery_part_search_export_files',
+    { diskNumber, candidateId, fileRefs, destDir },
+  );
+
+export const onPartSearchProgress = (handler: (progress: PartSearchProgressEvent) => void) =>
+  tauriListen<PartSearchProgressEvent>(PART_SEARCH_PROGRESS_EVENT, handler);
+
+export const onPartSearchExportProgress = (
+  handler: (progress: PartSearchExportProgressEvent) => void,
+) => tauriListen<PartSearchExportProgressEvent>(PART_SEARCH_EXPORT_PROGRESS_EVENT, handler);

@@ -9,6 +9,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { formatBytes, formatTimestamp, toErrorMessage } from '../lib/format';
+import { formatSnapshotSourceOpMeta } from '../lib/diskCrud';
 import {
   formatHardwareMatchMeta,
   formatShiftPhaseLabel,
@@ -184,6 +185,7 @@ export function DiskOpsRecoveryPanel({
               confirmedDiskNumber: selectedDiskNumber,
             });
       setReceipt(result);
+      onRefreshDisks();
       onNotify({
         type: result.ok ? 'success' : 'error',
         message: result.ok
@@ -353,6 +355,7 @@ export function DiskOpsRecoveryPanel({
               <div className="flex flex-col gap-2.5">
                 {scanResult.snapshots.map((s) => {
                   const matchMeta = formatHardwareMatchMeta(s.hardwareMatch);
+                  const sourceOpMeta = formatSnapshotSourceOpMeta(s.sourceOperation);
                   const disabledReason = !s.valid
                     ? s.validationError ?? 'SHA-256 校验失败'
                     : s.hardwareMatch !== 'matched'
@@ -370,6 +373,9 @@ export function DiskOpsRecoveryPanel({
                           <div className="flex flex-wrap items-center gap-2 font-medium text-fg">
                             <span className="truncate font-mono">{s.fileName}</span>
                             <span className={`rs-pill ${matchMeta.badgeClass}`}>{matchMeta.label}</span>
+                            <span className={`rs-pill ${sourceOpMeta.badgeClass}`}>
+                              来源：{sourceOpMeta.label}
+                            </span>
                             {s.partitionStyle && (
                               <span className="rs-pill bg-hover text-muted">{s.partitionStyle}</span>
                             )}

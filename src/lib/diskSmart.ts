@@ -118,6 +118,8 @@ export interface DiskPartitionEntry {
   isLdmDynamic?: boolean;
   mbrType?: number | null;
   mbrBootIndicator?: boolean;
+  gptTypeGuid?: string | null;
+  gptAttributes?: string | number | null;
 }
 
 export interface DiskPartitionLayout {
@@ -134,6 +136,7 @@ export interface DiskPartitionLayout {
   hasSpannedVolume?: boolean;
   diskAttributes?: DiskAttributesInfo;
   hardwareFingerprint?: DiskHardwareFingerprint | null;
+  usableStartBytes?: number | null;
   usableEndBytes?: number | null;
 }
 
