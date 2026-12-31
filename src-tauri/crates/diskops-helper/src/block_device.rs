@@ -287,6 +287,11 @@ pub struct LiveDiskInspection {
     pub is_offline: bool,
     pub is_ldm_dynamic: bool,
     pub is_system_or_boot_disk: bool,
+    /// True when the disk/volume is reported as non-local (`DRIVE_REMOTE`/`DRIVE_CDROM`/`DRIVE_RAMDISK`).
+    pub is_non_local_disk: bool,
+    /// Sorted, deduplicated partition starting offsets of protected system/boot/ESP/MSR/WinRE/
+    /// `PLATFORM_REQUIRED`/pagefile/hiberfil/DedicatedDumpFile volumes on this disk.
+    pub protected_system_offsets: Vec<u64>,
     /// True only when Layer 2 WMI `Win32_EncryptableVolume` connected & queried cleanly.
     pub wmi_available: bool,
     pub wmi_connect_hr: Option<String>,
@@ -407,6 +412,8 @@ pub struct MemoryDiskConfig {
     pub is_offline: bool,
     pub is_ldm_dynamic: bool,
     pub is_system_or_boot_disk: bool,
+    pub is_non_local_disk: bool,
+    pub protected_system_offsets: Vec<u64>,
     pub wmi_available: bool,
     pub wmi_connect_hr: Option<String>,
     pub wmi_query_hr: Option<String>,
@@ -428,6 +435,8 @@ impl Default for MemoryDiskConfig {
             is_offline: false,
             is_ldm_dynamic: false,
             is_system_or_boot_disk: false,
+            is_non_local_disk: false,
+            protected_system_offsets: Vec::new(),
             wmi_available: true,
             wmi_connect_hr: Some("0x00000000".to_string()),
             wmi_query_hr: Some("0x00000000".to_string()),
@@ -767,6 +776,23 @@ impl MemoryBlockDevice {
             layout_digest_input.extend_from_slice(&bytes[0..sec]);
         }
 
+        let mut protected_set: std::collections::BTreeSet<u64> =
+            self.config.protected_system_offsets.iter().copied().collect();
+        for p in &partitions {
+            if crate::crud_codec::is_protected_partition_entry(p) {
+                protected_set.insert(p.starting_offset);
+            }
+        }
+        for v in &self.config.volumes {
+            let is_c = v.mount_points.iter().any(|mp| {
+                let up = mp.trim().to_ascii_uppercase();
+                up == "C:\\" || up == "C:"
+            });
+            if v.is_system_volume || is_c {
+                protected_set.insert(v.starting_offset);
+            }
+        }
+
         LiveDiskInspection {
             fingerprint: DiskFingerprint::from_raw_layout(
                 self.config.serial_number.as_deref(),
@@ -783,6 +809,8 @@ impl MemoryBlockDevice {
             is_offline: self.config.is_offline,
             is_ldm_dynamic,
             is_system_or_boot_disk: self.config.is_system_or_boot_disk,
+            is_non_local_disk: self.config.is_non_local_disk,
+            protected_system_offsets: protected_set.into_iter().collect(),
             wmi_available: self.config.wmi_available,
             wmi_connect_hr: self.config.wmi_connect_hr.clone(),
             wmi_query_hr: self.config.wmi_query_hr.clone(),

@@ -21,7 +21,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    GetLogicalDrives, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -559,6 +560,20 @@ where
     drop(stream);
     drop(lease);
     Ok(receipt)
+}
+
+/// Queries drive letters currently mapped in the non-elevated main-process user session
+/// via `GetLogicalDrives()` for Split-Token dual-session conflict checks.
+pub fn query_user_session_drive_letters() -> Vec<String> {
+    // SAFETY: GetLogicalDrives takes no arguments and returns a 26-bit drive bitmask.
+    let mask = unsafe { GetLogicalDrives() };
+    let mut letters = Vec::new();
+    for (i, ch) in (b'A'..=b'Z').enumerate() {
+        if (mask & (1u32 << i)) != 0 {
+            letters.push(format!("{}:", ch as char));
+        }
+    }
+    letters
 }
 
 /// Convenience wrapper discarding `Progress` frames and returning only the terminal receipt.

@@ -4,6 +4,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::crud::{
+    canonicalize_drive_letter, validate_assignable_drive_letter, validate_volume_label,
+    CrudOpResult, TargetFileSystem,
+};
 use crate::journal::{MIN_SHIFT_DISTANCE_BYTES, SHIFT_JOURNAL_EXTENSION};
 use crate::rollback::RollbackScope;
 use crate::snapshot::SNAPSHOT_EXTENSION;
@@ -210,6 +214,35 @@ pub enum DiskOpKind {
     /// Stage 3C-1: Non-system data disk lossless GPT -> MBR conversion (online volume-locked).
     #[serde(rename_all = "camelCase")]
     ConvertGptToMbr { backup_path: String },
+    /// Batch 2: Lightweight volume label update via `SetVolumeLabelW` (no partition table write).
+    #[serde(rename_all = "camelCase")]
+    ChangeVolumeLabel {
+        target: PartitionLocator,
+        expected_filesystem: String,
+        new_label: String,
+    },
+    /// Batch 2: Lightweight drive letter change/removal/assignment (no partition table write).
+    #[serde(rename_all = "camelCase")]
+    ChangeDriveLetter {
+        target: PartitionLocator,
+        #[serde(default)]
+        expected_old_drive_letter: Option<String>,
+        #[serde(default)]
+        new_drive_letter: Option<String>,
+        #[serde(default)]
+        user_session_occupied_letters: Vec<String>,
+    },
+    /// Batch 2: Toggle GPT `NO_DRIVE_LETTER` (bit 63) attribute with mandatory `.rslim-diskbak`.
+    #[serde(rename_all = "camelCase")]
+    SetPartitionHidden {
+        target: PartitionLocator,
+        hidden: bool,
+        #[serde(default)]
+        assign_drive_letter_on_unhide: Option<String>,
+        #[serde(default)]
+        user_session_occupied_letters: Vec<String>,
+        backup_path: String,
+    },
 }
 
 impl DiskOpKind {
@@ -225,12 +258,13 @@ impl DiskOpKind {
                 | Self::ReclaimRightPartitionToLeft { .. }
                 | Self::ConvertMbrToGpt { .. }
                 | Self::ConvertGptToMbr { .. }
+                | Self::SetPartitionHidden { .. }
         )
     }
 
     /// Returns `true` if this operation must hold the cross-process DiskOps mutex.
     pub const fn requires_cross_process_mutex(&self) -> bool {
-        self.is_disk_write()
+        self.is_disk_write() || self.is_lightweight_volume_property_op()
     }
 
     /// Returns `true` if this operation opens the target `PhysicalDriveN` handle writable.
@@ -241,6 +275,15 @@ impl DiskOpKind {
     /// Returns `true` if this operation modifies the disk's partition table (MBR/GPT).
     pub const fn mutates_partition_table(&self) -> bool {
         self.is_disk_write()
+    }
+
+    /// Returns `true` for snapshot-exempt lightweight volume property operations
+    /// (`ChangeVolumeLabel`, `ChangeDriveLetter`) that do NOT open the physical disk writable.
+    pub const fn is_lightweight_volume_property_op(&self) -> bool {
+        matches!(
+            self,
+            Self::ChangeVolumeLabel { .. } | Self::ChangeDriveLetter { .. }
+        )
     }
 
     /// Returns `true` if this operation destroys existing volume filesystem data.
@@ -293,17 +336,19 @@ impl DiskOpKind {
                 | Self::ReclaimRightPartitionToLeft { .. }
                 | Self::ConvertMbrToGpt { .. }
                 | Self::ConvertGptToMbr { .. }
+                | Self::SetPartitionHidden { .. }
         )
     }
 
-    /// Returns the embedded backup path for Stage 3B/3C-1 operations, if any.
+    /// Returns the embedded backup path for Stage 3B/3C-1/Batch-2 operations, if any.
     pub fn embedded_backup_path(&self) -> Option<&str> {
         match self {
             Self::OnlineShiftPartitionRight { backup_path, .. }
             | Self::ResumePartitionShift { backup_path, .. }
             | Self::ReclaimRightPartitionToLeft { backup_path, .. }
             | Self::ConvertMbrToGpt { backup_path }
-            | Self::ConvertGptToMbr { backup_path } => Some(backup_path.as_str()),
+            | Self::ConvertGptToMbr { backup_path }
+            | Self::SetPartitionHidden { backup_path, .. } => Some(backup_path.as_str()),
             _ => None,
         }
     }
@@ -468,6 +513,27 @@ impl DiskOpPlan {
         {
             return Err(PlanValidationError::InvalidOperationParams(
                 "OnlinePartitionResize 回滚策略仅允许用于在线右缩/右扩操作",
+            ));
+        }
+
+        // Prevent table-mutating or backup-requiring operations from downgrading to NoSnapshotRequired.
+        if self.rollback_scope == RollbackScope::NoSnapshotRequired
+            && (self.operation.mutates_partition_table() || self.operation.requires_backup_path())
+        {
+            return Err(PlanValidationError::InvalidOperationParams(
+                "分区表变更或需要快照的操作严禁降级为 NoSnapshotRequired 回滚策略",
+            ));
+        }
+
+        // Restrict SinglePartitionTableChange strictly to single-partition table attribute changes.
+        if self.rollback_scope == RollbackScope::SinglePartitionTableChange
+            && !matches!(
+                self.operation,
+                DiskOpKind::SetPartitionHidden { .. } | DiskOpKind::VerifyPlanDryRun
+            )
+        {
+            return Err(PlanValidationError::InvalidOperationParams(
+                "SinglePartitionTableChange 回滚策略仅允许用于单分区表属性变更操作（如 GPT 隐藏属性切换）",
             ));
         }
 
@@ -756,6 +822,128 @@ impl DiskOpPlan {
                     }
                 }
             }
+            DiskOpKind::ChangeVolumeLabel {
+                target,
+                expected_filesystem,
+                new_label,
+            } => {
+                if self.rollback_scope != RollbackScope::NoSnapshotRequired {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "ChangeVolumeLabel 必须使用 RollbackScope::NoSnapshotRequired",
+                    ));
+                }
+                validate_partition_locator_bounds(target, self.expected_fingerprint.disk_length_bytes)?;
+                let fs = TargetFileSystem::parse_os_name(expected_filesystem).ok_or(
+                    PlanValidationError::InvalidOperationParams(
+                        "ChangeVolumeLabel 仅支持 NTFS / exFAT / FAT32 文件系统",
+                    ),
+                )?;
+                if validate_volume_label(fs, new_label).is_err() {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "新卷标不符合目标文件系统命名规则或长度限制",
+                    ));
+                }
+            }
+            DiskOpKind::ChangeDriveLetter {
+                target,
+                expected_old_drive_letter,
+                new_drive_letter,
+                user_session_occupied_letters,
+            } => {
+                if self.rollback_scope != RollbackScope::NoSnapshotRequired {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "ChangeDriveLetter 必须使用 RollbackScope::NoSnapshotRequired",
+                    ));
+                }
+                validate_partition_locator_bounds(target, self.expected_fingerprint.disk_length_bytes)?;
+                if expected_old_drive_letter.is_none() && new_drive_letter.is_none() {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "ChangeDriveLetter 的 expected_old_drive_letter 与 new_drive_letter 不能同时为空",
+                    ));
+                }
+                let canonical_old = match expected_old_drive_letter {
+                    Some(ref raw_old) => {
+                        let c = canonicalize_drive_letter(raw_old).ok_or(
+                            PlanValidationError::InvalidOperationParams(
+                                "expected_old_drive_letter 盘符格式非法",
+                            ),
+                        )?;
+                        if matches!(c.as_str(), "A:" | "B:" | "C:") {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "禁止修改或卸载系统保留盘符 A:/B:/C:",
+                            ));
+                        }
+                        Some(c)
+                    }
+                    None => None,
+                };
+                let canonical_new = match new_drive_letter {
+                    Some(ref raw_new) => {
+                        let c = validate_assignable_drive_letter(
+                            raw_new,
+                            user_session_occupied_letters,
+                            &[],
+                        )
+                        .map_err(|_| {
+                            PlanValidationError::InvalidOperationParams(
+                                "new_drive_letter 非法、属于保留盘符或已被当前会话占用",
+                            )
+                        })?;
+                        Some(c)
+                    }
+                    None => None,
+                };
+                if canonical_old.is_some() && canonical_old == canonical_new {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "新旧盘符相同，无需变更",
+                    ));
+                }
+            }
+            DiskOpKind::SetPartitionHidden {
+                target,
+                hidden,
+                assign_drive_letter_on_unhide,
+                user_session_occupied_letters,
+                backup_path,
+            } => {
+                if !matches!(
+                    self.rollback_scope,
+                    RollbackScope::SinglePartitionTableChange | RollbackScope::WholeDiskTableChange
+                ) {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "SetPartitionHidden 必须使用 SinglePartitionTableChange 或 WholeDiskTableChange 回滚策略",
+                    ));
+                }
+                validate_partition_locator_bounds(target, self.expected_fingerprint.disk_length_bytes)?;
+                if *hidden && assign_drive_letter_on_unhide.is_some() {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "隐藏分区时不允许同时指定 assign_drive_letter_on_unhide",
+                    ));
+                }
+                if !*hidden {
+                    if let Some(ref raw_letter) = assign_drive_letter_on_unhide {
+                        if validate_assignable_drive_letter(
+                            raw_letter,
+                            user_session_occupied_letters,
+                            &[],
+                        )
+                        .is_err()
+                        {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "assign_drive_letter_on_unhide 非法、属于保留盘符或已被当前会话占用",
+                            ));
+                        }
+                    }
+                }
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 SetPartitionHidden.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -772,7 +960,7 @@ impl DiskOpPlan {
             }
         } else if self.backup_path.is_some() {
             return Err(PlanValidationError::InvalidBackupPath(
-                "VerifyPlanDryRun 不允许携带 backup_path",
+                "VerifyPlanDryRun 或免快照轻量操作不允许携带 backup_path",
             ));
         }
         Ok(())
@@ -790,6 +978,34 @@ impl DiskOpPlan {
         }
         Ok(())
     }
+}
+
+fn validate_partition_locator_bounds(
+    target: &PartitionLocator,
+    disk_length_bytes: u64,
+) -> Result<(), PlanValidationError> {
+    if target.partition_number == 0
+        || target.expected_starting_offset == 0
+        || target.expected_partition_length == 0
+    {
+        return Err(PlanValidationError::InvalidOperationParams(
+            "目标分区号、起始偏移量与分区长度必须大于 0",
+        ));
+    }
+    let Some(end) = target
+        .expected_starting_offset
+        .checked_add(target.expected_partition_length)
+    else {
+        return Err(PlanValidationError::InvalidOperationParams(
+            "目标分区末尾偏移量整数溢出",
+        ));
+    };
+    if end > disk_length_bytes {
+        return Err(PlanValidationError::InvalidOperationParams(
+            "目标分区末尾超出目标磁盘容量",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_absolute_local_path_with_ext(
@@ -1058,4 +1274,6 @@ pub struct DiskOpReceipt {
     pub shift_result: Option<ShiftOpResult>,
     #[serde(default)]
     pub convert_result: Option<ConvertOpResult>,
+    #[serde(default)]
+    pub crud_result: Option<CrudOpResult>,
 }

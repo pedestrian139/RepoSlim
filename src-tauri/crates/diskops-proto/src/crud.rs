@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::PartitionStyle;
+use crate::plan::{PartitionLocator, PartitionStyle};
+pub use crate::plan::CompensationStatus;
 use crate::sanitize_sector_size;
 
 /// Standard 1 MiB partition alignment unit in bytes.
@@ -26,6 +27,44 @@ pub enum TargetFileSystem {
     Ntfs,
     ExFat,
     Fat32,
+}
+
+impl TargetFileSystem {
+    /// Parses an OS-reported filesystem name (case-insensitive) into a [`TargetFileSystem`].
+    pub fn parse_os_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "NTFS" => Some(Self::Ntfs),
+            "EXFAT" => Some(Self::ExFat),
+            "FAT32" => Some(Self::Fat32),
+            _ => None,
+        }
+    }
+}
+
+/// Structured execution result details for CRUD / lightweight volume operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrudOpResult {
+    pub operation_tag: String,
+    #[serde(default)]
+    pub affected_partition: Option<PartitionLocator>,
+    #[serde(default)]
+    pub volume_guid: Option<String>,
+    #[serde(default)]
+    pub effective_drive_letter: Option<String>,
+    #[serde(default)]
+    pub applied_label: Option<String>,
+    #[serde(default)]
+    pub hidden_state: Option<bool>,
+    #[serde(default)]
+    pub formatted_filesystem: Option<String>,
+    #[serde(default)]
+    pub format_backend_used: Option<String>,
+    #[serde(default)]
+    pub partial_state: Option<String>,
+    pub compensation: CompensationStatus,
+    #[serde(default)]
+    pub compensation_detail: Option<String>,
 }
 
 /// Parameters describing a quick format operation on a target partition/volume.
@@ -158,6 +197,11 @@ fn parse_drive_letter_char(raw: &str, allow_device_prefix: bool) -> Option<char>
     } else {
         None
     }
+}
+
+/// Canonicalizes a drive letter (`"d"`, `"D:"`, `"d:\\"`) into `"D:"`.
+pub fn canonicalize_drive_letter(raw: &str) -> Option<String> {
+    parse_drive_letter_char(raw, false).map(|ch| format!("{ch}:"))
 }
 
 /// Validates that `letter` is a safe assignable Windows drive letter in `D:`..=`Z:`,

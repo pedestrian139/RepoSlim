@@ -1,9 +1,12 @@
 use diskops_proto::{
-    compute_raw_layout_sha256, normalize_disk_serial, sha256_hex, validate_assignable_drive_letter,
-    validate_new_partition_geometry, validate_volume_label, DiskFingerprint, DiskOpKind,
-    NewPartitionGeometryInput, PartitionLocator, PartitionStyle, TargetFileSystem,
-    MAX_FAT32_PARTITION_BYTES, MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES,
-    MIN_NTFS_EXFAT_PARTITION_BYTES, ONE_MIB,
+    compute_raw_layout_sha256, evaluate_rollback_policy, normalize_disk_serial, sha256_hex,
+    validate_assignable_drive_letter, validate_new_partition_geometry, validate_volume_label,
+    CompensationStatus, CrudOpResult, DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
+    DiskOpReceipt, HelperBitLockerStatus, NewPartitionGeometryInput, PartitionLocator,
+    PartitionStyle, RollbackPathContext, RollbackPolicyDecision, RollbackPolicyError,
+    RollbackScope, SnapshotSourceOp, TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
+    MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES, MIN_NTFS_EXFAT_PARTITION_BYTES,
+    ONE_MIB, PLAN_VERSION,
 };
 
 const GIB: u64 = 1024 * ONE_MIB;
@@ -347,4 +350,193 @@ fn fingerprint_helpers_and_disk_op_kind_orthogonal_predicates() {
         assert!(op.mutates_partition_table());
         assert!(!op.is_destructive_to_volume_data());
     }
+}
+
+#[test]
+fn batch2_ops_predicates_rollback_scopes_and_crud_receipt_serde() {
+    let raw = b"batch2-layout";
+    let fp = DiskFingerprint::from_raw_layout(
+        Some("SN-B2-001"),
+        10 * GIB,
+        PartitionStyle::Gpt,
+        Some("11111111-2222-3333-4444-555555555555".to_string()),
+        raw,
+    );
+    let target = PartitionLocator {
+        partition_number: 2,
+        expected_starting_offset: 128 * ONE_MIB,
+        expected_partition_length: 2 * GIB,
+    };
+
+    let lbl_op = DiskOpKind::ChangeVolumeLabel {
+        target,
+        expected_filesystem: "FAT32".to_string(),
+        new_label: "DATA_01".to_string(),
+    };
+    assert!(!lbl_op.is_disk_write());
+    assert!(lbl_op.requires_cross_process_mutex());
+    assert!(!lbl_op.opens_physical_disk_writable());
+    assert!(!lbl_op.mutates_partition_table());
+    assert!(!lbl_op.is_destructive_to_volume_data());
+    assert!(!lbl_op.requires_backup_path());
+    assert_eq!(lbl_op.embedded_backup_path(), None);
+
+    let letter_op = DiskOpKind::ChangeDriveLetter {
+        target,
+        expected_old_drive_letter: Some("E:".to_string()),
+        new_drive_letter: Some("F:".to_string()),
+        user_session_occupied_letters: vec!["G:".to_string()],
+    };
+    assert!(!letter_op.is_disk_write());
+    assert!(letter_op.requires_cross_process_mutex());
+    assert!(!letter_op.opens_physical_disk_writable());
+    assert!(!letter_op.mutates_partition_table());
+    assert!(!letter_op.is_destructive_to_volume_data());
+    assert!(!letter_op.requires_backup_path());
+
+    let hide_op = DiskOpKind::SetPartitionHidden {
+        target,
+        hidden: true,
+        assign_drive_letter_on_unhide: None,
+        user_session_occupied_letters: Vec::new(),
+        backup_path: r"Z:\bak\hide.rslim-diskbak".to_string(),
+    };
+    assert!(hide_op.is_disk_write());
+    assert!(hide_op.requires_cross_process_mutex());
+    assert!(hide_op.opens_physical_disk_writable());
+    assert!(hide_op.mutates_partition_table());
+    assert!(!hide_op.is_destructive_to_volume_data());
+    assert!(hide_op.requires_backup_path());
+    assert_eq!(
+        hide_op.embedded_backup_path(),
+        Some(r"Z:\bak\hide.rslim-diskbak")
+    );
+
+    // Table-mutating ops MUST be forbidden from downgrading to NoSnapshotRequired.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "hide-bad-scope".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: hide_op.clone(),
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // Valid seals for all 3 ops.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "lbl-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: lbl_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "ltr-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: letter_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "hide-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: hide_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::SinglePartitionTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+
+    // RollbackScope::SinglePartitionTableChange & NoSnapshotRequired rules.
+    let cross_ctx = RollbackPathContext {
+        target_disk_number: 2,
+        backup_disk_numbers: vec![0],
+        backup_path_has_reparse_or_symlink: false,
+        backup_is_on_online_system_volume: true,
+        backup_volume_affected_by_op: false,
+        backup_is_remote_or_unc: false,
+    };
+    assert_eq!(
+        evaluate_rollback_policy(RollbackScope::SinglePartitionTableChange, &cross_ctx),
+        Ok(RollbackPolicyDecision::CrossDiskBackup)
+    );
+    let same_other_ctx = RollbackPathContext {
+        backup_disk_numbers: vec![2],
+        backup_is_on_online_system_volume: false,
+        ..cross_ctx.clone()
+    };
+    assert_eq!(
+        evaluate_rollback_policy(RollbackScope::SinglePartitionTableChange, &same_other_ctx),
+        Ok(RollbackPolicyDecision::SameDiskOnlineOtherVolume)
+    );
+    let same_target_ctx = RollbackPathContext {
+        backup_volume_affected_by_op: true,
+        ..same_other_ctx.clone()
+    };
+    assert_eq!(
+        evaluate_rollback_policy(RollbackScope::SinglePartitionTableChange, &same_target_ctx),
+        Err(RollbackPolicyError::BackupVolumeAffectedByOperation)
+    );
+    assert_eq!(
+        evaluate_rollback_policy(RollbackScope::NoSnapshotRequired, &cross_ctx),
+        Err(RollbackPolicyError::NoSnapshotScopeForbiddenForSnapshot)
+    );
+
+    // SnapshotSourceOp::SetPartitionHidden serde round-trip.
+    let src_json = serde_json::to_string(&SnapshotSourceOp::SetPartitionHidden).unwrap();
+    assert_eq!(src_json, "\"set_partition_hidden\"");
+    assert_eq!(
+        serde_json::from_str::<SnapshotSourceOp>(&src_json).unwrap(),
+        SnapshotSourceOp::SetPartitionHidden
+    );
+
+    // DiskOpReceipt.crud_result backward-compat + round-trip.
+    let receipt = DiskOpReceipt {
+        plan_version: PLAN_VERSION,
+        op_id: "b2-rcpt".to_string(),
+        plan_sha256: "a".repeat(64),
+        ok: false,
+        stage: "drive_letter".to_string(),
+        error_code: Some("SET_MOUNT_POINT_FAILED".to_string()),
+        message: "bind failed".to_string(),
+        warnings: Vec::new(),
+        bitlocker_status: HelperBitLockerStatus::EncryptedOrUnlocked,
+        snapshot_sha256: None,
+        snapshot_matches_live_layout: Some(true),
+        restored_segment_count: None,
+        verified_virtual_disk: Some(true),
+        diagnostics: None,
+        resize_result: None,
+        shift_result: None,
+        convert_result: None,
+        crud_result: Some(CrudOpResult {
+            operation_tag: "change_drive_letter".to_string(),
+            affected_partition: Some(target),
+            volume_guid: Some(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\".to_string()),
+            effective_drive_letter: Some("E:".to_string()),
+            applied_label: None,
+            hidden_state: None,
+            formatted_filesystem: Some("NTFS".to_string()),
+            format_backend_used: None,
+            partial_state: None,
+            compensation: CompensationStatus::Succeeded,
+            compensation_detail: Some("rebound E:".to_string()),
+        }),
+    };
+    let json = serde_json::to_string(&receipt).unwrap();
+    let decoded: DiskOpReceipt = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, receipt);
 }

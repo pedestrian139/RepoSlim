@@ -27,11 +27,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use diskops_proto::{
-    check_snapshot_restore_against_live_partitions, crc32_ieee,
+    check_snapshot_restore_against_live_partitions, crc32_ieee, extract_snapshot_partition_spans,
     validate_shift_disk_serial_requirement, verify_journal_hardware_compat, BitLockerDiagnostics,
     BitLockerVolumeDiag, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, HelperBitLockerStatus,
     LiveOnlinePartitionSpan, MetadataSnapshot, PartitionStyle, RollbackScope, SegmentKind,
-    ShiftJournalPhase, SnapshotRestoreConflict, VerifiedShiftJournal, MIN_SHIFT_DISTANCE_BYTES,
+    ShiftJournalPhase, SnapshotRestoreConflict, SnapshotSourceOp, VerifiedShiftJournal,
+    MIN_SHIFT_DISTANCE_BYTES,
 };
 
 use crate::block_device::{BitLockerProbeStatus, BlockDevice, LiveDiskInspection};
@@ -155,6 +156,14 @@ fn extract_resize_target_locator(plan: &DiskOpPlan) -> Option<(u32, u64, u64)> {
             *expected_starting_offset,
             *expected_partition_length,
         )),
+        _ => None,
+    }
+}
+
+fn extract_lightweight_target_offset(plan: &DiskOpPlan) -> Option<u64> {
+    match &plan.operation {
+        DiskOpKind::ChangeVolumeLabel { target, .. }
+        | DiskOpKind::ChangeDriveLetter { target, .. } => Some(target.expected_starting_offset),
         _ => None,
     }
 }
@@ -612,7 +621,19 @@ pub fn run_preflight_phase1_identity_and_hard_blockers<D: BlockDevice>(
             diagnostics: None,
         });
     }
-    if live.is_read_only && plan.operation.is_disk_write() {
+    if live.is_non_local_disk {
+        return Err(GuardRejection {
+            stage: "topology",
+            error_code: "NON_LOCAL_DISK_BLOCKED",
+            message: "目标盘/卷属于非本地介质（网络/光驱/RAM 盘），处于硬禁区，已拒绝执行"
+                .to_string(),
+            bitlocker_status: HelperBitLockerStatus::Unknown,
+            diagnostics: None,
+        });
+    }
+    if live.is_read_only
+        && (plan.operation.is_disk_write() || plan.operation.requires_cross_process_mutex())
+    {
         return Err(GuardRejection {
             stage: "topology",
             error_code: "DISK_READ_ONLY_BLOCKED",
@@ -642,8 +663,10 @@ pub fn run_preflight_phase1_identity_and_hard_blockers<D: BlockDevice>(
         });
     }
 
-    let system_disk_forbidden = !plan.operation.is_online_partition_resize()
+    let system_disk_forbidden = plan.rollback_scope != RollbackScope::NoSnapshotRequired
+        && !plan.operation.is_online_partition_resize()
         && !plan.operation.is_partition_shift_op()
+        && !matches!(plan.operation, DiskOpKind::SetPartitionHidden { .. })
         && (plan.operation == DiskOpKind::RestoreMetadataSnapshot
             || (plan.rollback_scope == RollbackScope::WholeDiskTableChange
                 && matches!(
@@ -795,6 +818,8 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
 
     // P0-02: Hard-block restoring a stale `.rslim-diskbak` over healthy online partitions whose
     // live boundary grew past the snapshot length or whose starting offset shifted.
+    // Exception: `SnapshotSourceOp::SetPartitionHidden` on non-system disks may restore original
+    // hidden attribute bits when live partition start/length geometry matches the snapshot exactly.
     if plan.operation == DiskOpKind::RestoreMetadataSnapshot {
         if let Some(ctx) = rescue_ctx {
             if hybrid_kind == HybridMbrKind::None
@@ -803,29 +828,88 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                     PartitionStyle::Raw | PartitionStyle::Unknown
                 )
             {
-                let live_online_partitions =
-                    collect_live_online_partition_spans(device, &live);
-                if let Err(conflict) = check_snapshot_restore_against_live_partitions(
-                    ctx.snapshot,
-                    live.fingerprint.partition_style,
-                    false,
-                    &live_online_partitions,
-                ) {
-                    let error_code = match conflict {
-                        SnapshotRestoreConflict::TruncatesLivePartition { .. } => {
-                            "SNAPSHOT_RESTORE_TRUNCATION_BLOCKED"
+                if ctx.snapshot.manifest.source_operation
+                    == Some(SnapshotSourceOp::SetPartitionHidden)
+                {
+                    let mut live_spans: Vec<(u64, u64)> = live
+                        .partitions
+                        .iter()
+                        .filter(|p| {
+                            !p.is_mbr_extended_container
+                                && !p.is_mbr_ebr_link
+                                && p.starting_offset > 0
+                                && p.partition_length > 0
+                        })
+                        .map(|p| (p.starting_offset, p.partition_length))
+                        .collect();
+                    live_spans.sort_unstable();
+                    let mut snap_spans = extract_snapshot_partition_spans(ctx.snapshot);
+                    snap_spans.sort_unstable();
+                    if live_spans == snap_spans {
+                        if !live_matches_snapshot {
+                            rescue_whitelist_used = true;
+                            rescue_whitelist_reason =
+                                Some("set_partition_hidden_geometry_verified_restore".to_string());
                         }
-                        SnapshotRestoreConflict::DisplacesLivePartition { .. } => {
-                            "SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED"
+                    } else {
+                        let live_online_partitions =
+                            collect_live_online_partition_spans(device, &live);
+                        if let Err(conflict) = check_snapshot_restore_against_live_partitions(
+                            ctx.snapshot,
+                            live.fingerprint.partition_style,
+                            false,
+                            &live_online_partitions,
+                        ) {
+                            let error_code = match conflict {
+                                SnapshotRestoreConflict::TruncatesLivePartition { .. } => {
+                                    "SNAPSHOT_RESTORE_TRUNCATION_BLOCKED"
+                                }
+                                SnapshotRestoreConflict::DisplacesLivePartition { .. } => {
+                                    "SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED"
+                                }
+                            };
+                            return Err(GuardRejection {
+                                stage: "restore",
+                                error_code,
+                                message: conflict.to_string(),
+                                bitlocker_status: HelperBitLockerStatus::Unknown,
+                                diagnostics: None,
+                            });
                         }
-                    };
-                    return Err(GuardRejection {
-                        stage: "restore",
-                        error_code,
-                        message: conflict.to_string(),
-                        bitlocker_status: HelperBitLockerStatus::Unknown,
-                        diagnostics: None,
-                    });
+                        return Err(GuardRejection {
+                            stage: "restore",
+                            error_code: "SNAPSHOT_RESTORE_GEOMETRY_MISMATCH_BLOCKED",
+                            message: "拒绝恢复 SetPartitionHidden 快照：实时分区起止几何与快照不一致"
+                                .to_string(),
+                            bitlocker_status: HelperBitLockerStatus::Unknown,
+                            diagnostics: None,
+                        });
+                    }
+                } else {
+                    let live_online_partitions =
+                        collect_live_online_partition_spans(device, &live);
+                    if let Err(conflict) = check_snapshot_restore_against_live_partitions(
+                        ctx.snapshot,
+                        live.fingerprint.partition_style,
+                        false,
+                        &live_online_partitions,
+                    ) {
+                        let error_code = match conflict {
+                            SnapshotRestoreConflict::TruncatesLivePartition { .. } => {
+                                "SNAPSHOT_RESTORE_TRUNCATION_BLOCKED"
+                            }
+                            SnapshotRestoreConflict::DisplacesLivePartition { .. } => {
+                                "SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED"
+                            }
+                        };
+                        return Err(GuardRejection {
+                            stage: "restore",
+                            error_code,
+                            message: conflict.to_string(),
+                            bitlocker_status: HelperBitLockerStatus::Unknown,
+                            diagnostics: None,
+                        });
+                    }
                 }
             }
         }
@@ -851,6 +935,10 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
     let mut target_boot_sector_is_ntfs = false;
 
     let resize_target = extract_resize_target_locator(plan);
+    let lightweight_target_off = extract_lightweight_target_offset(plan);
+    if let Some(off) = lightweight_target_off {
+        check_offsets.insert(off);
+    }
     if let Some((part_num, expected_off, expected_len)) = resize_target {
         let Some(target_part) = live
             .partitions
@@ -1041,7 +1129,7 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                         layer1_hit = Some((part_off, sig));
                     }
                     layer1_hits_by_offset.push((part_off, sig));
-                    if resize_target.is_none() {
+                    if resize_target.is_none() && lightweight_target_off.is_none() {
                         break;
                     }
                 } else {
@@ -1159,7 +1247,39 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
     };
 
     let mut disk_has_other_encrypted_or_unknown_volume = false;
-    let bitlocker_status = if let Some((_, expected_off, _)) = resize_target {
+    let bitlocker_status = if let Some(target_off) = lightweight_target_off {
+        let target_layer1_hit = layer1_hits_by_offset.iter().any(|(off, _)| *off == target_off);
+        let target_layer1_clean = layer1_verified_clean_offsets.contains(&target_off);
+        let target_vol = live.volumes.iter().find(|v| v.starting_offset == target_off);
+        match target_vol {
+            Some(v)
+                if v.bitlocker_probe == BitLockerProbeStatus::Locked
+                    || (v.bitlocker_probe == BitLockerProbeStatus::Unknown
+                        && v.bitlocker_diag
+                            .as_ref()
+                            .is_some_and(|d| d.protection_status == Some(2))
+                        && v.filesystem.is_none()) =>
+            {
+                HelperBitLockerStatus::Locked
+            }
+            Some(v)
+                if target_layer1_hit
+                    || v.bitlocker_probe == BitLockerProbeStatus::EncryptedOrActive =>
+            {
+                HelperBitLockerStatus::EncryptedOrUnlocked
+            }
+            Some(v)
+                if (v.bitlocker_probe == BitLockerProbeStatus::NotEncrypted && live.wmi_available)
+                    || (v.bitlocker_probe == BitLockerProbeStatus::UnlistedInWmi
+                        && live.wmi_available
+                        && target_layer1_clean) =>
+            {
+                HelperBitLockerStatus::NotEncrypted
+            }
+            None if target_layer1_hit => HelperBitLockerStatus::EncryptedOrUnlocked,
+            _ => HelperBitLockerStatus::Unknown,
+        }
+    } else if let Some((_, expected_off, _)) = resize_target {
         let target_layer1_hit = layer1_hits_by_offset
             .iter()
             .find(|(off, _)| *off == expected_off)
@@ -1228,11 +1348,14 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
     match bitlocker_status {
         HelperBitLockerStatus::NotEncrypted => {}
         HelperBitLockerStatus::Locked => {
-            if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun {
+            if plan.operation.is_disk_write()
+                || plan.operation.is_lightweight_volume_property_op()
+                || plan.operation == DiskOpKind::VerifyPlanDryRun
+            {
                 return Err(GuardRejection {
                     stage: "bitlocker",
                     error_code: "BITLOCKER_LOCKED_BLOCKED",
-                    message: "检测到目标卷/目标盘存在已锁定的 BitLocker 加密卷，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘".to_string(),
+                    message: "检测到目标卷/目标盘存在已锁定的 BitLocker 加密卷，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行操作".to_string(),
                     bitlocker_status,
                     diagnostics: Some(Box::new(diagnostics)),
                 });
@@ -1240,41 +1363,57 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
             warnings.push("目标盘存在已锁定的 BitLocker 卷，仅允许只读快照捕获".to_string());
         }
         HelperBitLockerStatus::EncryptedOrUnlocked => {
-            let detail = if let Some((off, sig)) = layer1_hit {
-                format!(
-                    "在偏移 0x{off:X} 分区引导扇区检测到 BitLocker 签名（{sig}），已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
-                )
+            if plan.operation.is_lightweight_volume_property_op() {
+                warnings.push(
+                    "目标卷已启用 BitLocker 且处于已解锁态；轻量卷属性操作仅以只读方式校验物理盘，已放行"
+                        .to_string(),
+                );
             } else {
-                "WMI Win32_EncryptableVolume 检测到目标卷存在 BitLocker 加密/挂起/等待激活/转换中/硬件加密状态，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
-                    .to_string()
-            };
-            if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun {
-                return Err(GuardRejection {
-                    stage: "bitlocker",
-                    error_code: "BITLOCKER_ACTIVE_BLOCKED",
-                    message: detail,
-                    bitlocker_status,
-                    diagnostics: Some(Box::new(diagnostics)),
-                });
+                let detail = if let Some((off, sig)) = layer1_hit {
+                    format!(
+                        "在偏移 0x{off:X} 分区引导扇区检测到 BitLocker 签名（{sig}），已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
+                    )
+                } else {
+                    "WMI Win32_EncryptableVolume 检测到目标卷存在 BitLocker 加密/挂起/等待激活/转换中/硬件加密状态，已硬拦截；请先在 Windows 中关闭/解密 BitLocker 后再执行写盘"
+                        .to_string()
+                };
+                if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun
+                {
+                    return Err(GuardRejection {
+                        stage: "bitlocker",
+                        error_code: "BITLOCKER_ACTIVE_BLOCKED",
+                        message: detail,
+                        bitlocker_status,
+                        diagnostics: Some(Box::new(diagnostics)),
+                    });
+                }
+                warnings.push(detail);
             }
-            warnings.push(detail);
         }
         HelperBitLockerStatus::Unknown => {
-            let detail = format_unknown_bitlocker_detail(
-                &live,
-                layer1_read_error,
-                &diagnostics.bitlocker.volume_probes,
-            );
-            if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun {
-                return Err(GuardRejection {
-                    stage: "bitlocker",
-                    error_code: "BITLOCKER_UNKNOWN_FAIL_CLOSED",
-                    message: detail,
-                    bitlocker_status,
-                    diagnostics: Some(Box::new(diagnostics)),
-                });
+            if plan.operation.is_lightweight_volume_property_op() {
+                warnings.push(
+                    "未完全确认目标卷 BitLocker 状态；轻量卷属性操作不写入物理盘表，将由后续卷句柄操作核验"
+                        .to_string(),
+                );
+            } else {
+                let detail = format_unknown_bitlocker_detail(
+                    &live,
+                    layer1_read_error,
+                    &diagnostics.bitlocker.volume_probes,
+                );
+                if plan.operation.is_disk_write() || plan.operation == DiskOpKind::VerifyPlanDryRun
+                {
+                    return Err(GuardRejection {
+                        stage: "bitlocker",
+                        error_code: "BITLOCKER_UNKNOWN_FAIL_CLOSED",
+                        message: detail,
+                        bitlocker_status,
+                        diagnostics: Some(Box::new(diagnostics)),
+                    });
+                }
+                warnings.push(format!("只读快照告警：{detail}"));
             }
-            warnings.push(format!("只读快照告警：{detail}"));
         }
     }
 

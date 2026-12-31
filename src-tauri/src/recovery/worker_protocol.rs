@@ -10,11 +10,14 @@
 //! - Generic over `S: Read + Write` so Windows and macOS CI run identical end-to-end tests.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use diskops_proto::{is_valid_sha256_hex, sanitize_sector_size, DiskFingerprint, PartitionStyle};
+
 use crate::recovery::ntfs::scanner::{VolumeBitmapView, MAX_BITMAP_BYTES};
+use crate::recovery::part_search::types::{ByteRange, DiskSearchGeometry};
 use crate::recovery::reader::{ReadFault, VolumeReader};
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RSRW";
@@ -29,6 +32,15 @@ pub const MAX_READ_AT_BYTES: usize = 8 * 1024 * 1024;
 pub const BITMAP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Hard upper bound for UTF-8 error/fault messages inside protocol frames.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+/// Hard upper bound for optional string fields inside [`PhysicalDiskOpenMeta`].
+pub const MAX_PHYSICAL_META_STRING_BYTES: usize = 512;
+/// Hard upper bound for partition interval lists inside [`PhysicalDiskOpenMeta`].
+pub const MAX_PHYSICAL_META_RANGES: usize = 1024;
+
+/// Canonical error prefix emitted when the worker exits cleanly after its 15-minute idle timeout.
+pub const ERR_WORKER_IDLE_DISCONNECTED: &str = "WORKER_IDLE_DISCONNECTED";
+/// Canonical error prefix emitted when a disk's 5-tuple fingerprint changed across open/reconnect.
+pub const ERR_DISK_FINGERPRINT_CHANGED: &str = "DISK_FINGERPRINT_CHANGED";
 
 // Request opcodes (client -> worker).
 pub const OP_PING: u16 = 0x0001;
@@ -37,6 +49,7 @@ pub const OP_READ_AT: u16 = 0x0003;
 pub const OP_QUERY_VOLUME_BITMAP: u16 = 0x0004;
 pub const OP_CLOSE_VOLUME: u16 = 0x0005;
 pub const OP_SHUTDOWN: u16 = 0x0006;
+pub const OP_OPEN_PHYSICAL_DISK: u16 = 0x0007;
 
 // Response opcodes (worker -> client).
 pub const OP_RESP_OK: u16 = 0x8001;
@@ -46,8 +59,20 @@ pub const OP_RESP_BITMAP_NONE: u16 = 0x8004;
 pub const OP_RESP_BITMAP_META: u16 = 0x8005;
 pub const OP_RESP_BITMAP_CHUNK: u16 = 0x8006;
 pub const OP_RESP_BITMAP_END: u16 = 0x8007;
+pub const OP_RESP_PHYSICAL_DISK_OPENED: u16 = 0x8008;
 pub const OP_RESP_READ_FAULT: u16 = 0x8010;
 pub const OP_RESP_ERROR: u16 = 0x80FF;
+
+// PhysicalDiskOpenMeta flag bits.
+const FLAG_READ_ONLY: u32 = 1 << 0;
+const FLAG_OFFLINE: u32 = 1 << 1;
+const FLAG_VIRTUAL_DISK: u32 = 1 << 2;
+const FLAG_LDM_DYNAMIC: u32 = 1 << 3;
+const FLAG_STORAGE_SPACES: u32 = 1 << 4;
+const FLAG_SYSTEM_DISK: u32 = 1 << 5;
+const FLAG_HAS_GPT_FIRST_USABLE_LBA: u32 = 1 << 6;
+const FLAG_HAS_GPT_LAST_USABLE_LBA: u32 = 1 << 7;
+const FLAGS_VALID_MASK: u32 = 0xFF;
 
 // ReadFault wire tags.
 const FAULT_MEDIA_ERROR: u8 = 1;
@@ -61,6 +86,7 @@ const ERR_ACCESS_DENIED: u8 = 1;
 const ERR_INVALID_REQUEST: u8 = 2;
 const ERR_NO_VOLUME_OPEN: u8 = 3;
 const ERR_IO: u8 = 4;
+const ERR_WORKER_IDLE: u8 = 5;
 
 /// Fixed-size 16-byte frame header (`magic[4] | version: u16 | opcode: u16 | req_id: u32 | payload_len: u32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +101,7 @@ pub struct FrameHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     Eof,
+    IdleTimeout,
     InvalidMagic,
     UnsupportedVersion(u16),
     FrameTooLarge { len: usize, max: usize },
@@ -88,6 +115,7 @@ impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Eof => write!(f, "IPC 通道已关闭"),
+            Self::IdleTimeout => write!(f, "只读提权助手空闲超时已正常退出"),
             Self::InvalidMagic => write!(f, "IPC 协议帧魔数无效"),
             Self::UnsupportedVersion(v) => write!(f, "IPC 协议版本不受支持：{v}"),
             Self::FrameTooLarge { len, max } => {
@@ -113,6 +141,49 @@ pub struct OpenedVolumeMeta {
     pub buffer_align_bytes: u32,
 }
 
+/// Physical disk geometry, 5-tuple fingerprint, flags, and live layout returned by
+/// `OP_RESP_PHYSICAL_DISK_OPENED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalDiskOpenMeta {
+    pub disk_size_bytes: u64,
+    pub logical_sector_size: u32,
+    pub physical_sector_size: u32,
+    pub buffer_align_bytes: u32,
+    pub fingerprint: DiskFingerprint,
+    pub is_read_only: bool,
+    pub is_offline: bool,
+    pub is_virtual_disk: bool,
+    pub is_ldm_dynamic: bool,
+    pub is_storage_spaces: bool,
+    pub is_system_disk: bool,
+    pub live_partitions: Vec<ByteRange>,
+    pub mbr_extended_containers: Vec<ByteRange>,
+    pub gpt_first_usable_lba: Option<u64>,
+    pub gpt_last_usable_lba: Option<u64>,
+}
+
+impl PhysicalDiskOpenMeta {
+    /// Converts physical-disk metadata into [`DiskSearchGeometry`] for `part_search`,
+    /// preserving partition style, live ranges, MBR extended containers, and GPT usable LBAs.
+    pub fn to_search_geometry(&self) -> DiskSearchGeometry {
+        DiskSearchGeometry {
+            disk_size_bytes: self.disk_size_bytes,
+            logical_sector_size: self.logical_sector_size,
+            partition_style: self.fingerprint.partition_style,
+            live_partitions: self.live_partitions.clone(),
+            mbr_extended_containers: self.mbr_extended_containers.clone(),
+            gpt_first_usable_lba: self.gpt_first_usable_lba,
+            gpt_last_usable_lba: self.gpt_last_usable_lba,
+        }
+    }
+}
+
+impl From<&PhysicalDiskOpenMeta> for DiskSearchGeometry {
+    fn from(meta: &PhysicalDiskOpenMeta) -> Self {
+        meta.to_search_geometry()
+    }
+}
+
 /// Worker-side error kind carried in `OP_RESP_ERROR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerErrorKind {
@@ -120,6 +191,7 @@ pub enum WorkerErrorKind {
     InvalidRequest,
     NoVolumeOpen,
     IoError,
+    WorkerIdleDisconnected,
 }
 
 /// Open failure classification for [`WorkerVolumeOpener`].
@@ -134,6 +206,7 @@ pub enum WorkerOpenError {
 pub enum WorkerRequest {
     Ping,
     OpenVolume { drive_letter: char },
+    OpenPhysicalDisk { disk_number: u32 },
     ReadAt { offset: u64, len: u32 },
     QueryVolumeBitmap,
     CloseVolume,
@@ -145,6 +218,7 @@ pub enum WorkerRequest {
 pub enum WorkerResponse {
     Ok,
     VolumeOpened(OpenedVolumeMeta),
+    PhysicalDiskOpened(Box<PhysicalDiskOpenMeta>),
     ReadData(Vec<u8>),
     BitmapNone,
     BitmapMeta {
@@ -160,10 +234,16 @@ pub enum WorkerResponse {
     },
 }
 
-/// Client-side error returned by [`RemoteVolumeClient`] and [`RemoteVolumeReader`].
+/// Client-side error returned by [`RemoteVolumeClient`], [`RemoteVolumeReader`], and
+/// [`RemotePhysicalDiskReader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
     AccessDenied(String),
+    WorkerIdleDisconnected(String),
+    FingerprintChanged {
+        mismatched_fields: Vec<&'static str>,
+        message: String,
+    },
     Disconnected(String),
     Protocol(String),
     WorkerIo(String),
@@ -173,6 +253,8 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AccessDenied(msg) => write!(f, "{msg}"),
+            Self::WorkerIdleDisconnected(msg) => write!(f, "{msg}"),
+            Self::FingerprintChanged { message, .. } => write!(f, "{message}"),
             Self::Disconnected(msg) => write!(f, "{msg}"),
             Self::Protocol(msg) => write!(f, "{msg}"),
             Self::WorkerIo(msg) => write!(f, "{msg}"),
@@ -267,6 +349,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<(FrameHeader, Vec<u8>), Pro
     match reader.read(&mut header_buf[..1]) {
         Ok(0) => return Err(ProtocolError::Eof),
         Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::TimedOut => return Err(ProtocolError::IdleTimeout),
         Err(e) => return Err(ProtocolError::Io(e.to_string())),
     }
     reader
@@ -337,6 +420,306 @@ fn read_bounded_utf8(buf: &[u8], off: usize) -> Result<String, ProtocolError> {
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
+fn push_opt_utf8(
+    out: &mut Vec<u8>,
+    value: Option<&str>,
+    max_len: usize,
+) -> Result<(), ProtocolError> {
+    match value {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(s) => {
+            if s.len() > max_len {
+                return Err(ProtocolError::MalformedPayload("物理盘元数据字符串超出上限"));
+            }
+            out.push(1);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+    }
+}
+
+fn read_opt_utf8_at(
+    buf: &[u8],
+    cursor: &mut usize,
+    max_len: usize,
+) -> Result<Option<String>, ProtocolError> {
+    let &tag = buf
+        .get(*cursor)
+        .ok_or(ProtocolError::MalformedPayload("可选字符串标记截断"))?;
+    *cursor = cursor
+        .checked_add(1)
+        .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+    match tag {
+        0 => Ok(None),
+        1 => {
+            let len = read_u32_le(buf, *cursor)? as usize;
+            if len > max_len {
+                return Err(ProtocolError::MalformedPayload("物理盘元数据字符串超出上限"));
+            }
+            let start = cursor
+                .checked_add(4)
+                .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+            let slice = buf
+                .get(start..end)
+                .ok_or(ProtocolError::MalformedPayload("可选字符串内容截断"))?;
+            let s = std::str::from_utf8(slice)
+                .map_err(|_| ProtocolError::MalformedPayload("物理盘元数据字符串非有效 UTF-8"))?;
+            *cursor = end;
+            Ok(Some(s.to_string()))
+        }
+        _ => Err(ProtocolError::MalformedPayload("可选字符串标记非法")),
+    }
+}
+
+fn push_byte_ranges(out: &mut Vec<u8>, ranges: &[ByteRange]) -> Result<(), ProtocolError> {
+    if ranges.len() > MAX_PHYSICAL_META_RANGES {
+        return Err(ProtocolError::MalformedPayload("分区区间数量超出上限"));
+    }
+    out.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+    for r in ranges {
+        if r.end < r.start {
+            return Err(ProtocolError::MalformedPayload("分区区间起止非法"));
+        }
+        out.extend_from_slice(&r.start.to_le_bytes());
+        out.extend_from_slice(&r.end.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn read_byte_ranges_at(buf: &[u8], cursor: &mut usize) -> Result<Vec<ByteRange>, ProtocolError> {
+    let count = read_u32_le(buf, *cursor)? as usize;
+    if count > MAX_PHYSICAL_META_RANGES {
+        return Err(ProtocolError::MalformedPayload("分区区间数量超出上限"));
+    }
+    *cursor = cursor
+        .checked_add(4)
+        .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+    let bytes_needed = count
+        .checked_mul(16)
+        .ok_or(ProtocolError::MalformedPayload("分区区间长度溢出"))?;
+    let end = cursor
+        .checked_add(bytes_needed)
+        .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+    let slice = buf
+        .get(*cursor..end)
+        .ok_or(ProtocolError::MalformedPayload("分区区间内容截断"))?;
+    let (chunks, _) = slice.as_chunks::<16>();
+    let mut out = Vec::with_capacity(count);
+    for c in chunks {
+        let start = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let range_end =
+            u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        if range_end < start {
+            return Err(ProtocolError::MalformedPayload("分区区间起止非法"));
+        }
+        out.push(ByteRange::new(start, range_end));
+    }
+    *cursor = end;
+    Ok(out)
+}
+
+fn is_valid_align_bytes(bytes: u32) -> bool {
+    (512..=65_536).contains(&bytes) && bytes.is_power_of_two()
+}
+
+/// Encodes [`PhysicalDiskOpenMeta`] into a compact little-endian binary payload.
+pub fn encode_physical_disk_open_meta(
+    meta: &PhysicalDiskOpenMeta,
+) -> Result<Vec<u8>, ProtocolError> {
+    if sanitize_sector_size(meta.logical_sector_size).is_none() {
+        return Err(ProtocolError::MalformedPayload("逻辑扇区大小非法"));
+    }
+    if !is_valid_align_bytes(meta.physical_sector_size)
+        || !is_valid_align_bytes(meta.buffer_align_bytes)
+    {
+        return Err(ProtocolError::MalformedPayload("物理扇区或缓冲区对齐参数非法"));
+    }
+    if !is_valid_sha256_hex(&meta.fingerprint.raw_layout_sha256) {
+        return Err(ProtocolError::MalformedPayload("raw_layout_sha256 格式非法"));
+    }
+
+    let mut flags = 0u32;
+    if meta.is_read_only {
+        flags |= FLAG_READ_ONLY;
+    }
+    if meta.is_offline {
+        flags |= FLAG_OFFLINE;
+    }
+    if meta.is_virtual_disk {
+        flags |= FLAG_VIRTUAL_DISK;
+    }
+    if meta.is_ldm_dynamic {
+        flags |= FLAG_LDM_DYNAMIC;
+    }
+    if meta.is_storage_spaces {
+        flags |= FLAG_STORAGE_SPACES;
+    }
+    if meta.is_system_disk {
+        flags |= FLAG_SYSTEM_DISK;
+    }
+    if meta.gpt_first_usable_lba.is_some() {
+        flags |= FLAG_HAS_GPT_FIRST_USABLE_LBA;
+    }
+    if meta.gpt_last_usable_lba.is_some() {
+        flags |= FLAG_HAS_GPT_LAST_USABLE_LBA;
+    }
+
+    let style_byte = match meta.fingerprint.partition_style {
+        PartitionStyle::Mbr => 0u8,
+        PartitionStyle::Gpt => 1u8,
+        PartitionStyle::Raw => 2u8,
+        PartitionStyle::Unknown => 3u8,
+    };
+
+    let mut out = Vec::with_capacity(
+        128 + meta.live_partitions.len() * 16 + meta.mbr_extended_containers.len() * 16,
+    );
+    out.extend_from_slice(&meta.disk_size_bytes.to_le_bytes());
+    out.extend_from_slice(&meta.logical_sector_size.to_le_bytes());
+    out.extend_from_slice(&meta.physical_sector_size.to_le_bytes());
+    out.extend_from_slice(&meta.buffer_align_bytes.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&meta.gpt_first_usable_lba.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&meta.gpt_last_usable_lba.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&meta.fingerprint.disk_length_bytes.to_le_bytes());
+    out.push(style_byte);
+    push_opt_utf8(
+        &mut out,
+        meta.fingerprint.serial_number.as_deref(),
+        MAX_PHYSICAL_META_STRING_BYTES,
+    )?;
+    push_opt_utf8(
+        &mut out,
+        meta.fingerprint.disk_id.as_deref(),
+        MAX_PHYSICAL_META_STRING_BYTES,
+    )?;
+    let sha_bytes = meta.fingerprint.raw_layout_sha256.as_bytes();
+    out.extend_from_slice(&(sha_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(sha_bytes);
+    push_byte_ranges(&mut out, &meta.live_partitions)?;
+    push_byte_ranges(&mut out, &meta.mbr_extended_containers)?;
+    if out.len() > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            len: out.len(),
+            max: MAX_FRAME_PAYLOAD_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Strictly decodes [`PhysicalDiskOpenMeta`] with full bounds, enum, and SHA-256 checks.
+pub fn decode_physical_disk_open_meta(payload: &[u8]) -> Result<PhysicalDiskOpenMeta, ProtocolError> {
+    let mut cursor = 0usize;
+    let disk_size_bytes = read_u64_le(payload, cursor)?;
+    cursor += 8;
+    let logical_sector_size = read_u32_le(payload, cursor)?;
+    cursor += 4;
+    if sanitize_sector_size(logical_sector_size).is_none() {
+        return Err(ProtocolError::MalformedPayload("逻辑扇区大小非法"));
+    }
+    let physical_sector_size = read_u32_le(payload, cursor)?;
+    cursor += 4;
+    let buffer_align_bytes = read_u32_le(payload, cursor)?;
+    cursor += 4;
+    if !is_valid_align_bytes(physical_sector_size) || !is_valid_align_bytes(buffer_align_bytes) {
+        return Err(ProtocolError::MalformedPayload("物理扇区或缓冲区对齐参数非法"));
+    }
+    let flags = read_u32_le(payload, cursor)?;
+    cursor += 4;
+    if (flags & !FLAGS_VALID_MASK) != 0 {
+        return Err(ProtocolError::MalformedPayload("物理盘状态标志包含未知位"));
+    }
+    let first_lba_raw = read_u64_le(payload, cursor)?;
+    cursor += 8;
+    let last_lba_raw = read_u64_le(payload, cursor)?;
+    cursor += 8;
+    let fp_disk_length_bytes = read_u64_le(payload, cursor)?;
+    cursor += 8;
+    let &style_byte = payload
+        .get(cursor)
+        .ok_or(ProtocolError::MalformedPayload("分区表样式字节截断"))?;
+    cursor += 1;
+    let partition_style = match style_byte {
+        0 => PartitionStyle::Mbr,
+        1 => PartitionStyle::Gpt,
+        2 => PartitionStyle::Raw,
+        3 => PartitionStyle::Unknown,
+        _ => return Err(ProtocolError::MalformedPayload("分区表样式非法")),
+    };
+    let serial_number =
+        read_opt_utf8_at(payload, &mut cursor, MAX_PHYSICAL_META_STRING_BYTES)?;
+    let disk_id = read_opt_utf8_at(payload, &mut cursor, MAX_PHYSICAL_META_STRING_BYTES)?;
+    let sha_len = read_u32_le(payload, cursor)? as usize;
+    cursor += 4;
+    if sha_len != 64 {
+        return Err(ProtocolError::MalformedPayload("raw_layout_sha256 长度必须为 64"));
+    }
+    let sha_end = cursor
+        .checked_add(sha_len)
+        .ok_or(ProtocolError::MalformedPayload("偏移溢出"))?;
+    let sha_slice = payload
+        .get(cursor..sha_end)
+        .ok_or(ProtocolError::MalformedPayload("raw_layout_sha256 内容截断"))?;
+    let sha_str = std::str::from_utf8(sha_slice)
+        .map_err(|_| ProtocolError::MalformedPayload("raw_layout_sha256 非有效 UTF-8"))?;
+    if !is_valid_sha256_hex(sha_str) {
+        return Err(ProtocolError::MalformedPayload("raw_layout_sha256 格式非法"));
+    }
+    cursor = sha_end;
+
+    let live_partitions = read_byte_ranges_at(payload, &mut cursor)?;
+    let mbr_extended_containers = read_byte_ranges_at(payload, &mut cursor)?;
+    if cursor != payload.len() {
+        return Err(ProtocolError::MalformedPayload("PhysicalDiskOpened 包含多余尾随字节"));
+    }
+
+    Ok(PhysicalDiskOpenMeta {
+        disk_size_bytes,
+        logical_sector_size,
+        physical_sector_size,
+        buffer_align_bytes,
+        fingerprint: DiskFingerprint {
+            serial_number,
+            disk_length_bytes: fp_disk_length_bytes,
+            partition_style,
+            disk_id,
+            raw_layout_sha256: sha_str.to_string(),
+        },
+        is_read_only: (flags & FLAG_READ_ONLY) != 0,
+        is_offline: (flags & FLAG_OFFLINE) != 0,
+        is_virtual_disk: (flags & FLAG_VIRTUAL_DISK) != 0,
+        is_ldm_dynamic: (flags & FLAG_LDM_DYNAMIC) != 0,
+        is_storage_spaces: (flags & FLAG_STORAGE_SPACES) != 0,
+        is_system_disk: (flags & FLAG_SYSTEM_DISK) != 0,
+        live_partitions,
+        mbr_extended_containers,
+        gpt_first_usable_lba: ((flags & FLAG_HAS_GPT_FIRST_USABLE_LBA) != 0)
+            .then_some(first_lba_raw),
+        gpt_last_usable_lba: ((flags & FLAG_HAS_GPT_LAST_USABLE_LBA) != 0).then_some(last_lba_raw),
+    })
+}
+
+/// Verifies a physical disk's live 5-tuple fingerprint against `expected`, returning
+/// `ClientError::FingerprintChanged` tagged with `ERR_DISK_FINGERPRINT_CHANGED` on drift.
+pub fn verify_physical_disk_fingerprint(
+    expected: &DiskFingerprint,
+    actual: &DiskFingerprint,
+) -> Result<(), ClientError> {
+    expected
+        .verify_against(actual)
+        .map_err(|mismatch| ClientError::FingerprintChanged {
+            message: format!("{ERR_DISK_FINGERPRINT_CHANGED}: {mismatch}"),
+            mismatched_fields: mismatch.mismatched_fields,
+        })
+}
+
 /// Decodes a request `(header, payload)` into a typed [`WorkerRequest`].
 pub fn decode_request(header: &FrameHeader, payload: &[u8]) -> Result<WorkerRequest, ProtocolError> {
     match header.opcode {
@@ -352,6 +735,16 @@ pub fn decode_request(header: &FrameHeader, payload: &[u8]) -> Result<WorkerRequ
             }
             Ok(WorkerRequest::OpenVolume {
                 drive_letter: (payload[0] as char).to_ascii_uppercase(),
+            })
+        }
+        OP_OPEN_PHYSICAL_DISK => {
+            if payload.len() != 4 {
+                return Err(ProtocolError::MalformedPayload(
+                    "OpenPhysicalDisk 载荷必须为 4 字节",
+                ));
+            }
+            Ok(WorkerRequest::OpenPhysicalDisk {
+                disk_number: read_u32_le(payload, 0)?,
             })
         }
         OP_READ_AT => {
@@ -427,6 +820,10 @@ pub fn decode_response(
                 sector_size: read_u32_le(&payload, 8)?,
                 buffer_align_bytes: read_u32_le(&payload, 12)?,
             }))
+        }
+        OP_RESP_PHYSICAL_DISK_OPENED => {
+            let meta = decode_physical_disk_open_meta(&payload)?;
+            Ok(WorkerResponse::PhysicalDiskOpened(Box::new(meta)))
         }
         OP_RESP_READ_DATA => {
             if payload.len() > MAX_READ_AT_BYTES {
@@ -538,6 +935,7 @@ pub fn decode_response(
                 ERR_INVALID_REQUEST => WorkerErrorKind::InvalidRequest,
                 ERR_NO_VOLUME_OPEN => WorkerErrorKind::NoVolumeOpen,
                 ERR_IO => WorkerErrorKind::IoError,
+                ERR_WORKER_IDLE => WorkerErrorKind::WorkerIdleDisconnected,
                 _ => return Err(ProtocolError::MalformedPayload("未知 Worker 错误类别")),
             };
             let message = read_bounded_utf8(&payload, 1)?;
@@ -610,6 +1008,7 @@ fn encode_worker_error(kind: WorkerErrorKind, message: &str) -> Vec<u8> {
         WorkerErrorKind::InvalidRequest => ERR_INVALID_REQUEST,
         WorkerErrorKind::NoVolumeOpen => ERR_NO_VOLUME_OPEN,
         WorkerErrorKind::IoError => ERR_IO,
+        WorkerErrorKind::WorkerIdleDisconnected => ERR_WORKER_IDLE,
     };
     let mut out = Vec::with_capacity(16 + message.len().min(MAX_ERROR_MESSAGE_BYTES));
     out.push(tag);
@@ -629,7 +1028,7 @@ pub trait WorkerVolumeHandle: VolumeReader {
     }
 }
 
-/// Factory opening a read-only [`WorkerVolumeHandle`] inside the worker loop.
+/// Factory opening a read-only [`WorkerVolumeHandle`] or physical disk inside the worker loop.
 pub trait WorkerVolumeOpener {
     type Volume: WorkerVolumeHandle;
 
@@ -638,16 +1037,41 @@ pub trait WorkerVolumeOpener {
         drive_letter: char,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<Self::Volume, WorkerOpenError>;
+
+    fn open_physical_disk(
+        &mut self,
+        _disk_number: u32,
+        _cancel_flag: Arc<AtomicBool>,
+    ) -> Result<(Box<dyn VolumeReader>, PhysicalDiskOpenMeta), WorkerOpenError> {
+        Err(WorkerOpenError::Io(
+            "当前只读提权助手未启用物理磁盘直读通道".to_string(),
+        ))
+    }
+}
+
+enum ActiveTarget<V: WorkerVolumeHandle> {
+    Volume(V),
+    PhysicalDisk(Box<dyn VolumeReader>),
+}
+
+impl<V: WorkerVolumeHandle> ActiveTarget<V> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+        match self {
+            Self::Volume(v) => v.read_at(offset, buf),
+            Self::PhysicalDisk(d) => d.read_at(offset, buf),
+        }
+    }
 }
 
 /// Runs the strictly read-only worker request loop on any duplex stream.
-/// Guarantees any opened volume handle is dropped on `CloseVolume`, `Shutdown`, EOF, or error.
+/// Guarantees any opened volume or physical disk handle is dropped on `CloseVolume`,
+/// `Shutdown`, EOF, idle timeout, or error.
 pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
     stream: &mut S,
     opener: &mut O,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<(), ProtocolError> {
-    let mut active_volume: Option<O::Volume> = None;
+    let mut active_target: Option<ActiveTarget<O::Volume>> = None;
     let mut scratch: Vec<u8> = Vec::new();
 
     loop {
@@ -655,7 +1079,7 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
             Ok(pair) => pair,
             Err(ProtocolError::Eof) => break,
             Err(err) => {
-                drop(active_volume);
+                drop(active_target);
                 return Err(err);
             }
         };
@@ -666,7 +1090,7 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                 let err_payload =
                     encode_worker_error(WorkerErrorKind::InvalidRequest, &err.to_string());
                 let _ = write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload);
-                drop(active_volume);
+                drop(active_target);
                 return Err(err);
             }
         };
@@ -676,15 +1100,15 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                 write_frame(stream, OP_RESP_OK, header.req_id, &[])?;
             }
             WorkerRequest::OpenVolume { drive_letter } => {
-                // Ensure any previous volume handle is released immediately before opening anew.
-                active_volume = None;
+                // Ensure any previous volume or physical disk handle is released first.
+                active_target = None;
                 match opener.open_volume(drive_letter, Arc::clone(&cancel_flag)) {
                     Ok(vol) => {
                         let mut resp = [0u8; 16];
                         resp[0..8].copy_from_slice(&vol.volume_size().to_le_bytes());
                         resp[8..12].copy_from_slice(&vol.sector_size().to_le_bytes());
                         resp[12..16].copy_from_slice(&vol.buffer_align_bytes().to_le_bytes());
-                        active_volume = Some(vol);
+                        active_target = Some(ActiveTarget::Volume(vol));
                         write_frame(stream, OP_RESP_VOLUME_OPENED, header.req_id, &resp)?;
                     }
                     Err(WorkerOpenError::AccessDenied(msg)) => {
@@ -697,10 +1121,41 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                     }
                 }
             }
+            WorkerRequest::OpenPhysicalDisk { disk_number } => {
+                // Release any previously held volume or physical disk handle before opening anew.
+                active_target = None;
+                match opener.open_physical_disk(disk_number, Arc::clone(&cancel_flag)) {
+                    Ok((disk, meta)) => match encode_physical_disk_open_meta(&meta) {
+                        Ok(resp_payload) => {
+                            active_target = Some(ActiveTarget::PhysicalDisk(disk));
+                            write_frame(
+                                stream,
+                                OP_RESP_PHYSICAL_DISK_OPENED,
+                                header.req_id,
+                                &resp_payload,
+                            )?;
+                        }
+                        Err(err) => {
+                            drop(disk);
+                            let err_payload =
+                                encode_worker_error(WorkerErrorKind::IoError, &err.to_string());
+                            write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                        }
+                    },
+                    Err(WorkerOpenError::AccessDenied(msg)) => {
+                        let err_payload = encode_worker_error(WorkerErrorKind::AccessDenied, &msg);
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    }
+                    Err(WorkerOpenError::Io(msg)) => {
+                        let err_payload = encode_worker_error(WorkerErrorKind::IoError, &msg);
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                    }
+                }
+            }
             WorkerRequest::ReadAt { offset, len } => {
-                let Some(vol) = active_volume.as_mut() else {
+                let Some(target) = active_target.as_mut() else {
                     let err_payload =
-                        encode_worker_error(WorkerErrorKind::NoVolumeOpen, "尚未打开只读卷句柄");
+                        encode_worker_error(WorkerErrorKind::NoVolumeOpen, "尚未打开只读卷或物理盘句柄");
                     write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
                     continue;
                 };
@@ -713,7 +1168,7 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                 if scratch.len() < want {
                     scratch.resize(want, 0);
                 }
-                match vol.read_at(offset, &mut scratch[..want]) {
+                match target.read_at(offset, &mut scratch[..want]) {
                     Ok(n) => {
                         let valid_n = n.min(want);
                         write_frame(stream, OP_RESP_READ_DATA, header.req_id, &scratch[..valid_n])?;
@@ -725,11 +1180,24 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                 }
             }
             WorkerRequest::QueryVolumeBitmap => {
-                let Some(vol) = active_volume.as_mut() else {
-                    let err_payload =
-                        encode_worker_error(WorkerErrorKind::NoVolumeOpen, "尚未打开只读卷句柄");
-                    write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
-                    continue;
+                let vol = match active_target.as_mut() {
+                    Some(ActiveTarget::Volume(v)) => v,
+                    Some(ActiveTarget::PhysicalDisk(_)) => {
+                        let err_payload = encode_worker_error(
+                            WorkerErrorKind::InvalidRequest,
+                            "物理磁盘句柄不支持查询逻辑卷位图",
+                        );
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                        continue;
+                    }
+                    None => {
+                        let err_payload = encode_worker_error(
+                            WorkerErrorKind::NoVolumeOpen,
+                            "尚未打开只读卷句柄",
+                        );
+                        write_frame(stream, OP_RESP_ERROR, header.req_id, &err_payload)?;
+                        continue;
+                    }
                 };
                 if cancel_flag.load(Ordering::SeqCst) {
                     write_frame(stream, OP_RESP_BITMAP_NONE, header.req_id, &[])?;
@@ -753,18 +1221,18 @@ pub fn serve_worker_loop<S: Read + Write, O: WorkerVolumeOpener>(
                 }
             }
             WorkerRequest::CloseVolume => {
-                active_volume = None;
+                active_target = None;
                 write_frame(stream, OP_RESP_OK, header.req_id, &[])?;
             }
             WorkerRequest::Shutdown => {
-                active_volume = None;
+                active_target = None;
                 let _ = write_frame(stream, OP_RESP_OK, header.req_id, &[]);
                 break;
             }
         }
     }
 
-    drop(active_volume);
+    drop(active_target);
     Ok(())
 }
 
@@ -789,6 +1257,11 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
         self.broken
     }
 
+    #[cfg(any(windows, test))]
+    pub fn stream_ref(&self) -> &S {
+        &self.stream
+    }
+
     fn alloc_req_id(&mut self) -> u32 {
         let id = self.next_req_id;
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
@@ -798,6 +1271,9 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
     fn map_transport_err(&mut self, err: ProtocolError) -> ClientError {
         self.broken = true;
         match err {
+            ProtocolError::IdleTimeout => ClientError::WorkerIdleDisconnected(format!(
+                "{ERR_WORKER_IDLE_DISCONNECTED}: 只读提权助手因 15 分钟空闲已自动退出，请重试以重新建立连接"
+            )),
             ProtocolError::Eof | ProtocolError::Io(_) => {
                 ClientError::Disconnected(
                     "只读提权助手连接已断开，已自动清理失效连接。请再次点击操作以重新请求 UAC 只读授权。"
@@ -862,6 +1338,23 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
                 self.broken = true;
                 Err(ClientError::Protocol(
                     "OpenVolume 返回了意外的响应帧".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub fn open_physical_disk(
+        &mut self,
+        disk_number: u32,
+    ) -> Result<PhysicalDiskOpenMeta, ClientError> {
+        let req_payload = disk_number.to_le_bytes();
+        match self.send_and_recv(OP_OPEN_PHYSICAL_DISK, &req_payload)?.1 {
+            WorkerResponse::PhysicalDiskOpened(meta) => Ok(*meta),
+            WorkerResponse::Error { kind, message } => Err(map_worker_error(kind, message)),
+            _ => {
+                self.broken = true;
+                Err(ClientError::Protocol(
+                    "OpenPhysicalDisk 返回了意外的响应帧".to_string(),
                 ))
             }
         }
@@ -1024,9 +1517,111 @@ impl<S: Read + Write> RemoteVolumeClient<S> {
 fn map_worker_error(kind: WorkerErrorKind, message: String) -> ClientError {
     match kind {
         WorkerErrorKind::AccessDenied => ClientError::AccessDenied(message),
+        WorkerErrorKind::WorkerIdleDisconnected => ClientError::WorkerIdleDisconnected(message),
         WorkerErrorKind::InvalidRequest
         | WorkerErrorKind::NoVolumeOpen
         | WorkerErrorKind::IoError => ClientError::WorkerIo(message),
+    }
+}
+
+/// RAII remote `VolumeReader` guard for a physical disk (`\\.\PhysicalDriveN`).
+/// Guarantees `CloseVolume` is sent immediately on normal completion, fingerprint mismatch,
+/// error, cancel, or unwind so the elevated worker never holds the physical disk handle open.
+pub struct RemotePhysicalDiskReader<'a, S: Read + Write> {
+    client: &'a mut RemoteVolumeClient<S>,
+    meta: PhysicalDiskOpenMeta,
+    scannable_bytes: u64,
+    cancel_flag: Arc<AtomicBool>,
+    closed: bool,
+}
+
+impl<'a, S: Read + Write> RemotePhysicalDiskReader<'a, S> {
+    pub fn open(
+        client: &'a mut RemoteVolumeClient<S>,
+        disk_number: u32,
+        expected_fingerprint: Option<&DiskFingerprint>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self, ClientError> {
+        let meta = client.open_physical_disk(disk_number)?;
+        let sector = u64::from(meta.logical_sector_size.max(1));
+        let scannable_bytes = meta.disk_size_bytes - (meta.disk_size_bytes % sector);
+        let guard = Self {
+            client,
+            meta,
+            scannable_bytes,
+            cancel_flag,
+            closed: false,
+        };
+        if let Some(expected) = expected_fingerprint {
+            // If verification fails, dropping `guard` immediately sends OP_CLOSE_VOLUME.
+            verify_physical_disk_fingerprint(expected, &guard.meta.fingerprint)?;
+        }
+        Ok(guard)
+    }
+
+    pub fn meta(&self) -> &PhysicalDiskOpenMeta {
+        &self.meta
+    }
+
+    pub fn close(mut self) -> Result<(), ClientError> {
+        self.closed = true;
+        if self.client.is_broken() {
+            return Ok(());
+        }
+        self.client.close_volume()
+    }
+}
+
+impl<S: Read + Write> Drop for RemotePhysicalDiskReader<'_, S> {
+    fn drop(&mut self) {
+        if !self.closed && !self.client.is_broken() {
+            let _ = self.client.close_volume();
+        }
+    }
+}
+
+impl<S: Read + Write> VolumeReader for RemotePhysicalDiskReader<'_, S> {
+    fn volume_size(&self) -> u64 {
+        self.scannable_bytes
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.meta.logical_sector_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let sector_usize = usize::try_from(self.meta.logical_sector_size.max(1)).unwrap_or(512);
+        let max_chunk = if MAX_READ_AT_BYTES >= sector_usize {
+            MAX_READ_AT_BYTES - (MAX_READ_AT_BYTES % sector_usize)
+        } else {
+            MAX_READ_AT_BYTES
+        };
+        let mut total = 0usize;
+        while total < buf.len() {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Err(ReadFault::Cancelled);
+            }
+            let remaining = buf.len() - total;
+            let step = remaining.min(max_chunk);
+            let cur_off = offset
+                .checked_add(total as u64)
+                .ok_or(ReadFault::OutOfBounds {
+                    offset,
+                    len: buf.len(),
+                    volume_size: self.scannable_bytes,
+                })?;
+            let n = self
+                .client
+                .read_at_chunk(cur_off, &mut buf[total..total + step])?;
+            total += n;
+            if n < step {
+                break;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -1116,5 +1711,576 @@ impl<S: Read + Write> VolumeReader for RemoteVolumeReader<'_, S> {
             }
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use diskops_proto::{compute_raw_layout_sha256, DiskFingerprint, PartitionStyle};
+
+    use super::*;
+    use crate::recovery::part_search::{
+        compute_unallocated_gaps, disk_search_geometry_from_meta, types::ByteRange,
+    };
+    use crate::recovery::reader::SliceVolumeReader;
+
+    const ONE_MIB: u64 = 1_048_576;
+
+    fn sample_gpt_meta() -> PhysicalDiskOpenMeta {
+        let raw_layout = vec![0x42u8; 48 + 144];
+        let fp = DiskFingerprint::from_raw_layout(
+            Some("  WD-TEST-98765  "),
+            64 * ONE_MIB,
+            PartitionStyle::Gpt,
+            Some("12345678-9abc-def0-1122-334455667788".to_string()),
+            &raw_layout,
+        );
+        PhysicalDiskOpenMeta {
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 4096,
+            physical_sector_size: 4096,
+            buffer_align_bytes: 4096,
+            fingerprint: fp,
+            is_read_only: true,
+            is_offline: false,
+            is_virtual_disk: true,
+            is_ldm_dynamic: true,
+            is_storage_spaces: true,
+            is_system_disk: true,
+            live_partitions: vec![
+                ByteRange::new(ONE_MIB, 17 * ONE_MIB),
+                ByteRange::new(20 * ONE_MIB, 40 * ONE_MIB),
+            ],
+            mbr_extended_containers: Vec::new(),
+            gpt_first_usable_lba: Some(6),
+            gpt_last_usable_lba: Some(16_378),
+        }
+    }
+
+    fn sample_mbr_meta() -> PhysicalDiskOpenMeta {
+        let raw_layout = vec![0x55u8; 48 + 2 * 144];
+        let fp = DiskFingerprint::from_raw_layout(
+            None,
+            64 * ONE_MIB,
+            PartitionStyle::Mbr,
+            Some("0xAABBCCDD".to_string()),
+            &raw_layout,
+        );
+        PhysicalDiskOpenMeta {
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            buffer_align_bytes: 4096,
+            fingerprint: fp,
+            is_read_only: false,
+            is_offline: true,
+            is_virtual_disk: false,
+            is_ldm_dynamic: false,
+            is_storage_spaces: false,
+            is_system_disk: false,
+            live_partitions: vec![ByteRange::new(ONE_MIB, 9 * ONE_MIB)],
+            mbr_extended_containers: vec![ByteRange::new(16 * ONE_MIB, 32 * ONE_MIB)],
+            gpt_first_usable_lba: None,
+            gpt_last_usable_lba: None,
+        }
+    }
+
+    fn encode_full_frame(opcode: u16, req_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        write_frame(&mut buf, opcode, req_id, payload).expect("write frame");
+        buf
+    }
+
+    #[test]
+    fn open_physical_disk_request_and_response_round_trip() {
+        let req_frame = encode_full_frame(OP_OPEN_PHYSICAL_DISK, 7, &3u32.to_le_bytes());
+        let (req_id, req) = decode_request_frame(&req_frame).expect("decode open physical disk");
+        assert_eq!(req_id, 7);
+        assert_eq!(req, WorkerRequest::OpenPhysicalDisk { disk_number: 3 });
+
+        for meta in [sample_gpt_meta(), sample_mbr_meta()] {
+            let payload = encode_physical_disk_open_meta(&meta).expect("encode meta");
+            let resp_frame = encode_full_frame(OP_RESP_PHYSICAL_DISK_OPENED, 7, &payload);
+            let (resp_id, resp) =
+                decode_response_frame(&resp_frame).expect("decode physical disk opened");
+            assert_eq!(resp_id, 7);
+            match resp {
+                WorkerResponse::PhysicalDiskOpened(decoded) => assert_eq!(*decoded, meta),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn physical_disk_frames_reject_truncated_malformed_and_oversized_payloads() {
+        // Wrong request lengths for OP_OPEN_PHYSICAL_DISK.
+        for bad_len in [0usize, 3, 5] {
+            let frame = encode_full_frame(OP_OPEN_PHYSICAL_DISK, 1, &vec![0u8; bad_len]);
+            assert!(
+                decode_request_frame(&frame).is_err(),
+                "expected error for OpenPhysicalDisk len={bad_len}"
+            );
+        }
+
+        let valid = sample_gpt_meta();
+        let encoded = encode_physical_disk_open_meta(&valid).expect("encode valid meta");
+
+        // Every strict prefix truncation must fail cleanly without panicking.
+        for cut in 0..encoded.len() {
+            let frame = encode_full_frame(OP_RESP_PHYSICAL_DISK_OPENED, 2, &encoded[..cut]);
+            assert!(
+                decode_response_frame(&frame).is_err(),
+                "expected truncation rejection at byte {cut}"
+            );
+        }
+
+        // Trailing garbage byte must be rejected.
+        let mut with_tail = encoded.clone();
+        with_tail.push(0xAA);
+        assert!(decode_physical_disk_open_meta(&with_tail).is_err());
+
+        // Invalid logical sector size (0 and 513).
+        for bad_sec in [0u32, 513] {
+            let mut mutated = encoded.clone();
+            mutated[8..12].copy_from_slice(&bad_sec.to_le_bytes());
+            assert!(decode_physical_disk_open_meta(&mutated).is_err());
+        }
+
+        // Unknown status flag bit.
+        let mut bad_flags = encoded.clone();
+        bad_flags[20..24].copy_from_slice(&0x0100u32.to_le_bytes());
+        assert!(decode_physical_disk_open_meta(&bad_flags).is_err());
+
+        // Invalid partition_style tag.
+        let mut bad_style = encoded.clone();
+        bad_style[48] = 99;
+        assert!(decode_physical_disk_open_meta(&bad_style).is_err());
+
+        // Invalid Option presence tag for serial_number.
+        let mut bad_opt = encoded.clone();
+        bad_opt[49] = 2;
+        assert!(decode_physical_disk_open_meta(&bad_opt).is_err());
+
+        // Oversized serial_number string length.
+        let mut big_str = encoded.clone();
+        big_str[50..54].copy_from_slice(&((MAX_PHYSICAL_META_STRING_BYTES + 1) as u32).to_le_bytes());
+        assert!(decode_physical_disk_open_meta(&big_str).is_err());
+
+        // Uppercase/invalid raw_layout_sha256 rejected on encode and decode.
+        let mut bad_sha = valid.clone();
+        bad_sha.fingerprint.raw_layout_sha256 = "A".repeat(64);
+        assert!(encode_physical_disk_open_meta(&bad_sha).is_err());
+
+        // Short raw_layout_sha256 rejected on decode.
+        let mut short_sha = encoded.clone();
+        let sha_len_off = encoded.len() - 64 - 4 - (4 + valid.live_partitions.len() * 16) - 4;
+        short_sha[sha_len_off..sha_len_off + 4].copy_from_slice(&32u32.to_le_bytes());
+        assert!(decode_physical_disk_open_meta(&short_sha).is_err());
+
+        // Oversized range count (> MAX_PHYSICAL_META_RANGES).
+        let mut big_ranges = Vec::with_capacity(encoded.len());
+        let ranges_off = encoded.len() - (4 + valid.live_partitions.len() * 16) - 4;
+        big_ranges.extend_from_slice(&encoded[..ranges_off]);
+        big_ranges.extend_from_slice(&((MAX_PHYSICAL_META_RANGES + 1) as u32).to_le_bytes());
+        assert!(decode_physical_disk_open_meta(&big_ranges).is_err());
+
+        // Inverted ByteRange (end < start).
+        let mut inverted = valid.clone();
+        inverted.mbr_extended_containers = vec![ByteRange::new(20, 10)];
+        assert!(encode_physical_disk_open_meta(&inverted).is_err());
+        let mut inverted_wire = encoded.clone();
+        let first_range_off = ranges_off + 4;
+        inverted_wire[first_range_off..first_range_off + 8].copy_from_slice(&100u64.to_le_bytes());
+        inverted_wire[first_range_off + 8..first_range_off + 16]
+            .copy_from_slice(&50u64.to_le_bytes());
+        assert!(decode_physical_disk_open_meta(&inverted_wire).is_err());
+
+        // Frame payload header claiming > MAX_FRAME_PAYLOAD_BYTES rejected before allocation.
+        let mut huge_hdr = encode_frame_header(FrameHeader {
+            version: PROTOCOL_VERSION,
+            opcode: OP_RESP_PHYSICAL_DISK_OPENED,
+            req_id: 9,
+            payload_len: (MAX_FRAME_PAYLOAD_BYTES as u32) + 1,
+        });
+        huge_hdr[0..4].copy_from_slice(&PROTOCOL_MAGIC);
+        assert!(matches!(
+            decode_frame_header(&huge_hdr),
+            Err(ProtocolError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn physical_disk_meta_converts_to_search_geometry_preserving_mbr_extended_containers() {
+        let gpt_meta = sample_gpt_meta();
+        let gpt_geom = disk_search_geometry_from_meta(&gpt_meta);
+        assert_eq!(gpt_geom, gpt_meta.to_search_geometry());
+        assert_eq!(gpt_geom, DiskSearchGeometry::from(&gpt_meta));
+        assert_eq!(gpt_geom.partition_style, PartitionStyle::Gpt);
+        assert_eq!(gpt_geom.gpt_first_usable_lba, Some(6));
+        assert_eq!(gpt_geom.gpt_last_usable_lba, Some(16_378));
+        assert_eq!(gpt_geom.live_partitions, gpt_meta.live_partitions);
+
+        let mbr_meta = sample_mbr_meta();
+        let mbr_geom = disk_search_geometry_from_meta(&mbr_meta);
+        assert_eq!(mbr_geom.partition_style, PartitionStyle::Mbr);
+        assert_eq!(
+            mbr_geom.mbr_extended_containers,
+            vec![ByteRange::new(16 * ONE_MIB, 32 * ONE_MIB)]
+        );
+        assert!(mbr_geom.is_state_b());
+
+        let gaps = compute_unallocated_gaps(&mbr_geom);
+        assert_eq!(
+            gaps,
+            vec![
+                ByteRange::new(0, ONE_MIB),
+                ByteRange::new(9 * ONE_MIB, 16 * ONE_MIB),
+                ByteRange::new(32 * ONE_MIB, 64 * ONE_MIB),
+            ]
+        );
+        assert!(gaps
+            .iter()
+            .all(|g| !g.overlaps(&ByteRange::new(16 * ONE_MIB, 32 * ONE_MIB))));
+    }
+
+    struct SharedPipeBuf {
+        queue: VecDeque<u8>,
+        closed: bool,
+    }
+
+    struct DuplexStream {
+        rx: Arc<(Mutex<SharedPipeBuf>, Condvar)>,
+        tx: Arc<(Mutex<SharedPipeBuf>, Condvar)>,
+    }
+
+    impl Drop for DuplexStream {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.tx;
+            if let Ok(mut guard) = lock.lock() {
+                guard.closed = true;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    impl Read for DuplexStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.rx;
+            let mut guard = lock.lock().map_err(|_| io::Error::other("lock poisoned"))?;
+            while guard.queue.is_empty() {
+                if guard.closed {
+                    return Ok(0);
+                }
+                guard = cvar
+                    .wait(guard)
+                    .map_err(|_| io::Error::other("lock poisoned"))?;
+            }
+            let n = buf.len().min(guard.queue.len());
+            for dst in &mut buf[..n] {
+                if let Some(b) = guard.queue.pop_front() {
+                    *dst = b;
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for DuplexStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.tx;
+            let mut guard = lock.lock().map_err(|_| io::Error::other("lock poisoned"))?;
+            if guard.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+            }
+            guard.queue.extend(buf);
+            cvar.notify_all();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn duplex_pair() -> (DuplexStream, DuplexStream) {
+        let a = Arc::new((
+            Mutex::new(SharedPipeBuf {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let b = Arc::new((
+            Mutex::new(SharedPipeBuf {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        (
+            DuplexStream {
+                rx: Arc::clone(&a),
+                tx: Arc::clone(&b),
+            },
+            DuplexStream { rx: b, tx: a },
+        )
+    }
+
+    struct TrackingDiskHandle {
+        data: Arc<Vec<u8>>,
+        sector_size: u32,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackingDiskHandle {
+        fn drop(&mut self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VolumeReader for TrackingDiskHandle {
+        fn volume_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.sector_size
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadFault> {
+            SliceVolumeReader::new(&self.data, self.sector_size)?.read_at(offset, buf)
+        }
+    }
+
+    struct DummyVol;
+    impl VolumeReader for DummyVol {
+        fn volume_size(&self) -> u64 {
+            0
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> Result<usize, ReadFault> {
+            Ok(0)
+        }
+    }
+    impl WorkerVolumeHandle for DummyVol {}
+
+    struct MockDiskOpener {
+        data: Arc<Vec<u8>>,
+        meta: Arc<Mutex<PhysicalDiskOpenMeta>>,
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl WorkerVolumeOpener for MockDiskOpener {
+        type Volume = DummyVol;
+
+        fn open_volume(
+            &mut self,
+            _drive_letter: char,
+            _cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self::Volume, WorkerOpenError> {
+            Ok(DummyVol)
+        }
+
+        fn open_physical_disk(
+            &mut self,
+            _disk_number: u32,
+            _cancel_flag: Arc<AtomicBool>,
+        ) -> Result<(Box<dyn VolumeReader>, PhysicalDiskOpenMeta), WorkerOpenError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let meta = self.meta.lock().expect("lock meta").clone();
+            let handle = TrackingDiskHandle {
+                data: Arc::clone(&self.data),
+                sector_size: meta.logical_sector_size,
+                closes: Arc::clone(&self.closes),
+            };
+            Ok((Box::new(handle), meta))
+        }
+    }
+
+    struct IdleTimeoutReader;
+    impl Read for IdleTimeoutReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"))
+        }
+    }
+    impl Write for IdleTimeoutReader {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn idle_timeout_is_distinct_and_reconnect_checks_fingerprint_drift() {
+        // 1) IdleTimeout maps to WorkerIdleDisconnected (distinct from Disconnected / WorkerIo).
+        let mut idle_client = RemoteVolumeClient::new(IdleTimeoutReader);
+        match idle_client.ping() {
+            Err(ClientError::WorkerIdleDisconnected(msg)) => {
+                assert!(msg.starts_with(ERR_WORKER_IDLE_DISCONNECTED));
+            }
+            other => panic!("expected WorkerIdleDisconnected, got {other:?}"),
+        }
+
+        // Wire-level ERR_WORKER_IDLE round-trip also stays distinct.
+        let err_payload = encode_worker_error(
+            WorkerErrorKind::WorkerIdleDisconnected,
+            "WORKER_IDLE_DISCONNECTED: idle",
+        );
+        let err_frame = encode_full_frame(OP_RESP_ERROR, 1, &err_payload);
+        let (_, decoded_err) = decode_response_frame(&err_frame).expect("decode idle err");
+        assert!(matches!(
+            decoded_err,
+            WorkerResponse::Error {
+                kind: WorkerErrorKind::WorkerIdleDisconnected,
+                ..
+            }
+        ));
+
+        // 2) Short-lease open/read/drop and reconnect with unchanged vs drifted 5-tuple fingerprint.
+        let mut disk_bytes = vec![0u8; 8192];
+        disk_bytes[..5].copy_from_slice(b"HELLO");
+        let base_meta = PhysicalDiskOpenMeta {
+            disk_size_bytes: disk_bytes.len() as u64,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            buffer_align_bytes: 4096,
+            fingerprint: DiskFingerprint::from_raw_layout(
+                Some("SN-LEASE-01"),
+                disk_bytes.len() as u64,
+                PartitionStyle::Mbr,
+                Some("0x11223344".to_string()),
+                &[1u8; 48],
+            ),
+            is_read_only: false,
+            is_offline: false,
+            is_virtual_disk: true,
+            is_ldm_dynamic: false,
+            is_storage_spaces: false,
+            is_system_disk: false,
+            live_partitions: Vec::new(),
+            mbr_extended_containers: Vec::new(),
+            gpt_first_usable_lba: None,
+            gpt_last_usable_lba: None,
+        };
+        let expected_fp = base_meta.fingerprint.clone();
+
+        let meta_cell = Arc::new(Mutex::new(base_meta.clone()));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+
+        let (client_s, mut server_s) = duplex_pair();
+        let mut opener = MockDiskOpener {
+            data: Arc::new(disk_bytes),
+            meta: Arc::clone(&meta_cell),
+            opens: Arc::clone(&opens),
+            closes: Arc::clone(&closes),
+        };
+        let srv = std::thread::spawn(move || {
+            serve_worker_loop(&mut server_s, &mut opener, Arc::new(AtomicBool::new(false)))
+        });
+
+        let mut client = RemoteVolumeClient::new(client_s);
+        // Normal lease: read then Drop immediately closes handle.
+        {
+            let mut reader = RemotePhysicalDiskReader::open(
+                &mut client,
+                1,
+                Some(&expected_fp),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect("open physical disk");
+            assert_eq!(reader.sector_size(), 512);
+            let mut sector = [0u8; 512];
+            assert_eq!(reader.read_at(0, &mut sector).expect("read sector 0"), 512);
+            assert_eq!(&sector[..5], b"HELLO");
+        }
+        client.ping().expect("barrier ping after drop");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+        // Mutate raw_layout_sha256 before reconnect: must fail with ERR_DISK_FINGERPRINT_CHANGED
+        // and STILL immediately close the remote handle!
+        {
+            let mut m = meta_cell.lock().expect("lock meta");
+            m.fingerprint.raw_layout_sha256 = compute_raw_layout_sha256(&[2u8; 48]);
+        }
+        match RemotePhysicalDiskReader::open(
+            &mut client,
+            1,
+            Some(&expected_fp),
+            Arc::new(AtomicBool::new(false)),
+        ) {
+            Err(ClientError::FingerprintChanged {
+                mismatched_fields,
+                message,
+            }) => {
+                assert_eq!(mismatched_fields, vec!["raw_layout_sha256"]);
+                assert!(message.starts_with(ERR_DISK_FINGERPRINT_CHANGED));
+            }
+            Ok(_) => panic!("expected FingerprintChanged error"),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        client.ping().expect("barrier ping after mismatch drop");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
+
+        client.shutdown().expect("shutdown");
+        srv.join().expect("join server").expect("server exit ok");
+
+        // All 5 individual fingerprint fields are detected.
+        for (mutated_fp, expected_field) in [
+            (
+                DiskFingerprint {
+                    serial_number: Some("SN-OTHER".to_string()),
+                    ..expected_fp.clone()
+                },
+                "serial_number",
+            ),
+            (
+                DiskFingerprint {
+                    disk_length_bytes: 9999,
+                    ..expected_fp.clone()
+                },
+                "disk_length_bytes",
+            ),
+            (
+                DiskFingerprint {
+                    partition_style: PartitionStyle::Gpt,
+                    ..expected_fp.clone()
+                },
+                "partition_style",
+            ),
+            (
+                DiskFingerprint {
+                    disk_id: Some("0xDEADBEEF".to_string()),
+                    ..expected_fp.clone()
+                },
+                "disk_id",
+            ),
+            (
+                DiskFingerprint {
+                    raw_layout_sha256: compute_raw_layout_sha256(&[9u8; 48]),
+                    ..expected_fp.clone()
+                },
+                "raw_layout_sha256",
+            ),
+        ] {
+            match verify_physical_disk_fingerprint(&expected_fp, &mutated_fp) {
+                Err(ClientError::FingerprintChanged {
+                    mismatched_fields, ..
+                }) => assert_eq!(mismatched_fields, vec![expected_field]),
+                other => panic!("expected mismatch on {expected_field}, got {other:?}"),
+            }
+        }
     }
 }

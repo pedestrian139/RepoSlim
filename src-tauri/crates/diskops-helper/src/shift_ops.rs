@@ -1681,6 +1681,7 @@ where
             resize_result: None,
             shift_result: Some(shift_res),
             convert_result: None,
+        crud_result: None,
         },
         Err(err_receipt) => *err_receipt,
     }
@@ -1966,6 +1967,7 @@ where
                 resize_result: None,
                 shift_result: Some(shift_res),
                 convert_result: None,
+        crud_result: None,
             }
         }
         Err(err_receipt) => *err_receipt,
@@ -3040,6 +3042,7 @@ where
         resize_result: None,
         shift_result: Some(final_shift_res),
         convert_result: None,
+        crud_result: None,
     }
 }
 

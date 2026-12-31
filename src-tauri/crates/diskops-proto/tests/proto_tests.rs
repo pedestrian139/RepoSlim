@@ -483,6 +483,7 @@ fn oneshot_ipc_roundtrip_nonce_check_and_frame_cap() {
             resize_result: None,
             shift_result: None,
             convert_result: None,
+            crud_result: None,
         })
     });
 
@@ -616,6 +617,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     resize_result: None,
                     shift_result: None,
                     convert_result: None,
+            crud_result: None,
                 }
             },
         )
@@ -668,6 +670,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     resize_result: None,
                     shift_result: None,
                     convert_result: None,
+            crud_result: None,
                 }
             },
         )

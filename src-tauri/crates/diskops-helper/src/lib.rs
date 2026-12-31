@@ -13,6 +13,8 @@
 pub mod block_device;
 pub mod convert_codec;
 pub mod convert_ops;
+pub mod crud_codec;
+pub mod crud_ops;
 pub mod guards;
 pub mod resize_ops;
 pub mod shift_ops;

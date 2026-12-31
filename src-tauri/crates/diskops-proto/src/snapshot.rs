@@ -81,6 +81,7 @@ pub enum SnapshotSourceOp {
     ReclaimRightToLeft,
     ConvertMbrToGpt,
     ConvertGptToMbr,
+    SetPartitionHidden,
 }
 
 /// Captured partition geometry entry stored alongside raw sectors (backward-compatible optional metadata).
