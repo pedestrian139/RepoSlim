@@ -15,7 +15,7 @@ pub mod commands;
 mod win_client;
 
 pub use diskops_proto::{
-    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult,
+    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult, CrudOpResult,
     DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpProgress,
     DiskOpReceipt, HelperBitLockerStatus, HelperPipeMessage, PartitionLocator, PartitionShrinkPath,
     PartitionStyle, ResizeOpResult, RollbackScope, ShiftJournalPhase, ShiftJournalRecord,

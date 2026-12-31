@@ -16,3 +16,10 @@ pub use types::{
     DiskSearchGeometry, LiveDirEntry, LiveDirListing, PartSearchError, PartSearchProgress,
     PartSearchResult, PartitionCandidate, SearchMode, WritebackEligibility,
 };
+
+/// Pure cross-platform glue converting worker physical-disk metadata into [`DiskSearchGeometry`].
+pub fn disk_search_geometry_from_meta(
+    meta: &crate::recovery::worker_protocol::PhysicalDiskOpenMeta,
+) -> DiskSearchGeometry {
+    meta.to_search_geometry()
+}

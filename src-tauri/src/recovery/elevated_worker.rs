@@ -17,8 +17,11 @@ use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use diskops_proto::DiskFingerprint;
+
 use crate::recovery::ntfs::scanner::VolumeBitmapView;
 use crate::recovery::reader::VolumeReader;
+use crate::recovery::worker_protocol::PhysicalDiskOpenMeta;
 
 /// CLI flag intercepted at the very top of `main.rs` before initializing Tauri/WebView2.
 pub const RECOVERY_WORKER_ARG: &str = "--recovery-elevated-worker";
@@ -85,6 +88,24 @@ impl ElevatedWorkerManager {
         self.inner
             .with_remote_volume_for_io(drive_letter, cancel_flag, f)
     }
+
+    /// Short-lease read-only access to `\\.\PhysicalDriveN`: reuses a local handle when the
+    /// current process is already elevated, otherwise borrows the handle from the elevated worker,
+    /// verifies optional `expected_fingerprint` to block TOCTOU drift on open/reconnect, and
+    /// immediately releases the handle via RAII on return, error, or panic.
+    pub fn with_remote_physical_disk<T, F>(
+        &self,
+        disk_number: u32,
+        expected_fingerprint: Option<&DiskFingerprint>,
+        cancel_flag: Arc<AtomicBool>,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut dyn VolumeReader, &PhysicalDiskOpenMeta) -> Result<T, String>,
+    {
+        self.inner
+            .with_remote_physical_disk(disk_number, expected_fingerprint, cancel_flag, f)
+    }
 }
 
 #[cfg(windows)]
@@ -125,16 +146,20 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+    use diskops_proto::DiskFingerprint;
+
     use super::RECOVERY_WORKER_ARG;
-    use crate::migrator::elevated::USER_CANCELLED_UAC_CODE;
+    use crate::migrator::elevated::{is_current_process_elevated, USER_CANCELLED_UAC_CODE};
     use crate::recovery::ntfs::scanner::VolumeBitmapView;
     use crate::recovery::reader::VolumeReader;
+    use crate::recovery::win_disk::{with_open_physical_disk, WinPhysicalDiskReader};
     use crate::recovery::win_volume::{
         SleepInhibitGuard, ThreadPriorityGuard, WinVolumeReader,
     };
     use crate::recovery::worker_protocol::{
-        serve_worker_loop, ClientError, RemoteVolumeClient, RemoteVolumeReader, WorkerOpenError,
-        WorkerVolumeHandle, WorkerVolumeOpener,
+        serve_worker_loop, ClientError, PhysicalDiskOpenMeta, ProtocolError,
+        RemotePhysicalDiskReader, RemoteVolumeClient, RemoteVolumeReader, WorkerOpenError,
+        WorkerVolumeHandle, WorkerVolumeOpener, ERR_WORKER_IDLE_DISCONNECTED,
     };
     use crate::rules::strip_verbatim_prefix;
 
@@ -145,6 +170,7 @@ mod imp {
         fn GetNamedPipeServerProcessId(pipe: HANDLE, server_process_id: *mut u32) -> BOOL;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> BOOL;
         fn GetProcessId(process: HANDLE) -> u32;
+        fn GetExitCodeProcess(hprocess: HANDLE, lpexitcode: *mut u32) -> BOOL;
         fn OpenProcess(desired_access: u32, inherit_handle: BOOL, process_id: u32) -> HANDLE;
         fn OpenEventW(desired_access: u32, inherit_handle: BOOL, lp_name: *const u16) -> HANDLE;
     }
@@ -153,6 +179,8 @@ mod imp {
     const PIPE_BUFFER_BYTES: u32 = 262_144;
     const CONNECT_TIMEOUT_MS: u32 = 15_000;
     const WORKER_IDLE_TIMEOUT_MS: u32 = 15 * 60 * 1000;
+    const WORKER_EXIT_IDLE_TIMEOUT: u32 = 10;
+    const STILL_ACTIVE: u32 = 259;
     const PIPE_NAME_PREFIX: &str = r"\\.\pipe\RepoSlim_Recovery_";
     const CANCEL_EVENT_PREFIX: &str = r"Local\RepoSlim_RecCancel_";
     /// Restricts IPC pipe and cancel event strictly to owner and Built-in Administrators
@@ -416,6 +444,16 @@ mod imp {
         io_timeout_ms: u32,
     }
 
+    impl OverlappedPipeStream {
+        fn peer_exit_code(&self) -> Option<u32> {
+            let proc_h = self.peer_process.as_ref()?.raw();
+            let mut code: u32 = 0;
+            // SAFETY: proc_h is a valid owned process handle from ShellExecuteExW.
+            let ok = unsafe { GetExitCodeProcess(proc_h, &mut code) };
+            (ok != 0 && code != STILL_ACTIVE).then_some(code)
+        }
+    }
+
     impl Drop for OverlappedPipeStream {
         fn drop(&mut self) {
             if self.is_server && !self.pipe.raw().is_null() && self.pipe.raw() != INVALID_HANDLE_VALUE
@@ -529,6 +567,7 @@ mod imp {
     struct ActiveWorkerConn {
         client: RemoteVolumeClient<OverlappedPipeStream>,
         cancel_event_raw: Arc<CancelEventHandle>,
+        last_active_at: Instant,
     }
 
     struct CancelEventHandle(SendHandle);
@@ -633,16 +672,31 @@ mod imp {
             slot: &'a mut Option<ActiveWorkerConn>,
         ) -> Result<&'a mut ActiveWorkerConn, String> {
             if slot.is_some() {
-                let alive = slot
-                    .as_mut()
-                    .map(|active| active.client.ping().is_ok())
-                    .unwrap_or(false);
+                let (alive, is_idle_exit) = if let Some(active) = slot.as_mut() {
+                    if active.client.ping().is_ok() {
+                        active.last_active_at = Instant::now();
+                        (true, false)
+                    } else {
+                        let idle = active.client.stream_ref().peer_exit_code()
+                            == Some(WORKER_EXIT_IDLE_TIMEOUT)
+                            || active.last_active_at.elapsed()
+                                >= Duration::from_millis(u64::from(WORKER_IDLE_TIMEOUT_MS));
+                        (false, idle)
+                    }
+                } else {
+                    (false, false)
+                };
                 if alive {
                     return slot
                         .as_mut()
                         .ok_or_else(|| "只读提权助手状态异常".to_string());
                 }
                 self.clear_disconnected_locked(slot);
+                if is_idle_exit {
+                    return Err(format!(
+                        "{ERR_WORKER_IDLE_DISCONNECTED}: 只读提权助手因 15 分钟空闲已自动退出并释放句柄，请重试以重新建立连接"
+                    ));
+                }
                 return Err(
                     "只读提权助手连接已断开，已自动清理失效连接。请再次点击操作以重新请求 UAC 只读授权。"
                         .to_string(),
@@ -694,6 +748,7 @@ mod imp {
             *slot = Some(ActiveWorkerConn {
                 client,
                 cancel_event_raw: cancel_event,
+                last_active_at: Instant::now(),
             });
             slot.as_mut()
                 .ok_or_else(|| "只读提权助手初始化状态异常".to_string())
@@ -765,6 +820,8 @@ mod imp {
             active.cancel_event_raw.reset();
             if active.client.is_broken() {
                 self.clear_disconnected_locked(&mut slot);
+            } else {
+                active.last_active_at = Instant::now();
             }
             result
         }
@@ -798,6 +855,53 @@ mod imp {
             active.cancel_event_raw.reset();
             if active.client.is_broken() {
                 self.clear_disconnected_locked(&mut slot);
+            } else {
+                active.last_active_at = Instant::now();
+            }
+            result
+        }
+
+        pub(super) fn with_remote_physical_disk<T, F>(
+            &self,
+            disk_number: u32,
+            expected_fingerprint: Option<&DiskFingerprint>,
+            cancel_flag: Arc<AtomicBool>,
+            f: F,
+        ) -> Result<T, String>
+        where
+            F: FnOnce(&mut dyn VolumeReader, &PhysicalDiskOpenMeta) -> Result<T, String>,
+        {
+            // Local elevated fallback: skip redundant UAC elevation when already admin.
+            if is_current_process_elevated() {
+                return with_open_physical_disk(disk_number, expected_fingerprint, cancel_flag, f);
+            }
+
+            let _sleep_guard = SleepInhibitGuard::acquire();
+            let mut slot = self
+                .conn
+                .lock()
+                .map_err(|_| "只读提权助手状态锁异常".to_string())?;
+            let active = self.ensure_connected_locked(&mut slot)?;
+            active.cancel_event_raw.reset();
+
+            let result = match RemotePhysicalDiskReader::open(
+                &mut active.client,
+                disk_number,
+                expected_fingerprint,
+                Arc::clone(&cancel_flag),
+            ) {
+                Ok(mut reader) => {
+                    let meta = reader.meta().clone();
+                    f(&mut reader, &meta)
+                    // `reader` drops here and sends CloseVolume immediately.
+                }
+                Err(err) => Err(map_client_err(err)),
+            };
+            active.cancel_event_raw.reset();
+            if active.client.is_broken() {
+                self.clear_disconnected_locked(&mut slot);
+            } else {
+                active.last_active_at = Instant::now();
             }
             result
         }
@@ -805,6 +909,14 @@ mod imp {
 
     fn map_client_err(err: ClientError) -> String {
         match err {
+            ClientError::WorkerIdleDisconnected(msg) => {
+                if msg.starts_with(ERR_WORKER_IDLE_DISCONNECTED) {
+                    msg
+                } else {
+                    format!("{ERR_WORKER_IDLE_DISCONNECTED}: {msg}")
+                }
+            }
+            ClientError::FingerprintChanged { message, .. } => message,
             ClientError::Disconnected(msg) => format!("DISCONNECTED:{msg}"),
             other => other.to_string(),
         }
@@ -845,6 +957,32 @@ mod imp {
                     WorkerOpenError::Io(err.message)
                 }
             })
+        }
+
+        fn open_physical_disk(
+            &mut self,
+            disk_number: u32,
+            cancel_flag: Arc<AtomicBool>,
+        ) -> Result<(Box<dyn VolumeReader>, PhysicalDiskOpenMeta), WorkerOpenError> {
+            // Sync flag to current event state so a prior cancelled op never poisons the new one.
+            // SAFETY: valid cancel event handle owned by worker.
+            let signaled =
+                unsafe { WaitForSingleObject(self.cancel_event_raw.0.raw(), 0) } == WAIT_OBJECT_0;
+            cancel_flag.store(signaled, Ordering::SeqCst);
+
+            let reader = WinPhysicalDiskReader::open_checked(disk_number, cancel_flag).map_err(
+                |err| {
+                    if err.access_denied {
+                        WorkerOpenError::AccessDenied(err.message)
+                    } else {
+                        WorkerOpenError::Io(err.message)
+                    }
+                },
+            )?;
+            let meta = reader
+                .query_physical_disk_metadata()
+                .map_err(WorkerOpenError::Io)?;
+            Ok((Box::new(reader), meta))
         }
     }
 
@@ -1001,7 +1139,8 @@ mod imp {
             cancel_event_raw: Arc::clone(&cancel_event),
         };
 
-        let _ = serve_worker_loop(&mut pipe_stream, &mut opener, Arc::clone(&worker_cancel_flag));
+        let loop_res =
+            serve_worker_loop(&mut pipe_stream, &mut opener, Arc::clone(&worker_cancel_flag));
 
         stop_event.signal();
         drop(pipe_stream);
@@ -1009,7 +1148,11 @@ mod imp {
         if let Some(wd) = watchdog_handle {
             let _ = wd.join();
         }
-        0
+        if matches!(loop_res, Err(ProtocolError::IdleTimeout)) {
+            WORKER_EXIT_IDLE_TIMEOUT as i32
+        } else {
+            0
+        }
     }
 }
 
@@ -1019,8 +1162,11 @@ mod imp {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
+    use diskops_proto::DiskFingerprint;
+
     use crate::recovery::ntfs::scanner::VolumeBitmapView;
     use crate::recovery::reader::VolumeReader;
+    use crate::recovery::worker_protocol::PhysicalDiskOpenMeta;
 
     #[derive(Default)]
     pub(super) struct ManagerInner;
@@ -1061,6 +1207,19 @@ mod imp {
             F: FnOnce(&mut dyn VolumeReader) -> Result<T, String>,
         {
             Err("当前平台暂不支持原生只读 NTFS / exFAT 逻辑卷读取".to_string())
+        }
+
+        pub(super) fn with_remote_physical_disk<T, F>(
+            &self,
+            _disk_number: u32,
+            _expected_fingerprint: Option<&DiskFingerprint>,
+            _cancel_flag: Arc<AtomicBool>,
+            _f: F,
+        ) -> Result<T, String>
+        where
+            F: FnOnce(&mut dyn VolumeReader, &PhysicalDiskOpenMeta) -> Result<T, String>,
+        {
+            Err("当前平台暂不支持原生只读物理磁盘访问".to_string())
         }
     }
 

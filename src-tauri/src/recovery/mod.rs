@@ -12,6 +12,7 @@ pub mod ntfs;
 pub mod part_search;
 pub mod reader;
 pub mod recycle_bin;
+pub mod win_disk;
 pub mod win_volume;
 pub mod worker_protocol;
 

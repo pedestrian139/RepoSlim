@@ -726,5 +726,6 @@ where
             restored_mount_points,
             verified_live_style,
         }),
+        crud_result: None,
     }
 }

@@ -22,6 +22,12 @@ pub enum RollbackScope {
     NonSystemPartitionShift,
     /// Online single-partition right-shrink/right-grow (allows cross-disk or same-disk unaffected online volume).
     OnlinePartitionResize,
+    /// Single-partition table attribute change (e.g. GPT hidden bit): allows cross-disk or same-disk
+    /// unaffected online volume, strictly forbidding target partition, network, and reparse paths.
+    SinglePartitionTableChange,
+    /// Snapshot-exempt lightweight volume property operations (label / drive letter only).
+    /// Partition-table-mutating operations are strictly forbidden from downgrading to this scope.
+    NoSnapshotRequired,
 }
 
 /// Platform-resolved facts about the backup path and target disk fed into [`evaluate_rollback_policy`].
@@ -60,6 +66,7 @@ pub enum RollbackPolicyError {
     BackupVolumeAffectedByOperation,
     SameDiskForbiddenForWholeDiskOp { target_disk: u32 },
     SameDiskRequiresUnaffectedOnlineSystemVolume { target_disk: u32 },
+    NoSnapshotScopeForbiddenForSnapshot,
 }
 
 impl fmt::Display for RollbackPolicyError {
@@ -85,6 +92,10 @@ impl fmt::Display for RollbackPolicyError {
             Self::SameDiskRequiresUnaffectedOnlineSystemVolume { target_disk } => write!(
                 f,
                 "单盘非系统分区平移仅允许将快照存放在同盘({target_disk})未受影响的联机系统卷目录，或独立异盘"
+            ),
+            Self::NoSnapshotScopeForbiddenForSnapshot => write!(
+                f,
+                "RollbackScope::NoSnapshotRequired 仅用于免快照轻量卷操作，禁止用于分区表变更或快照落盘"
             ),
         }
     }
@@ -134,13 +145,16 @@ pub fn evaluate_rollback_policy(
                 )
             }
         }
-        RollbackScope::OnlinePartitionResize => {
+        RollbackScope::OnlinePartitionResize | RollbackScope::SinglePartitionTableChange => {
             if !touches_target_disk {
                 Ok(RollbackPolicyDecision::CrossDiskBackup)
             } else {
                 // Target volume itself and reparse/symlink paths are already hard-blocked above.
                 Ok(RollbackPolicyDecision::SameDiskOnlineOtherVolume)
             }
+        }
+        RollbackScope::NoSnapshotRequired => {
+            Err(RollbackPolicyError::NoSnapshotScopeForbiddenForSnapshot)
         }
     }
 }

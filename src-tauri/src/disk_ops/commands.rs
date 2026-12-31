@@ -17,11 +17,14 @@ use tauri::{Emitter, Manager};
 
 use diskops_proto::plan::MAX_OP_ID_LEN;
 use diskops_proto::{
-    constant_time_eq, decode_and_verify_shift_journal, decode_and_verify_snapshot,
-    validate_shift_disk_serial_requirement, BitLockerDiagnostics, DiskFingerprint, DiskOpKind,
-    DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt, HelperBitLockerStatus, RollbackScope,
-    ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
+    canonicalize_drive_letter, constant_time_eq, decode_and_verify_shift_journal,
+    decode_and_verify_snapshot, validate_shift_disk_serial_requirement, BitLockerDiagnostics,
+    DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt, HelperBitLockerStatus,
+    RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION,
+    SNAPSHOT_EXTENSION,
 };
+#[cfg(windows)]
+use diskops_proto::validate_assignable_drive_letter;
 #[cfg(any(windows, test))]
 use diskops_proto::{DiskOpProgress, PartitionStyle};
 #[cfg(windows)]
@@ -136,6 +139,8 @@ pub struct DiskOpsPreflightReport {
     pub helper_available: bool,
     #[serde(default)]
     pub helper_status_note: Option<String>,
+    #[serde(default)]
+    pub user_session_occupied_letters: Vec<String>,
     pub checked_at_ms: u64,
 }
 
@@ -341,7 +346,8 @@ fn validate_plan_paths(plan: &DiskOpPlan) -> Result<(), String> {
             }
         }
         DiskOpKind::ConvertMbrToGpt { backup_path }
-        | DiskOpKind::ConvertGptToMbr { backup_path } => {
+        | DiskOpKind::ConvertGptToMbr { backup_path }
+        | DiskOpKind::SetPartitionHidden { backup_path, .. } => {
             validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
         }
         DiskOpKind::VerifyMetadataSnapshot | DiskOpKind::RestoreMetadataSnapshot => {
@@ -358,9 +364,14 @@ fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
     match op {
         DiskOpKind::VerifyPlanDryRun
         | DiskOpKind::CreateMetadataSnapshot
-        | DiskOpKind::VerifyMetadataSnapshot => DiskOpsRiskLevel::Low,
-        DiskOpKind::OnlineGrowPartition { .. } => DiskOpsRiskLevel::Medium,
-        DiskOpKind::OnlineShrinkPartition { .. } => DiskOpsRiskLevel::High,
+        | DiskOpKind::VerifyMetadataSnapshot
+        | DiskOpKind::ChangeVolumeLabel { .. } => DiskOpsRiskLevel::Low,
+        DiskOpKind::OnlineGrowPartition { .. } | DiskOpKind::ChangeDriveLetter { .. } => {
+            DiskOpsRiskLevel::Medium
+        }
+        DiskOpKind::OnlineShrinkPartition { .. } | DiskOpKind::SetPartitionHidden { .. } => {
+            DiskOpsRiskLevel::High
+        }
         DiskOpKind::OnlineShiftPartitionRight { .. }
         | DiskOpKind::ResumePartitionShift { .. }
         | DiskOpKind::ReclaimRightPartitionToLeft { .. }
@@ -368,6 +379,97 @@ fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
         | DiskOpKind::ConvertGptToMbr { .. }
         | DiskOpKind::RestoreMetadataSnapshot => DiskOpsRiskLevel::Critical,
     }
+}
+
+/// Collects drive letters currently occupied in the non-elevated main-process user session.
+pub fn collect_user_session_occupied_letters() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        crate::disk_ops::win_client::query_user_session_drive_letters()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns `true` when `diskops_preflight_plan` should skip spawning an elevated
+/// `VerifyPlanDryRun` helper (avoids double UAC prompts and whole-disk BitLocker false rejects
+/// on lightweight volume label / drive letter updates).
+pub fn should_skip_elevated_dry_run(op: &DiskOpKind) -> bool {
+    op.is_lightweight_volume_property_op()
+}
+
+/// Collects drive letters to audit against `migrator` journal/ledger state for a DiskOps plan.
+pub fn collect_migrator_audit_drive_letters(
+    plan: &DiskOpPlan,
+    live: Option<&LocalDiskPreflightSnapshot>,
+) -> Vec<String> {
+    let mut drive_letters = std::collections::BTreeSet::new();
+    match &plan.operation {
+        DiskOpKind::ChangeDriveLetter {
+            target,
+            expected_old_drive_letter,
+            new_drive_letter,
+            ..
+        } => {
+            if let Some(old_c) = expected_old_drive_letter
+                .as_deref()
+                .and_then(canonicalize_drive_letter)
+            {
+                drive_letters.insert(old_c);
+            }
+            if let Some(new_c) = new_drive_letter
+                .as_deref()
+                .and_then(canonicalize_drive_letter)
+            {
+                drive_letters.insert(new_c);
+            }
+            if let Some(snap) = live {
+                for p in &snap.layout.partitions {
+                    if p.partition_number == target.partition_number
+                        || p.starting_offset == target.expected_starting_offset
+                    {
+                        if let Some(drv) = p.drive_letter.as_deref().and_then(canonicalize_drive_letter)
+                        {
+                            drive_letters.insert(drv);
+                        }
+                    }
+                }
+            }
+        }
+        DiskOpKind::SetPartitionHidden { target, .. } => {
+            if let Some(snap) = live {
+                for p in &snap.layout.partitions {
+                    if p.partition_number == target.partition_number
+                        || p.starting_offset == target.expected_starting_offset
+                    {
+                        if let Some(drv) = p.drive_letter.as_deref().and_then(canonicalize_drive_letter)
+                        {
+                            drive_letters.insert(drv);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(snap) = live {
+                for vol in &snap.layout.volumes {
+                    if vol.has_drive_letter && !vol.drive_letter.trim().is_empty() {
+                        drive_letters.insert(vol.drive_letter.clone());
+                    }
+                }
+                for part in &snap.layout.partitions {
+                    if let Some(ref drv) = part.drive_letter {
+                        if !drv.trim().is_empty() {
+                            drive_letters.insert(drv.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drive_letters.into_iter().collect()
 }
 
 fn is_winre_partition_entry(part: &DiskPartitionEntry) -> bool {
@@ -570,7 +672,7 @@ pub fn evaluate_local_preflight(
                     blocking: true,
                 });
             }
-            if plan.operation.is_disk_write() && layout.disk_attributes.is_read_only {
+            if plan.operation.requires_cross_process_mutex() && layout.disk_attributes.is_read_only {
                 blockers.push(DiskOpsPreflightIssue {
                     code: "DISK_READ_ONLY".to_string(),
                     title: "目标磁盘处于只读状态".to_string(),
@@ -578,7 +680,7 @@ pub fn evaluate_local_preflight(
                     blocking: true,
                 });
             }
-            if plan.operation.is_disk_write() && layout.disk_attributes.is_offline {
+            if plan.operation.requires_cross_process_mutex() && layout.disk_attributes.is_offline {
                 blockers.push(DiskOpsPreflightIssue {
                     code: "DISK_OFFLINE".to_string(),
                     title: "目标磁盘处于脱机状态".to_string(),
@@ -615,7 +717,7 @@ pub fn evaluate_local_preflight(
                         code: "DIRTY_VOLUME".to_string(),
                         title: format!("检测到脏卷（Dirty Bit）：{}", vol.drive_letter),
                         detail: format!("写盘前请先排查并修复文件系统异常（建议命令：{cmd_hint}）。"),
-                        blocking: plan.operation.is_disk_write(),
+                        blocking: plan.operation.mutates_partition_table(),
                     };
                     if issue.blocking {
                         blockers.push(issue);
@@ -625,8 +727,24 @@ pub fn evaluate_local_preflight(
                 }
             }
 
-            // 5. BitLocker check
-            if plan.operation.is_disk_write() {
+            // 5. BitLocker check (tiered: lightweight volume ops allow unlocked BitLocker)
+            if plan.operation.is_lightweight_volume_property_op() {
+                if bitlocker_status == HelperBitLockerStatus::Locked {
+                    blockers.push(DiskOpsPreflightIssue {
+                        code: "BITLOCKER_LOCKED".to_string(),
+                        title: "检测到已锁定的 BitLocker 加密卷".to_string(),
+                        detail: "请先解锁目标卷后再修改卷标或盘符。".to_string(),
+                        blocking: true,
+                    });
+                } else if bitlocker_status == HelperBitLockerStatus::EncryptedOrUnlocked {
+                    warnings.push(DiskOpsPreflightIssue {
+                        code: "BITLOCKER_UNLOCKED_ALLOWED".to_string(),
+                        title: "目标盘存在已解锁 BitLocker 卷（已放行轻量操作）".to_string(),
+                        detail: "改卷标/改盘符仅以只读方式校验物理盘，不会改动分区表。".to_string(),
+                        blocking: false,
+                    });
+                }
+            } else if plan.operation.is_disk_write() {
                 match bitlocker_status {
                     HelperBitLockerStatus::Locked => blockers.push(DiskOpsPreflightIssue {
                         code: "BITLOCKER_LOCKED".to_string(),
@@ -649,6 +767,31 @@ pub fn evaluate_local_preflight(
                         blocking: false,
                     }),
                     HelperBitLockerStatus::NotEncrypted => {}
+                }
+            }
+
+            // 5b. GPT-only & PLATFORM_REQUIRED checks for SetPartitionHidden
+            if let DiskOpKind::SetPartitionHidden { target, .. } = &plan.operation {
+                if layout.table_style == PartitionTableStyle::Mbr {
+                    blockers.push(DiskOpsPreflightIssue {
+                        code: "MBR_HIDE_UNSUPPORTED".to_string(),
+                        title: "MBR 分区表不支持 GPT 隐藏属性位".to_string(),
+                        detail: "仅支持对 GPT 基本数据分区切换 NO_DRIVE_LETTER（bit 63）属性。".to_string(),
+                        blocking: true,
+                    });
+                } else if let Some(part) = layout
+                    .partitions
+                    .iter()
+                    .find(|p| p.partition_number == target.partition_number)
+                {
+                    if (part.gpt_attributes & 1) != 0 {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "GPT_PLATFORM_REQUIRED_BLOCKED".to_string(),
+                            title: "目标 GPT 分区带有 PLATFORM_REQUIRED（bit 0）受保护标志".to_string(),
+                            detail: "严禁对固件/系统必需分区切换隐藏属性。".to_string(),
+                            blocking: true,
+                        });
+                    }
                 }
             }
 
@@ -887,6 +1030,7 @@ pub fn evaluate_local_preflight(
         dry_run_receipt: None,
         helper_available,
         helper_status_note,
+        user_session_occupied_letters: Vec::new(),
         checked_at_ms: current_unix_ms(),
     }
 }
@@ -1259,23 +1403,31 @@ pub async fn diskops_preflight_plan(
                 shrink_report.as_ref(),
             );
 
-            if let Some(dir) = app_data_dir.as_deref() {
-                let mut drive_letters = std::collections::BTreeSet::new();
-                if let Some(ref snap) = live {
-                    for vol in &snap.layout.volumes {
-                        if vol.has_drive_letter && !vol.drive_letter.trim().is_empty() {
-                            drive_letters.insert(vol.drive_letter.clone());
-                        }
-                    }
-                    for part in &snap.layout.partitions {
-                        if let Some(ref drv) = part.drive_letter {
-                            if !drv.trim().is_empty() {
-                                drive_letters.insert(drv.clone());
-                            }
-                        }
-                    }
+            let user_occupied = collect_user_session_occupied_letters();
+            report.user_session_occupied_letters = user_occupied.clone();
+            let requested_new_letter = match &sealed.operation {
+                DiskOpKind::ChangeDriveLetter { new_drive_letter, .. } => new_drive_letter.as_deref(),
+                DiskOpKind::SetPartitionHidden {
+                    hidden: false,
+                    assign_drive_letter_on_unhide,
+                    ..
+                } => assign_drive_letter_on_unhide.as_deref(),
+                _ => None,
+            };
+            if let Some(new_ltr) = requested_new_letter {
+                if let Err(err) = validate_assignable_drive_letter(new_ltr, &user_occupied, &[]) {
+                    report.blockers.push(DiskOpsPreflightIssue {
+                        code: "DRIVE_LETTER_CONFLICT".to_string(),
+                        title: "目标盘符与当前用户会话冲突或不可分配".to_string(),
+                        detail: err,
+                        blocking: true,
+                    });
+                    report.can_proceed = report.blockers.is_empty();
                 }
-                let letters_vec: Vec<String> = drive_letters.into_iter().collect();
+            }
+
+            if let Some(dir) = app_data_dir.as_deref() {
+                let letters_vec = collect_migrator_audit_drive_letters(&sealed, live.as_ref());
                 let audit = crate::disk_ops::audit_migrator_state_for_drives(
                     dir,
                     &letters_vec,
@@ -1290,7 +1442,7 @@ pub async fn diskops_preflight_plan(
             }
 
             let mut dry_run_lease = Some(lease);
-            if run_dry_run && helper_res.is_ok() {
+            if run_dry_run && helper_res.is_ok() && !should_skip_elevated_dry_run(&sealed.operation) {
                 if let Ok(dry_plan) = build_elevated_dry_run_plan(&sealed) {
                     report.elevated_dry_run_executed = true;
                     if let Some(exec_lease) = dry_run_lease.take() {
@@ -2036,6 +2188,7 @@ mod tests {
             resize_result: None,
             shift_result: None,
             convert_result: None,
+            crud_result: None,
         };
 
         // Case 2: DryRun still reports Unknown -> warning remains.
@@ -2364,5 +2517,105 @@ mod tests {
         assert!(throttler.should_emit(&mk("patching_vbr", 82.0, false), 175));
         // Terminal event (completed / 100%) always passes immediately.
         assert!(throttler.should_emit(&mk("completed", 100.0, false), 180));
+    }
+
+    #[test]
+    fn batch2_preflight_skips_dry_run_for_lightweight_ops_and_audits_migrator_warnings() {
+        let fp = sample_fp();
+        let target = diskops_proto::PartitionLocator {
+            partition_number: 1,
+            expected_starting_offset: 1024 * 1024,
+            expected_partition_length: 64 * 1024 * 1024,
+        };
+        let lbl_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "b2-lbl".to_string(),
+            target_disk_number: 1,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::ChangeVolumeLabel {
+                target,
+                expected_filesystem: "NTFS".to_string(),
+                new_label: "Data".to_string(),
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NoSnapshotRequired,
+            require_virtual_disk_only: false,
+        })
+        .expect("seal label");
+        assert!(should_skip_elevated_dry_run(&lbl_plan.operation));
+
+        let ltr_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "b2-ltr".to_string(),
+            target_disk_number: 1,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::ChangeDriveLetter {
+                target,
+                expected_old_drive_letter: Some("D:".to_string()),
+                new_drive_letter: Some("E:".to_string()),
+                user_session_occupied_letters: Vec::new(),
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NoSnapshotRequired,
+            require_virtual_disk_only: false,
+        })
+        .expect("seal letter");
+        assert!(should_skip_elevated_dry_run(&ltr_plan.operation));
+        let letters = collect_migrator_audit_drive_letters(&ltr_plan, None);
+        assert_eq!(letters, vec!["D:", "E:"]);
+
+        // Unlocked BitLocker volume is allowed in local preflight for ChangeVolumeLabel.
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 1,
+            disk_model: "Data SSD".to_string(),
+            disk_length_bytes: 200 * 1024 * 1024,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Gpt,
+                vec![sample_part(
+                    1,
+                    1024 * 1024,
+                    64 * 1024 * 1024,
+                    "Basic Data",
+                    Some("D:"),
+                    None,
+                    BitLockerStatus::Unlocked,
+                )],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp.clone()),
+            backup_physical_disks: None,
+        };
+        let report = evaluate_local_preflight(&lbl_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(report.can_proceed, "unlocked BitLocker label preflight must pass: {:?}", report.blockers);
+        assert!(report.warnings.iter().any(|w| w.code == "BITLOCKER_UNLOCKED_ALLOWED"));
+
+        // SetPartitionHidden does NOT skip elevated dry-run and blocks MBR tables.
+        let hide_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "b2-hide".to_string(),
+            target_disk_number: 1,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::SetPartitionHidden {
+                target,
+                hidden: true,
+                assign_drive_letter_on_unhide: None,
+                user_session_occupied_letters: Vec::new(),
+                backup_path: r"E:\bak\h.rslim-diskbak".to_string(),
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::SinglePartitionTableChange,
+            require_virtual_disk_only: false,
+        })
+        .expect("seal hide");
+        assert!(!should_skip_elevated_dry_run(&hide_plan.operation));
+        let mut mbr_snap = snap;
+        mbr_snap.layout.table_style = PartitionTableStyle::Mbr;
+        let hide_report = evaluate_local_preflight(&hide_plan, Some(&mbr_snap), Ok(Path::new("h.exe")), None);
+        assert!(hide_report.blockers.iter().any(|b| b.code == "MBR_HIDE_UNSUPPORTED"));
     }
 }

@@ -14,10 +14,11 @@ pub mod snapshot;
 use sha2::{Digest, Sha256};
 
 pub use crud::{
-    validate_assignable_drive_letter, validate_new_partition_geometry, validate_volume_label,
-    NewPartitionGeometryInput, QuickFormatSpec, TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
-    MAX_MBR_PRIMARY_SLOTS, MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES,
-    MIN_NTFS_EXFAT_PARTITION_BYTES, ONE_MIB,
+    canonicalize_drive_letter, validate_assignable_drive_letter, validate_new_partition_geometry,
+    validate_volume_label, CrudOpResult, NewPartitionGeometryInput, QuickFormatSpec,
+    TargetFileSystem, MAX_FAT32_PARTITION_BYTES, MAX_MBR_PRIMARY_SLOTS,
+    MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES, MIN_NTFS_EXFAT_PARTITION_BYTES,
+    ONE_MIB,
 };
 
 pub use ipc::{

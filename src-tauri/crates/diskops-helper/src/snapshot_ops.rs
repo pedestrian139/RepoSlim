@@ -20,6 +20,10 @@ use diskops_proto::snapshot::{
 use crate::block_device::{
     BlockDevice, LiveDiskInspection, RollbackPathResolver, VolumeLocker,
 };
+use crate::crud_ops::{
+    execute_change_drive_letter, execute_change_volume_label, execute_set_partition_hidden,
+    UnsupportedVolumePropertyBackend, VolumePropertyBackend,
+};
 use crate::guards::{
     run_preflight_guards_with_snapshot, run_preflight_phase1_identity_and_hard_blockers,
     run_preflight_phase2_topology_and_bitlocker, RescueSnapshotContext,
@@ -294,9 +298,12 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         DiskOpKind::ReclaimRightPartitionToLeft { .. } => SnapshotSourceOp::ReclaimRightToLeft,
         DiskOpKind::ConvertMbrToGpt { .. } => SnapshotSourceOp::ConvertMbrToGpt,
         DiskOpKind::ConvertGptToMbr { .. } => SnapshotSourceOp::ConvertGptToMbr,
+        DiskOpKind::SetPartitionHidden { .. } => SnapshotSourceOp::SetPartitionHidden,
         DiskOpKind::VerifyPlanDryRun
         | DiskOpKind::VerifyMetadataSnapshot
-        | DiskOpKind::RestoreMetadataSnapshot => SnapshotSourceOp::ManualSnapshot,
+        | DiskOpKind::RestoreMetadataSnapshot
+        | DiskOpKind::ChangeVolumeLabel { .. }
+        | DiskOpKind::ChangeDriveLetter { .. } => SnapshotSourceOp::ManualSnapshot,
     });
     let partition_geometries = live
         .partitions
@@ -601,12 +608,13 @@ pub(crate) fn make_error_receipt(
         resize_result: None,
         shift_result: None,
         convert_result: None,
+        crud_result: None,
     }
 }
 
-/// Master streaming execution dispatcher running purely over abstract Stage 2/3A/3B traits.
+/// Master streaming execution dispatcher running purely over abstract Stage 2/3A/3B/Batch-2 traits.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_plan_streaming_full<D, L, R, V, S, W>(
+pub fn execute_plan_streaming_with_crud<D, L, R, V, S, W, P>(
     plan: &DiskOpPlan,
     device: &mut D,
     locker: &mut L,
@@ -614,6 +622,7 @@ pub fn execute_plan_streaming_full<D, L, R, V, S, W>(
     resize_backend: &mut V,
     shift_backend: &mut S,
     winre_ctrl: &mut W,
+    prop_backend: &mut P,
     progress: &ProgressReporter,
 ) -> DiskOpReceipt
 where
@@ -623,8 +632,18 @@ where
     V: VolumeResizeBackend,
     S: PartitionShiftBackend,
     W: WinReController,
+    P: VolumePropertyBackend,
 {
     match &plan.operation {
+        DiskOpKind::ChangeVolumeLabel { .. } => {
+            execute_change_volume_label(plan, device, prop_backend, progress)
+        }
+        DiskOpKind::ChangeDriveLetter { .. } => {
+            execute_change_drive_letter(plan, device, prop_backend, progress)
+        }
+        DiskOpKind::SetPartitionHidden { .. } => {
+            execute_set_partition_hidden(plan, device, resolver, prop_backend, progress)
+        }
         DiskOpKind::OnlineShrinkPartition { .. } => {
             execute_online_shrink(plan, device, resolver, resize_backend, progress)
         }
@@ -703,6 +722,7 @@ where
                 resize_result: None,
                 shift_result: None,
                 convert_result: None,
+        crud_result: None,
             }
         }
 
@@ -818,6 +838,7 @@ where
                 resize_result: None,
                 shift_result: None,
                 convert_result: None,
+        crud_result: None,
             }
         }
 
@@ -952,6 +973,7 @@ where
                 resize_result: None,
                 shift_result: None,
                 convert_result: None,
+        crud_result: None,
             }
         }
 
@@ -1297,9 +1319,45 @@ where
                 resize_result: None,
                 shift_result: None,
                 convert_result: None,
+        crud_result: None,
             }
         }
     }
+}
+
+/// Compatibility wrapper delegating to [`execute_plan_streaming_with_crud`] with a stub
+/// Batch 2 volume-property backend.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_streaming_full<D, L, R, V, S, W>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    locker: &mut L,
+    resolver: &R,
+    resize_backend: &mut V,
+    shift_backend: &mut S,
+    winre_ctrl: &mut W,
+    progress: &ProgressReporter,
+) -> DiskOpReceipt
+where
+    D: BlockDevice,
+    L: VolumeLocker,
+    R: RollbackPathResolver,
+    V: VolumeResizeBackend,
+    S: PartitionShiftBackend,
+    W: WinReController,
+{
+    let mut unsupported_prop = UnsupportedVolumePropertyBackend;
+    execute_plan_streaming_with_crud(
+        plan,
+        device,
+        locker,
+        resolver,
+        resize_backend,
+        shift_backend,
+        winre_ctrl,
+        &mut unsupported_prop,
+        progress,
+    )
 }
 
 /// Stage 3A compatibility wrapper delegating to [`execute_plan_streaming_full`] with stub
