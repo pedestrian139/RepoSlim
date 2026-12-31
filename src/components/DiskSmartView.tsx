@@ -68,18 +68,20 @@ import {
 } from '../lib/diskCrud';
 import { DiskOpsRecoveryPanel } from './DiskOpsRecoveryPanel';
 import { DiskOpsWizardPanel } from './DiskOpsWizardPanel';
+import { LostPartitionSearchPanel } from './LostPartitionSearchPanel';
 import { PartitionCrudModal, type PartitionCrudAction } from './PartitionCrudModal';
 import type { ToastInput } from './DynamicIslandToast';
 import { Notice } from './Notice';
 import { Segmented } from './Segmented';
 
-type DiskSmartSubTab = 'health' | 'diskops' | 'recovery';
+export type DiskSmartSubTab = 'health' | 'diskops' | 'partSearch' | 'recovery';
 
 type Props = {
   active: boolean;
   os: RuntimeOS;
   onNotify: (toast: ToastInput) => void;
   initialReport?: DiskSmartReport | null;
+  requestedSubTab?: { tab: DiskSmartSubTab; diskNumber?: number; seq: number } | null;
   onOpenLostPartitionSearch?: (diskNumber: number) => void;
 };
 
@@ -118,6 +120,7 @@ export function DiskSmartView({
   os,
   onNotify,
   initialReport = null,
+  requestedSubTab = null,
   onOpenLostPartitionSearch,
 }: Props) {
   const [report, setReport] = useState<DiskSmartReport | null>(initialReport);
@@ -139,24 +142,55 @@ export function DiskSmartView({
   const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<DiskSmartSubTab>('health');
   const [wizardBusy, setWizardBusy] = useState(false);
+  const [partSearchBusy, setPartSearchBusy] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [requestedPartSearchDisk, setRequestedPartSearchDisk] = useState<{
+    diskNumber: number;
+    seq: number;
+  } | null>(null);
   const [crudBusyDisks, setCrudBusyDisks] = useState<Record<number, boolean>>({});
   const [crudAction, setCrudAction] = useState<PartitionCrudAction | null>(null);
   const diskOpsBusy =
-    wizardBusy || recoveryBusy || Object.values(crudBusyDisks).some(Boolean);
+    wizardBusy || partSearchBusy || recoveryBusy || Object.values(crudBusyDisks).some(Boolean);
   const handleCrudDiskBusyChange = useCallback((diskIndex: number, busy: boolean) => {
     setCrudBusyDisks((prev) => {
       if (Boolean(prev[diskIndex]) === busy) return prev;
       return { ...prev, [diskIndex]: busy };
     });
   }, []);
+  const handleOpenLostPartitionSearch = useCallback(
+    (diskNumber?: number) => {
+      setSubTab('partSearch');
+      if (typeof diskNumber === 'number') {
+        setRequestedPartSearchDisk((prev) => ({
+          diskNumber,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+        onOpenLostPartitionSearch?.(diskNumber);
+      }
+    },
+    [onOpenLostPartitionSearch],
+  );
   const initialLoadedRef = useRef(initialReport !== null);
   const startingScanRef = useRef(false);
   const cancellingScanRef = useRef(false);
   const latestScanIdRef = useRef<number>(0);
+  const lastRequestedSubTabSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!requestedSubTab || requestedSubTab.seq === lastRequestedSubTabSeqRef.current) return;
+    lastRequestedSubTabSeqRef.current = requestedSubTab.seq;
+    setSubTab(requestedSubTab.tab);
+    if (requestedSubTab.tab === 'partSearch' && typeof requestedSubTab.diskNumber === 'number') {
+      setRequestedPartSearchDisk((prev) => ({
+        diskNumber: requestedSubTab.diskNumber!,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    }
+  }, [requestedSubTab]);
 
   const runScan = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false): Promise<DiskSmartReport | null> => {
       setLoading(true);
       setError(null);
       try {
@@ -170,12 +204,14 @@ export function DiskSmartView({
               : '当前系统不支持原生 Win32 S.M.A.R.T. 体检',
           });
         }
+        return next;
       } catch (e) {
         const msg = toErrorMessage(e);
         setError(msg);
         if (forceRefresh) {
           onNotify({ type: 'error', message: `硬盘体检失败：${msg}` });
         }
+        return null;
       } finally {
         setLoading(false);
       }
@@ -449,6 +485,7 @@ export function DiskSmartView({
                 options={[
                   { value: 'health', label: '硬盘体检' },
                   { value: 'diskops', label: '底层写盘向导' },
+                  { value: 'partSearch', label: '丢失分区搜索' },
                   { value: 'recovery', label: '断点续传与救盘' },
                 ]}
                 onChange={setSubTab}
@@ -463,6 +500,21 @@ export function DiskSmartView({
                 disks={report?.disks ?? []}
                 onRefreshDisks={() => void runScan(true)}
                 onBusyChange={setWizardBusy}
+                onNotify={onNotify}
+              />
+            </div>
+
+            <div className="flex flex-col gap-4" hidden={subTab !== 'partSearch'}>
+              <LostPartitionSearchPanel
+                os={os}
+                disks={report?.disks ?? []}
+                requestedDisk={requestedPartSearchDisk}
+                onRefreshDisksAndReturn={() => runScan(true)}
+                onOpenChangeDriveLetter={(disk, part) =>
+                  setCrudAction({ kind: 'change_letter', disk, part })
+                }
+                onOpenRecoveryPanel={() => setSubTab('recovery')}
+                onBusyChange={setPartSearchBusy}
                 onNotify={onNotify}
               />
             </div>
@@ -1476,7 +1528,7 @@ export function DiskSmartView({
         onDiskBusyChange={handleCrudDiskBusyChange}
         onRefreshDisks={() => void runScan(true)}
         onNotify={onNotify}
-        onOpenLostPartitionSearch={onOpenLostPartitionSearch}
+        onOpenLostPartitionSearch={handleOpenLostPartitionSearch}
       />
     </div>
   );

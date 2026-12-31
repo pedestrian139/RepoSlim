@@ -89,6 +89,7 @@ type Props = {
   initialImageInfo?: RecoveryImageInfo | null;
   initialSourceKind?: RecoverySourceKind;
   initialPage?: RecoveryPage | null;
+  onOpenLostPartitionSearch?: () => void;
 };
 
 const HEALTH_BADGE_CLASS: Record<'success' | 'warning' | 'danger' | 'neutral', string> = {
@@ -128,6 +129,7 @@ export function DataRecoveryView({
   initialImageInfo = null,
   initialSourceKind,
   initialPage = null,
+  onOpenLostPartitionSearch,
 }: Props) {
   const isWindows = os === 'windows';
 
@@ -901,6 +903,25 @@ export function DataRecoveryView({
               }}
             />
           )}
+          <button
+            type="button"
+            className="rs-btn rs-btn-sm"
+            disabled={scanning || exporting}
+            onClick={() => {
+              if (!isWindows) {
+                onNotify({
+                  type: 'info',
+                  message:
+                    '无快照丢失分区搜索与写回仅支持 Windows 物理磁盘；当前平台可使用离线镜像恢复。',
+                });
+                return;
+              }
+              onOpenLostPartitionSearch?.();
+            }}
+          >
+            <Search size={13} />
+            丢失分区搜索
+          </button>
           {isWindows && volumeList && !volumeList.isElevated && volumeList.workerConnected && (
             <>
               <span className="rs-pill bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">

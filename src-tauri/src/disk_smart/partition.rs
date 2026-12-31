@@ -2,59 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::recovery::image::partition::crc32_ieee;
 
-mod gpt_attributes_serde {
-    use std::fmt;
-
-    use serde::de::{self, Visitor};
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&format!("0x{value:016x}"))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct GptAttributesVisitor;
-
-        impl<'de> Visitor<'de> for GptAttributesVisitor {
-            type Value = u64;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a u64 integer or hex/decimal string for gptAttributes")
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(v)
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                let trimmed = v.trim();
-                if let Some(hex) = trimmed
-                    .strip_prefix("0x")
-                    .or_else(|| trimmed.strip_prefix("0X"))
-                {
-                    u64::from_str_radix(hex, 16)
-                        .map_err(|_| E::custom(format!("invalid hex gptAttributes: {v}")))
-                } else {
-                    trimmed
-                        .parse::<u64>()
-                        .map_err(|_| E::custom(format!("invalid decimal gptAttributes: {v}")))
-                }
-            }
-        }
-
-        deserializer.deserialize_any(GptAttributesVisitor)
-    }
-}
-
 pub const DEFAULT_ALIGNMENT_UNIT_BYTES: u32 = 4096;
 pub const VOLUME_IS_DIRTY_FLAG: u32 = 0x0000_0001;
 pub const BITLOCKER_OEM_ID: &[u8; 8] = b"-FVE-FS-";
@@ -234,7 +181,7 @@ pub struct DiskPartitionEntry {
     pub mbr_boot_indicator: bool,
     #[serde(default)]
     pub gpt_type_guid: Option<String>,
-    #[serde(default, with = "gpt_attributes_serde")]
+    #[serde(default, with = "diskops_proto::u64_hex_serde")]
     pub gpt_attributes: u64,
 }
 

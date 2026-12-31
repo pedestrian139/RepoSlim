@@ -64,6 +64,135 @@ pub use snapshot::{
     SNAPSHOT_EXTENSION, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
 };
 
+/// Lossless 64-bit unsigned integer JSON codec (`"0x{:016x}"` on serialize; accepts hex string,
+/// decimal string, or bare JSON `u64` on deserialize) preventing JS `Number.MAX_SAFE_INTEGER` loss.
+pub mod u64_hex_serde {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&format!("0x{value:016x}"))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct U64HexVisitor;
+
+        impl<'de> Visitor<'de> for U64HexVisitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a u64 integer or hex/decimal string")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let trimmed = v.trim();
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_| E::custom(format!("invalid hex u64: {v}")))
+                } else {
+                    trimmed
+                        .parse::<u64>()
+                        .map_err(|_| E::custom(format!("invalid decimal u64: {v}")))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(U64HexVisitor)
+    }
+}
+
+/// Optional variant of [`u64_hex_serde`] (`null` -> `None`, otherwise delegates to `u64_hex_serde`).
+pub mod option_u64_hex_serde {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(v) => serializer.serialize_some(&format!("0x{v:016x}")),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptU64HexVisitor;
+
+        impl<'de> Visitor<'de> for OptU64HexVisitor {
+            type Value = Option<u64>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("null, a u64 integer, or a hex/decimal string")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                crate::u64_hex_serde::deserialize(deserializer).map(Some)
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let trimmed = v.trim();
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                        .map(Some)
+                        .map_err(|_| E::custom(format!("invalid hex u64: {v}")))
+                } else {
+                    trimmed
+                        .parse::<u64>()
+                        .map(Some)
+                        .map_err(|_| E::custom(format!("invalid decimal u64: {v}")))
+                }
+            }
+        }
+
+        deserializer.deserialize_option(OptU64HexVisitor)
+    }
+}
+
 /// Computes lowercase 64-character hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

@@ -10,7 +10,7 @@ import {
   type ToastItem,
 } from './components/DynamicIslandToast';
 import { DataRecoveryView } from './components/DataRecoveryView';
-import { DiskSmartView } from './components/DiskSmartView';
+import { DiskSmartView, type DiskSmartSubTab } from './components/DiskSmartView';
 import { MemoryReleaseView } from './components/MemoryReleaseView';
 import { MigratorView, type MigratorTab } from './components/MigratorView';
 import { Notice } from './components/Notice';
@@ -74,6 +74,11 @@ export default function App() {
   const [pendingMigratePath, setPendingMigratePath] = useState<string | null>(null);
   const [requestedCleanupTab, setRequestedCleanupTab] = useState<{
     tab: 'basic' | 'devCache' | 'analyzer';
+    seq: number;
+  } | null>(null);
+  const [requestedDiskSmartTab, setRequestedDiskSmartTab] = useState<{
+    tab: DiskSmartSubTab;
+    diskNumber?: number;
     seq: number;
   } | null>(null);
   const [migratedCount, setMigratedCount] = useState(0);
@@ -262,6 +267,20 @@ export default function App() {
     setView('diskSmart');
   }, [os]);
 
+  const openLostPartitionSearch = useCallback(
+    (diskNumber?: number) => {
+      if (os !== 'windows') return;
+      setRequestedDiskSmartTab((prev) => ({
+        tab: 'partSearch',
+        diskNumber,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      setDiskSmartMounted(true);
+      setView('diskSmart');
+    },
+    [os],
+  );
+
   const isWindows = os === 'windows';
 
   useEffect(() => {
@@ -444,12 +463,22 @@ export default function App() {
           )}
           {isWindows && diskSmartMounted && (
             <div className="h-full" hidden={view !== 'diskSmart'}>
-              <DiskSmartView active={view === 'diskSmart'} os={os} onNotify={notify} />
+              <DiskSmartView
+                active={view === 'diskSmart'}
+                os={os}
+                requestedSubTab={requestedDiskSmartTab}
+                onNotify={notify}
+              />
             </div>
           )}
           {recoveryMounted && (
             <div className="h-full" hidden={view !== 'recovery'}>
-              <DataRecoveryView active={view === 'recovery'} os={os} onNotify={notify} />
+              <DataRecoveryView
+                active={view === 'recovery'}
+                os={os}
+                onNotify={notify}
+                onOpenLostPartitionSearch={() => openLostPartitionSearch()}
+              />
             </div>
           )}
           {isWindows && memoryMounted && (

@@ -1646,3 +1646,70 @@ fn rebuild_partition_table_predicates_and_validation() {
     )
     .is_err());
 }
+
+#[test]
+fn rebuild_partition_spec_gpt_attributes_hex_serde_roundtrip_and_compat() {
+    use diskops_proto::{RebuildPartitionFsHint, RebuildPartitionSpec};
+
+    const MIB: u64 = 1024 * 1024;
+    let base = |attrs: Option<u64>| RebuildPartitionSpec {
+        starting_offset: MIB,
+        partition_length: 64 * MIB,
+        fs_hint: RebuildPartitionFsHint::BackupGptPreserved,
+        gpt_type_guid: Some("de94bba4-06d1-4d40-a16a-bfd50179d6ac".to_string()),
+        gpt_unique_guid: Some("11111111-2222-4333-8444-555555555555".to_string()),
+        gpt_attributes: attrs,
+        gpt_name: Some("WinRE".to_string()),
+        mbr_type: None,
+    };
+
+    // WinRE high-bit + bit-0 attribute mask (would lose bit 0 in JS number).
+    let winre_attr = 0x8000_0000_0000_0001u64;
+    let winre_json = serde_json::to_value(base(Some(winre_attr))).expect("serialize winre spec");
+    assert_eq!(
+        winre_json["gptAttributes"],
+        serde_json::Value::String("0x8000000000000001".to_string())
+    );
+    let rt_hex: RebuildPartitionSpec =
+        serde_json::from_value(winre_json.clone()).expect("deserialize hex");
+    assert_eq!(rt_hex.gpt_attributes, Some(winre_attr));
+
+    let mut dec_json = winre_json.clone();
+    dec_json["gptAttributes"] = serde_json::json!("9223372036854775809");
+    let rt_dec: RebuildPartitionSpec =
+        serde_json::from_value(dec_json).expect("deserialize decimal string");
+    assert_eq!(rt_dec.gpt_attributes, Some(winre_attr));
+
+    let mut int_json = winre_json;
+    int_json["gptAttributes"] = serde_json::json!(winre_attr);
+    let rt_int: RebuildPartitionSpec =
+        serde_json::from_value(int_json).expect("deserialize raw u64");
+    assert_eq!(rt_int.gpt_attributes, Some(winre_attr));
+
+    // Extreme u64::MAX case.
+    let max_json = serde_json::to_value(base(Some(u64::MAX))).expect("serialize u64::MAX");
+    assert_eq!(
+        max_json["gptAttributes"],
+        serde_json::Value::String("0xffffffffffffffff".to_string())
+    );
+    let rt_max_hex: RebuildPartitionSpec =
+        serde_json::from_value(max_json.clone()).expect("deserialize max hex");
+    assert_eq!(rt_max_hex.gpt_attributes, Some(u64::MAX));
+    let mut max_int_json = max_json;
+    max_int_json["gptAttributes"] = serde_json::json!(u64::MAX);
+    let rt_max_int: RebuildPartitionSpec =
+        serde_json::from_value(max_int_json).expect("deserialize max raw u64");
+    assert_eq!(rt_max_int.gpt_attributes, Some(u64::MAX));
+
+    // None and omitted field compatibility.
+    let none_json = serde_json::to_value(base(None)).expect("serialize None");
+    assert!(none_json["gptAttributes"].is_null());
+    let rt_none: RebuildPartitionSpec =
+        serde_json::from_value(none_json.clone()).expect("deserialize null");
+    assert_eq!(rt_none.gpt_attributes, None);
+    let mut omitted = none_json;
+    omitted.as_object_mut().unwrap().remove("gptAttributes");
+    let rt_omitted: RebuildPartitionSpec =
+        serde_json::from_value(omitted).expect("deserialize omitted");
+    assert_eq!(rt_omitted.gpt_attributes, None);
+}

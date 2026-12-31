@@ -31,7 +31,8 @@ export interface BackupGptEntryMeta {
   uniquePartitionGuid: number[];
   firstLba: number;
   lastLba: number;
-  attributes: number;
+  /** Lossless 64-bit hex string (`"0x{:016x}"`) from `diskops_proto::u64_hex_serde`. */
+  attributes: string;
   name: string | null;
 }
 

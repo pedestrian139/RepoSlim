@@ -46,7 +46,8 @@ export interface RebuildPartitionSpec {
   fsHint: RebuildPartitionFsHint;
   gptTypeGuid?: string | null;
   gptUniqueGuid?: string | null;
-  gptAttributes?: number | null;
+  /** Lossless 64-bit hex string (`"0x{:016x}"`) from `diskops_proto::option_u64_hex_serde`. */
+  gptAttributes?: string | null;
   gptName?: string | null;
   mbrType?: number | null;
 }
