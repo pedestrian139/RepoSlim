@@ -121,6 +121,24 @@ pub enum ChunkCopyError {
     Write(String),
 }
 
+/// Typed error returned by [`BlockDevice::write_exact_at_checked`] so anti-TOCTOU pre-zeroing
+/// can distinguish `ERROR_ACCESS_DENIED` (gap claimed by a mounted volume) from generic I/O errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockWriteError {
+    AccessDenied(String),
+    Other(String),
+}
+
+impl std::fmt::Display for BlockWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccessDenied(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BlockWriteError {}
+
 /// Result of Layer 2 (WMI `Win32_EncryptableVolume`) read-only encryption check on a volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitLockerProbeStatus {
@@ -324,6 +342,16 @@ pub trait BlockDevice {
     /// Sector-aligned write at `byte_offset` of `data`.
     fn write_exact_at(&mut self, byte_offset: u64, data: &[u8]) -> Result<(), String>;
 
+    /// Sector-aligned write preserving `ERROR_ACCESS_DENIED` vs. generic I/O error classification.
+    fn write_exact_at_checked(
+        &mut self,
+        byte_offset: u64,
+        data: &[u8],
+    ) -> Result<(), BlockWriteError> {
+        self.write_exact_at(byte_offset, data)
+            .map_err(BlockWriteError::Other)
+    }
+
     /// Copies `len` sector-aligned bytes from `src_offset` to `dst_offset`.
     /// Default implementation reuses caller-provided `scratch`; real block backends can override
     /// to read and write directly using an internal reusable aligned buffer without extra copy.
@@ -453,6 +481,7 @@ pub struct MemoryBlockDevice {
     cursor: Cursor<Vec<u8>>,
     config: MemoryDiskConfig,
     trace: Arc<Mutex<Vec<String>>>,
+    fail_writes_with_access_denied: bool,
 }
 
 impl MemoryBlockDevice {
@@ -466,7 +495,12 @@ impl MemoryBlockDevice {
             cursor: Cursor::new(vec![0u8; size_bytes]),
             config,
             trace: Arc::new(Mutex::new(Vec::new())),
+            fail_writes_with_access_denied: false,
         })
+    }
+
+    pub fn set_fail_writes_with_access_denied(&mut self, fail: bool) {
+        self.fail_writes_with_access_denied = fail;
     }
 
     pub fn with_shared_trace(mut self, trace: Arc<Mutex<Vec<String>>>) -> Self {
@@ -886,6 +920,21 @@ impl BlockDevice for MemoryBlockDevice {
             .seek(SeekFrom::Start(byte_offset))
             .map_err(|e| e.to_string())?;
         self.cursor.write_all(data).map_err(|e| e.to_string())
+    }
+
+    fn write_exact_at_checked(
+        &mut self,
+        byte_offset: u64,
+        data: &[u8],
+    ) -> Result<(), BlockWriteError> {
+        if self.fail_writes_with_access_denied {
+            self.record(format!("write_access_denied:{byte_offset}:{}", data.len()));
+            return Err(BlockWriteError::AccessDenied(
+                "mock: WriteFile failed with ERROR_ACCESS_DENIED (5)".to_string(),
+            ));
+        }
+        self.write_exact_at(byte_offset, data)
+            .map_err(BlockWriteError::Other)
     }
 
     fn flush(&mut self) -> Result<(), String> {

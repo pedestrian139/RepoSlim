@@ -5,8 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::crud::{
-    canonicalize_drive_letter, validate_assignable_drive_letter, validate_volume_label,
-    CrudOpResult, TargetFileSystem,
+    canonicalize_drive_letter, validate_assignable_drive_letter, validate_new_partition_geometry,
+    validate_volume_label, CrudOpResult, NewPartitionGeometryInput, QuickFormatSpec,
+    TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
 };
 use crate::journal::{MIN_SHIFT_DISTANCE_BYTES, SHIFT_JOURNAL_EXTENSION};
 use crate::rollback::RollbackScope;
@@ -243,6 +244,31 @@ pub enum DiskOpKind {
         user_session_occupied_letters: Vec<String>,
         backup_path: String,
     },
+    /// Batch 3A: Create a new aligned GPT/MBR partition with optional quick format and drive letter.
+    #[serde(rename_all = "camelCase")]
+    CreatePartition {
+        starting_offset: u64,
+        partition_length: u64,
+        #[serde(default)]
+        format: Option<QuickFormatSpec>,
+        #[serde(default)]
+        drive_letter: Option<String>,
+        #[serde(default)]
+        user_session_occupied_letters: Vec<String>,
+        backup_path: String,
+    },
+    /// Batch 3A: Quick-format an existing volume via Storage WMI (or `format.com /V:` + `SetVolumeLabelW` fallback).
+    #[serde(rename_all = "camelCase")]
+    FormatPartition {
+        target: PartitionLocator,
+        format: QuickFormatSpec,
+    },
+    /// Batch 3A: Safely remove a partition table slot (retaining data-area VBR) with mandatory `.rslim-diskbak`.
+    #[serde(rename_all = "camelCase")]
+    DeletePartition {
+        target: PartitionLocator,
+        backup_path: String,
+    },
 }
 
 impl DiskOpKind {
@@ -259,6 +285,9 @@ impl DiskOpKind {
                 | Self::ConvertMbrToGpt { .. }
                 | Self::ConvertGptToMbr { .. }
                 | Self::SetPartitionHidden { .. }
+                | Self::CreatePartition { .. }
+                | Self::FormatPartition { .. }
+                | Self::DeletePartition { .. }
         )
     }
 
@@ -269,12 +298,12 @@ impl DiskOpKind {
 
     /// Returns `true` if this operation opens the target `PhysicalDriveN` handle writable.
     pub const fn opens_physical_disk_writable(&self) -> bool {
-        self.is_disk_write()
+        self.mutates_partition_table()
     }
 
     /// Returns `true` if this operation modifies the disk's partition table (MBR/GPT).
     pub const fn mutates_partition_table(&self) -> bool {
-        self.is_disk_write()
+        self.is_disk_write() && !matches!(self, Self::FormatPartition { .. })
     }
 
     /// Returns `true` for snapshot-exempt lightweight volume property operations
@@ -287,12 +316,11 @@ impl DiskOpKind {
     }
 
     /// Returns `true` if this operation destroys existing volume filesystem data.
-    ///
-    /// All current `DiskOpKind` variants are lossless/metadata-only (snapshot, online resize,
-    /// shift, resume, convert); future destructive CRUD variants (e.g. format/delete) will
-    /// return `true` here while keeping the other policy axes orthogonal.
     pub const fn is_destructive_to_volume_data(&self) -> bool {
-        false
+        matches!(
+            self,
+            Self::FormatPartition { .. } | Self::DeletePartition { .. }
+        )
     }
 
     /// Returns `true` for Stage 3A online single-partition shrink/grow operations.
@@ -337,10 +365,12 @@ impl DiskOpKind {
                 | Self::ConvertMbrToGpt { .. }
                 | Self::ConvertGptToMbr { .. }
                 | Self::SetPartitionHidden { .. }
+                | Self::CreatePartition { .. }
+                | Self::DeletePartition { .. }
         )
     }
 
-    /// Returns the embedded backup path for Stage 3B/3C-1/Batch-2 operations, if any.
+    /// Returns the embedded backup path for Stage 3B/3C-1/Batch-2/Batch-3A operations, if any.
     pub fn embedded_backup_path(&self) -> Option<&str> {
         match self {
             Self::OnlineShiftPartitionRight { backup_path, .. }
@@ -348,7 +378,9 @@ impl DiskOpKind {
             | Self::ReclaimRightPartitionToLeft { backup_path, .. }
             | Self::ConvertMbrToGpt { backup_path }
             | Self::ConvertGptToMbr { backup_path }
-            | Self::SetPartitionHidden { backup_path, .. } => Some(backup_path.as_str()),
+            | Self::SetPartitionHidden { backup_path, .. }
+            | Self::CreatePartition { backup_path, .. }
+            | Self::DeletePartition { backup_path, .. } => Some(backup_path.as_str()),
             _ => None,
         }
     }
@@ -525,15 +557,18 @@ impl DiskOpPlan {
             ));
         }
 
-        // Restrict SinglePartitionTableChange strictly to single-partition table attribute changes.
+        // Restrict SinglePartitionTableChange strictly to single-partition table mutations.
         if self.rollback_scope == RollbackScope::SinglePartitionTableChange
             && !matches!(
                 self.operation,
-                DiskOpKind::SetPartitionHidden { .. } | DiskOpKind::VerifyPlanDryRun
+                DiskOpKind::SetPartitionHidden { .. }
+                    | DiskOpKind::CreatePartition { .. }
+                    | DiskOpKind::DeletePartition { .. }
+                    | DiskOpKind::VerifyPlanDryRun
             )
         {
             return Err(PlanValidationError::InvalidOperationParams(
-                "SinglePartitionTableChange 回滚策略仅允许用于单分区表属性变更操作（如 GPT 隐藏属性切换）",
+                "SinglePartitionTableChange 回滚策略仅允许用于单分区表变更操作（隐藏属性切换 / 新建 / 删除）",
             ));
         }
 
@@ -944,6 +979,103 @@ impl DiskOpPlan {
                     }
                 }
             }
+            DiskOpKind::CreatePartition {
+                starting_offset,
+                partition_length,
+                format,
+                drive_letter,
+                user_session_occupied_letters,
+                backup_path,
+            } => {
+                if !matches!(
+                    self.rollback_scope,
+                    RollbackScope::SinglePartitionTableChange | RollbackScope::WholeDiskTableChange
+                ) {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "CreatePartition 必须使用 SinglePartitionTableChange 或 WholeDiskTableChange 回滚策略",
+                    ));
+                }
+                if let Some(ref spec) = format {
+                    validate_quick_format_spec(spec)?;
+                }
+                let style = self.expected_fingerprint.partition_style;
+                let disk_len = self.expected_fingerprint.disk_length_bytes;
+                let geom = NewPartitionGeometryInput {
+                    partition_style: style,
+                    logical_sector_size: 512,
+                    disk_length_bytes: disk_len,
+                    starting_offset: *starting_offset,
+                    partition_length: *partition_length,
+                    filesystem: format.as_ref().map(|f| f.filesystem),
+                    gpt_first_usable_lba: (style == PartitionStyle::Gpt).then_some(34),
+                    gpt_last_usable_lba: (style == PartitionStyle::Gpt)
+                        .then(|| (disk_len / 512).saturating_sub(34)),
+                    existing_mbr_slot_count: 0,
+                };
+                validate_new_partition_geometry(&geom).map_err(|_| {
+                    PlanValidationError::InvalidOperationParams(
+                        "新建分区几何参数未通过 1 MiB 对齐、文件系统容量或 GPT/MBR 边界校验",
+                    )
+                })?;
+                if let Some(ref raw_letter) = drive_letter {
+                    validate_assignable_drive_letter(
+                        raw_letter,
+                        user_session_occupied_letters,
+                        &[],
+                    )
+                    .map_err(|_| {
+                        PlanValidationError::InvalidOperationParams(
+                            "drive_letter 非法、属于保留盘符或已被当前会话占用",
+                        )
+                    })?;
+                }
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 CreatePartition.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
+            DiskOpKind::FormatPartition { target, format } => {
+                if self.rollback_scope != RollbackScope::NoSnapshotRequired {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "FormatPartition 必须使用 RollbackScope::NoSnapshotRequired",
+                    ));
+                }
+                validate_partition_locator_bounds(target, self.expected_fingerprint.disk_length_bytes)?;
+                validate_quick_format_spec(format)?;
+                if format.filesystem == TargetFileSystem::Fat32
+                    && target.expected_partition_length > MAX_FAT32_PARTITION_BYTES
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "FAT32 快速格式化目标分区大小不得超过 32 GiB",
+                    ));
+                }
+            }
+            DiskOpKind::DeletePartition {
+                target,
+                backup_path,
+            } => {
+                if !matches!(
+                    self.rollback_scope,
+                    RollbackScope::SinglePartitionTableChange | RollbackScope::WholeDiskTableChange
+                ) {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "DeletePartition 必须使用 SinglePartitionTableChange 或 WholeDiskTableChange 回滚策略",
+                    ));
+                }
+                validate_partition_locator_bounds(target, self.expected_fingerprint.disk_length_bytes)?;
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 DeletePartition.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -978,6 +1110,20 @@ impl DiskOpPlan {
         }
         Ok(())
     }
+}
+
+fn validate_quick_format_spec(spec: &QuickFormatSpec) -> Result<(), PlanValidationError> {
+    validate_volume_label(spec.filesystem, &spec.volume_label).map_err(|_| {
+        PlanValidationError::InvalidOperationParams("快速格式化卷标不符合目标文件系统规则或长度限制")
+    })?;
+    if let Some(aus) = spec.allocation_unit_size {
+        if !(512..=33_554_432).contains(&aus) || !aus.is_power_of_two() {
+            return Err(PlanValidationError::InvalidOperationParams(
+                "allocation_unit_size 必须为 512B 至 32MiB 之间的 2 的整数次幂",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_partition_locator_bounds(

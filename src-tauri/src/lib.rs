@@ -35,6 +35,11 @@ pub fn run() {
     #[cfg(not(windows))]
     let updater_plugin = tauri_plugin_updater::Builder::new().build();
 
+    let recovery_state = recovery::RecoveryState::default();
+    let part_search_state = recovery::part_search::PartSearchSessionManager::with_worker(
+        std::sync::Arc::clone(&recovery_state.worker),
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(updater_plugin)
@@ -57,7 +62,8 @@ pub fn run() {
         .manage(duplicate_finder::DuplicateScanState::default())
         .manage(disk_gate::DiskTaskGate::default())
         .manage(disk_smart::surface_scan::SurfaceScanState::default())
-        .manage(recovery::RecoveryState::default())
+        .manage(recovery_state)
+        .manage(part_search_state)
         .manage(shredder::ShredderState::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -65,6 +71,9 @@ pub fn run() {
                     .state::<disk_smart::surface_scan::SurfaceScanState>()
                     .cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                window
+                    .state::<recovery::part_search::PartSearchSessionManager>()
+                    .cancel_active();
                 let rec = window.state::<recovery::RecoveryState>();
                 rec.cancel_flag
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -143,6 +152,10 @@ pub fn run() {
             recovery::preview_recovery_file,
             recovery::preflight_recovery_export,
             recovery::export_recovery_files,
+            recovery::part_search::commands::recovery_part_search_scan,
+            recovery::part_search::commands::recovery_part_search_cancel,
+            recovery::part_search::commands::recovery_part_search_browse_dir,
+            recovery::part_search::commands::recovery_part_search_export_files,
             shredder::preflight_shred_files,
             shredder::start_shred_files,
             shredder::preflight_free_space_wipe,

@@ -1,10 +1,13 @@
+use diskops_proto::snapshot::{SnapshotBuildInput, SnapshotPartitionGeometry};
 use diskops_proto::{
-    compute_raw_layout_sha256, evaluate_rollback_policy, normalize_disk_serial, sha256_hex,
-    validate_assignable_drive_letter, validate_new_partition_geometry, validate_volume_label,
-    CompensationStatus, CrudOpResult, DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
-    DiskOpReceipt, HelperBitLockerStatus, NewPartitionGeometryInput, PartitionLocator,
-    PartitionStyle, RollbackPathContext, RollbackPolicyDecision, RollbackPolicyError,
-    RollbackScope, SnapshotSourceOp, TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
+    build_and_encode_snapshot, check_delete_partition_snapshot_restore_eligibility,
+    compute_raw_layout_sha256, decode_and_verify_snapshot, evaluate_rollback_policy,
+    normalize_disk_serial, sha256_hex, validate_assignable_drive_letter,
+    validate_new_partition_geometry, validate_volume_label, CompensationStatus, CrudOpResult,
+    DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt,
+    HelperBitLockerStatus, NewPartitionGeometryInput, PartitionLocator, PartitionStyle,
+    QuickFormatSpec, RollbackPathContext, RollbackPolicyDecision, RollbackPolicyError,
+    RollbackScope, SegmentKind, SnapshotSourceOp, TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
     MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES, MIN_NTFS_EXFAT_PARTITION_BYTES,
     ONE_MIB, PLAN_VERSION,
 };
@@ -539,4 +542,216 @@ fn batch2_ops_predicates_rollback_scopes_and_crud_receipt_serde() {
     let json = serde_json::to_string(&receipt).unwrap();
     let decoded: DiskOpReceipt = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, receipt);
+}
+
+#[test]
+fn batch3a_heavy_crud_predicates_validation_and_delete_restore_eligibility() {
+    let fp = DiskFingerprint::from_raw_layout(
+        Some("SN-B3A-001"),
+        2 * GIB,
+        PartitionStyle::Gpt,
+        Some("11111111-2222-3333-4444-555555555555".to_string()),
+        b"batch3a-layout",
+    );
+    let target = PartitionLocator {
+        partition_number: 2,
+        expected_starting_offset: 64 * ONE_MIB,
+        expected_partition_length: 128 * ONE_MIB,
+    };
+
+    let create_op = DiskOpKind::CreatePartition {
+        starting_offset: 256 * ONE_MIB,
+        partition_length: 128 * ONE_MIB,
+        format: Some(QuickFormatSpec {
+            filesystem: TargetFileSystem::Ntfs,
+            volume_label: "新建数据盘".to_string(),
+            allocation_unit_size: Some(4096),
+        }),
+        drive_letter: Some("F:".to_string()),
+        user_session_occupied_letters: vec!["G:".to_string()],
+        backup_path: r"Z:\bak\create.rslim-diskbak".to_string(),
+    };
+    assert!(create_op.is_disk_write());
+    assert!(create_op.requires_cross_process_mutex());
+    assert!(create_op.opens_physical_disk_writable());
+    assert!(create_op.mutates_partition_table());
+    assert!(!create_op.is_destructive_to_volume_data());
+    assert!(create_op.requires_backup_path());
+    assert_eq!(
+        create_op.embedded_backup_path(),
+        Some(r"Z:\bak\create.rslim-diskbak")
+    );
+
+    let format_op = DiskOpKind::FormatPartition {
+        target,
+        format: QuickFormatSpec {
+            filesystem: TargetFileSystem::ExFat,
+            volume_label: "测试卷标".to_string(),
+            allocation_unit_size: None,
+        },
+    };
+    assert!(format_op.is_disk_write());
+    assert!(format_op.requires_cross_process_mutex());
+    assert!(!format_op.opens_physical_disk_writable());
+    assert!(!format_op.mutates_partition_table());
+    assert!(format_op.is_destructive_to_volume_data());
+    assert!(!format_op.requires_backup_path());
+    assert_eq!(format_op.embedded_backup_path(), None);
+
+    let delete_op = DiskOpKind::DeletePartition {
+        target,
+        backup_path: r"Z:\bak\delete.rslim-diskbak".to_string(),
+    };
+    assert!(delete_op.is_disk_write());
+    assert!(delete_op.requires_cross_process_mutex());
+    assert!(delete_op.opens_physical_disk_writable());
+    assert!(delete_op.mutates_partition_table());
+    assert!(delete_op.is_destructive_to_volume_data());
+    assert!(delete_op.requires_backup_path());
+    assert_eq!(
+        delete_op.embedded_backup_path(),
+        Some(r"Z:\bak\delete.rslim-diskbak")
+    );
+
+    // Valid seals.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-create-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: create_op.clone(),
+        backup_path: Some(r"Z:\bak\create.rslim-diskbak".to_string()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::SinglePartitionTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-format-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: format_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-delete-ok".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: delete_op.clone(),
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::SinglePartitionTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_ok());
+
+    // Reject unaligned CreatePartition, occupied letter, bad AUS, bad FAT32 label, bad scope.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-unaligned".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: DiskOpKind::CreatePartition {
+            starting_offset: 256 * ONE_MIB + 512,
+            partition_length: 64 * ONE_MIB,
+            format: None,
+            drive_letter: None,
+            user_session_occupied_letters: Vec::new(),
+            backup_path: r"Z:\bak\c.rslim-diskbak".to_string(),
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::SinglePartitionTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-bad-scope".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: delete_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "b3a-bad-label".to_string(),
+        target_disk_number: 2,
+        expected_fingerprint: fp.clone(),
+        operation: DiskOpKind::FormatPartition {
+            target,
+            format: QuickFormatSpec {
+                filesystem: TargetFileSystem::Fat32,
+                volume_label: "中文".to_string(),
+                allocation_unit_size: None,
+            },
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::NoSnapshotRequired,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // SnapshotSourceOp serde round-trip.
+    for (op, expected) in [
+        (SnapshotSourceOp::CreatePartition, "\"create_partition\""),
+        (SnapshotSourceOp::DeletePartition, "\"delete_partition\""),
+    ] {
+        let s = serde_json::to_string(&op).unwrap();
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<SnapshotSourceOp>(&s).unwrap(), op);
+    }
+
+    // DeletePartition snapshot eligibility matrix.
+    let (encoded, _) = build_and_encode_snapshot(SnapshotBuildInput {
+        created_at_unix_ms: 1,
+        op_id: "del-snap".to_string(),
+        target_disk_number: 2,
+        disk_length_bytes: 2 * GIB,
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        partition_style: PartitionStyle::Gpt,
+        fingerprint: fp,
+        is_virtual_disk: true,
+        partition_offsets: vec![ONE_MIB, 64 * ONE_MIB],
+        source_operation: Some(SnapshotSourceOp::DeletePartition),
+        partition_geometries: vec![
+            SnapshotPartitionGeometry {
+                partition_number: 1,
+                starting_offset: ONE_MIB,
+                partition_length: 32 * ONE_MIB,
+            },
+            SnapshotPartitionGeometry {
+                partition_number: 2,
+                starting_offset: 64 * ONE_MIB,
+                partition_length: 128 * ONE_MIB,
+            },
+        ],
+        raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
+    })
+    .unwrap();
+    let snap = decode_and_verify_snapshot(&encoded).unwrap();
+    assert!(check_delete_partition_snapshot_restore_eligibility(
+        &snap,
+        &[(ONE_MIB, 32 * ONE_MIB)],
+        false,
+    )
+    .is_ok());
+    assert!(check_delete_partition_snapshot_restore_eligibility(
+        &snap,
+        &[(ONE_MIB, 32 * ONE_MIB), (64 * ONE_MIB, 64 * ONE_MIB)],
+        false,
+    )
+    .is_err());
+    assert!(check_delete_partition_snapshot_restore_eligibility(
+        &snap,
+        &[(ONE_MIB, 32 * ONE_MIB), (64 * ONE_MIB, 128 * ONE_MIB)],
+        false,
+    )
+    .is_err());
 }

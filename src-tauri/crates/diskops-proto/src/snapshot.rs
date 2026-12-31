@@ -82,6 +82,8 @@ pub enum SnapshotSourceOp {
     ConvertMbrToGpt,
     ConvertGptToMbr,
     SetPartitionHidden,
+    CreatePartition,
+    DeletePartition,
 }
 
 /// Captured partition geometry entry stored alongside raw sectors (backward-compatible optional metadata).
@@ -157,6 +159,9 @@ impl fmt::Display for SnapshotRestoreConflict {
                 let src_hint = match source_operation {
                     Some(SnapshotSourceOp::OnlineShift | SnapshotSourceOp::ReclaimRightToLeft) => {
                         "该快照来源于平移/空间划拨操作，"
+                    }
+                    Some(SnapshotSourceOp::CreatePartition) => {
+                        "该快照来源于新建分区之前，恢复将导致已包含健康文件系统的新建分区被销毁，"
                     }
                     _ => "",
                 };
@@ -853,5 +858,56 @@ pub fn check_snapshot_restore_against_live_partitions(
             }
         }
     }
+    Ok(())
+}
+
+/// Validates whether a non-system `DeletePartition` `.rslim-diskbak` snapshot can be safely
+/// restored in place: the deleted slot's interval must still be unallocated and every surviving
+/// partition must retain its exact original geometry.
+pub fn check_delete_partition_snapshot_restore_eligibility(
+    snapshot: &MetadataSnapshot,
+    live_all_partition_spans: &[(u64, u64)],
+    live_matches_snapshot_exact: bool,
+) -> Result<(), String> {
+    let snap_spans: BTreeSet<(u64, u64)> = extract_snapshot_partition_spans(snapshot)
+        .into_iter()
+        .filter(|&(s, l)| s > 0 && l > 0)
+        .collect();
+    let live_spans: BTreeSet<(u64, u64)> = live_all_partition_spans
+        .iter()
+        .copied()
+        .filter(|&(s, l)| s > 0 && l > 0)
+        .collect();
+
+    for &(ls, ll) in &live_spans {
+        if !snap_spans.contains(&(ls, ll)) {
+            return Err(format!(
+                "拒绝原地恢复 DeletePartition 快照：当前磁盘存在与快照不一致的分区区间（偏移 0x{ls:X}，长度 {ll}B），疑似存活分区几何已变更或空隙已被新分区占用"
+            ));
+        }
+    }
+
+    let missing_spans: Vec<(u64, u64)> = snap_spans
+        .difference(&live_spans)
+        .copied()
+        .collect();
+    if !live_matches_snapshot_exact && missing_spans.is_empty() {
+        return Err(
+            "被删分区区间已被新分区重新占用，禁止原地恢复 DeletePartition 快照".to_string(),
+        );
+    }
+
+    for &(ls, ll) in &live_spans {
+        let l_end = ls.saturating_add(ll);
+        for &(ms, ml) in &missing_spans {
+            let m_end = ms.saturating_add(ml);
+            if ls < m_end && ms < l_end {
+                return Err(format!(
+                    "拒绝原地恢复 DeletePartition 快照：存活分区（0x{ls:X}+{ll}B）与待恢复槽位区间（0x{ms:X}+{ml}B）发生重叠"
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
