@@ -130,6 +130,72 @@ impl DiskFingerprint {
     }
 }
 
+/// Filesystem or structural hint attached to a candidate partition in `RebuildPartitionTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuildPartitionFsHint {
+    Ntfs,
+    Exfat,
+    Fat32,
+    BackupGptPreserved,
+}
+
+/// Candidate partition slot descriptor submitted to `RebuildPartitionTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildPartitionSpec {
+    pub starting_offset: u64,
+    pub partition_length: u64,
+    pub fs_hint: RebuildPartitionFsHint,
+    #[serde(default)]
+    pub gpt_type_guid: Option<String>,
+    #[serde(default)]
+    pub gpt_unique_guid: Option<String>,
+    #[serde(default)]
+    pub gpt_attributes: Option<u64>,
+    #[serde(default)]
+    pub gpt_name: Option<String>,
+    #[serde(default)]
+    pub mbr_type: Option<u8>,
+}
+
+/// Parses a strict canonical RFC 4122 GUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+/// into Windows/UEFI Mixed-Endian 16-byte representation (rejecting all-zero GUIDs).
+pub fn parse_rfc4122_guid_mixed_endian(s: &str) -> Option<[u8; 16]> {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+    {
+        return None;
+    }
+    let d1 = u32::from_str_radix(&t[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&t[9..13], 16).ok()?;
+    let d3 = u16::from_str_radix(&t[14..18], 16).ok()?;
+    let b0 = u8::from_str_radix(&t[19..21], 16).ok()?;
+    let b1 = u8::from_str_radix(&t[21..23], 16).ok()?;
+    let b2 = u8::from_str_radix(&t[24..26], 16).ok()?;
+    let b3 = u8::from_str_radix(&t[26..28], 16).ok()?;
+    let b4 = u8::from_str_radix(&t[28..30], 16).ok()?;
+    let b5 = u8::from_str_radix(&t[30..32], 16).ok()?;
+    let b6 = u8::from_str_radix(&t[32..34], 16).ok()?;
+    let b7 = u8::from_str_radix(&t[34..36], 16).ok()?;
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..16].copy_from_slice(&[b0, b1, b2, b3, b4, b5, b6, b7]);
+    if out.iter().all(|&b| b == 0) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Partition locator pinned by number, starting byte offset, and byte length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,6 +335,16 @@ pub enum DiskOpKind {
         target: PartitionLocator,
         backup_path: String,
     },
+    /// Batch 3B: Lossless partition-table writeback rebuilding lost partitions (RAW/State A or State B slot append).
+    #[serde(rename_all = "camelCase")]
+    RebuildPartitionTable {
+        target_style: PartitionStyle,
+        preserve_existing_partitions: bool,
+        #[serde(default)]
+        preserved_gpt_disk_guid: Option<String>,
+        partitions_to_add: Vec<RebuildPartitionSpec>,
+        backup_path: String,
+    },
 }
 
 impl DiskOpKind {
@@ -288,6 +364,7 @@ impl DiskOpKind {
                 | Self::CreatePartition { .. }
                 | Self::FormatPartition { .. }
                 | Self::DeletePartition { .. }
+                | Self::RebuildPartitionTable { .. }
         )
     }
 
@@ -349,6 +426,11 @@ impl DiskOpKind {
         )
     }
 
+    /// Returns `true` for Batch 3B `RebuildPartitionTable` writeback operations.
+    pub const fn is_rebuild_partition_table(&self) -> bool {
+        matches!(self, Self::RebuildPartitionTable { .. })
+    }
+
     /// Returns `true` if this operation requires a `.rslim-diskbak` backup path (either top-level
     /// `DiskOpPlan.backup_path` or embedded in the Stage 3B/3C-1 variant).
     pub const fn requires_backup_path(&self) -> bool {
@@ -367,10 +449,11 @@ impl DiskOpKind {
                 | Self::SetPartitionHidden { .. }
                 | Self::CreatePartition { .. }
                 | Self::DeletePartition { .. }
+                | Self::RebuildPartitionTable { .. }
         )
     }
 
-    /// Returns the embedded backup path for Stage 3B/3C-1/Batch-2/Batch-3A operations, if any.
+    /// Returns the embedded backup path for Stage 3B/3C-1/Batch-2/Batch-3A/Batch-3B operations, if any.
     pub fn embedded_backup_path(&self) -> Option<&str> {
         match self {
             Self::OnlineShiftPartitionRight { backup_path, .. }
@@ -380,7 +463,8 @@ impl DiskOpKind {
             | Self::ConvertGptToMbr { backup_path }
             | Self::SetPartitionHidden { backup_path, .. }
             | Self::CreatePartition { backup_path, .. }
-            | Self::DeletePartition { backup_path, .. } => Some(backup_path.as_str()),
+            | Self::DeletePartition { backup_path, .. }
+            | Self::RebuildPartitionTable { backup_path, .. } => Some(backup_path.as_str()),
             _ => None,
         }
     }
@@ -1076,6 +1160,161 @@ impl DiskOpPlan {
                     }
                 }
             }
+            DiskOpKind::RebuildPartitionTable {
+                target_style,
+                preserve_existing_partitions,
+                preserved_gpt_disk_guid,
+                partitions_to_add,
+                backup_path,
+            } => {
+                if self.rollback_scope != RollbackScope::WholeDiskTableChange {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "RebuildPartitionTable 强制要求 RollbackScope::WholeDiskTableChange 异盘回滚策略",
+                    ));
+                }
+                if !matches!(target_style, PartitionStyle::Gpt | PartitionStyle::Mbr) {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "RebuildPartitionTable 的 target_style 仅允许为 GPT 或 MBR",
+                    ));
+                }
+                if *preserve_existing_partitions
+                    && self.expected_fingerprint.partition_style != *target_style
+                {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "preserve_existing_partitions == true 时 target_style 必须与当前磁盘分区表样式一致",
+                    ));
+                }
+                if let Some(ref dg) = preserved_gpt_disk_guid {
+                    if *target_style != PartitionStyle::Gpt {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "preserved_gpt_disk_guid 仅允许在 target_style == GPT 时指定",
+                        ));
+                    }
+                    if parse_rfc4122_guid_mixed_endian(dg).is_none() {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "preserved_gpt_disk_guid 不是合法的非零 RFC 4122 GUID",
+                        ));
+                    }
+                }
+                if partitions_to_add.is_empty() {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "RebuildPartitionTable 的 partitions_to_add 不能为空",
+                    ));
+                }
+                if partitions_to_add.len() > 128 {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "RebuildPartitionTable 待写入分区数量超过 GPT 128 槽上限",
+                    ));
+                }
+                if *target_style == PartitionStyle::Mbr && partitions_to_add.len() > 4 {
+                    return Err(PlanValidationError::InvalidOperationParams(
+                        "MBR 目标表待写入主分区数量不得超过 4 个",
+                    ));
+                }
+
+                let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(partitions_to_add.len());
+                let mut seen_unique_guids = std::collections::BTreeSet::new();
+                for spec in partitions_to_add {
+                    if spec.starting_offset == 0
+                        || spec.partition_length == 0
+                        || !spec.starting_offset.is_multiple_of(512)
+                        || !spec.partition_length.is_multiple_of(512)
+                    {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "RebuildPartitionTable 候选分区起止与长度必须大于 0 且按 512B 对齐",
+                        ));
+                    }
+                    let Some(end) = spec.starting_offset.checked_add(spec.partition_length) else {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "RebuildPartitionTable 候选分区末尾偏移量整数溢出",
+                        ));
+                    };
+                    if end > self.expected_fingerprint.disk_length_bytes {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "RebuildPartitionTable 候选分区末尾超出目标磁盘容量",
+                        ));
+                    }
+                    if *target_style == PartitionStyle::Mbr {
+                        if spec.fs_hint == RebuildPartitionFsHint::BackupGptPreserved {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "MBR 目标表不允许写入 BackupGptPreserved 类型候选",
+                            ));
+                        }
+                        if end > (u32::MAX as u64) * 512 {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "MBR 目标表候选分区末尾超出 2 TiB（u32 LBA）上限",
+                            ));
+                        }
+                    } else if spec.fs_hint == RebuildPartitionFsHint::BackupGptPreserved
+                        && spec.gpt_type_guid.is_none()
+                    {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "BackupGptPreserved 候选必须携带 gpt_type_guid",
+                        ));
+                    }
+                    if let Some(ref tg) = spec.gpt_type_guid {
+                        if parse_rfc4122_guid_mixed_endian(tg).is_none() {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "gpt_type_guid 不是合法的非零 RFC 4122 GUID",
+                            ));
+                        }
+                        let lower = tg.trim().to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3"
+                                | "af9b60a0-1431-4f62-bc68-3311714a69ad"
+                                | "e75caf8f-f680-4cee-afa3-b001e56efc2d"
+                        ) {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "禁止在 RebuildPartitionTable 中写入 LDM 或 Storage Spaces 类型 GUID",
+                            ));
+                        }
+                    }
+                    if let Some(ref ug) = spec.gpt_unique_guid {
+                        let Some(raw) = parse_rfc4122_guid_mixed_endian(ug) else {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "gpt_unique_guid 不是合法的非零 RFC 4122 GUID",
+                            ));
+                        };
+                        if !seen_unique_guids.insert(raw) {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "partitions_to_add 中存在重复的 gpt_unique_guid",
+                            ));
+                        }
+                    }
+                    if let Some(ref name) = spec.gpt_name {
+                        if name.contains('\0') || name.encode_utf16().count() > 36 {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "gpt_name 包含 NUL 或超过 UTF-16 36 字符上限",
+                            ));
+                        }
+                    }
+                    if let Some(mbr_ty) = spec.mbr_type {
+                        if !matches!(mbr_ty, 0x06 | 0x07 | 0x0B | 0x0C | 0x0E | 0x83) {
+                            return Err(PlanValidationError::InvalidOperationParams(
+                                "mbr_type 不在允许的数据分区类型白名单内（0x06/0x07/0x0B/0x0C/0x0E/0x83）",
+                            ));
+                        }
+                    }
+                    intervals.push((spec.starting_offset, end));
+                }
+                intervals.sort_by_key(|&(s, _)| s);
+                for w in intervals.windows(2) {
+                    if w[0].1 > w[1].0 {
+                        return Err(PlanValidationError::InvalidOperationParams(
+                            "RebuildPartitionTable 的 partitions_to_add 之间存在重叠区间",
+                        ));
+                    }
+                }
+                validate_backup_path_syntax(backup_path)?;
+                if let Some(ref top) = self.backup_path {
+                    if top != backup_path {
+                        return Err(PlanValidationError::InvalidBackupPath(
+                            "顶层 backup_path 与 RebuildPartitionTable.backup_path 不一致",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -1390,6 +1629,39 @@ pub struct ConvertOpResult {
     pub verified_live_style: PartitionStyle,
 }
 
+/// Post-rebuild status of one newly written-back partition (drive letter auto-assign probe).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuiltPartitionStatus {
+    pub partition_number: u32,
+    pub starting_offset: u64,
+    pub partition_length: u64,
+    pub fs_hint: RebuildPartitionFsHint,
+    #[serde(default)]
+    pub volume_guid_path: Option<String>,
+    #[serde(default)]
+    pub assigned_drive_letter: Option<String>,
+    pub needs_drive_letter: bool,
+}
+
+/// Structured execution details for Batch 3B `RebuildPartitionTable` operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildOpResult {
+    pub source_style: PartitionStyle,
+    pub target_style: PartitionStyle,
+    pub preserve_existing_partitions: bool,
+    pub preserved_existing_count: u32,
+    pub added_partition_count: u32,
+    pub disk_id: String,
+    pub old_gpt_wiped: bool,
+    #[serde(default)]
+    pub restored_existing_mount_points: Vec<String>,
+    #[serde(default)]
+    pub added_partitions: Vec<RebuiltPartitionStatus>,
+    pub verified_live_style: PartitionStyle,
+}
+
 /// Structured execution receipt returned by `reposlim-diskops.exe` over the One-Shot IPC pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1422,4 +1694,6 @@ pub struct DiskOpReceipt {
     pub convert_result: Option<ConvertOpResult>,
     #[serde(default)]
     pub crud_result: Option<CrudOpResult>,
+    #[serde(default)]
+    pub rebuild_result: Option<RebuildOpResult>,
 }

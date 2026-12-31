@@ -20,16 +20,17 @@ use diskops_proto::{
     canonicalize_drive_letter, constant_time_eq, decode_and_verify_shift_journal,
     decode_and_verify_snapshot, validate_shift_disk_serial_requirement, BitLockerDiagnostics,
     DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt, HelperBitLockerStatus,
-    RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION,
+    PartitionStyle, RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION,
     SNAPSHOT_EXTENSION,
 };
 #[cfg(windows)]
 use diskops_proto::validate_assignable_drive_letter;
 #[cfg(any(windows, test))]
-use diskops_proto::{DiskOpProgress, PartitionStyle};
+use diskops_proto::DiskOpProgress;
 #[cfg(windows)]
 use diskops_proto::{
     check_delete_partition_snapshot_restore_eligibility,
+    check_rebuild_snapshot_restore_eligibility,
     check_snapshot_restore_against_live_partitions, LiveOnlinePartitionSpan, SnapshotSourceOp,
     MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES,
 };
@@ -350,7 +351,8 @@ fn validate_plan_paths(plan: &DiskOpPlan) -> Result<(), String> {
         | DiskOpKind::ConvertGptToMbr { backup_path }
         | DiskOpKind::SetPartitionHidden { backup_path, .. }
         | DiskOpKind::CreatePartition { backup_path, .. }
-        | DiskOpKind::DeletePartition { backup_path, .. } => {
+        | DiskOpKind::DeletePartition { backup_path, .. }
+        | DiskOpKind::RebuildPartitionTable { backup_path, .. } => {
             validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
         }
         DiskOpKind::VerifyMetadataSnapshot | DiskOpKind::RestoreMetadataSnapshot => {
@@ -382,6 +384,7 @@ fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
         | DiskOpKind::ConvertGptToMbr { .. }
         | DiskOpKind::FormatPartition { .. }
         | DiskOpKind::DeletePartition { .. }
+        | DiskOpKind::RebuildPartitionTable { .. }
         | DiskOpKind::RestoreMetadataSnapshot => DiskOpsRiskLevel::Critical,
     }
 }
@@ -959,6 +962,125 @@ pub fn evaluate_local_preflight(
                         detail: "系统盘产生的分区快照仅供取证参考，严禁原地覆盖系统盘分区表。".to_string(),
                         blocking: true,
                     });
+                }
+                DiskOpKind::RebuildPartitionTable {
+                    target_style,
+                    preserve_existing_partitions,
+                    partitions_to_add,
+                    ..
+                } => {
+                    if is_system_disk {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "SYSTEM_DISK_REBUILD_FORBIDDEN".to_string(),
+                            title: "禁止对系统盘执行分区表重建写回".to_string(),
+                            detail: "v1 严禁对系统盘/引导盘写回重建的分区表。".to_string(),
+                            blocking: true,
+                        });
+                    }
+                    if *target_style == PartitionStyle::Mbr
+                        && layout.logical_sector_size.is_some_and(|s| s != 512)
+                    {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "MBR_4KN_UNSUPPORTED".to_string(),
+                            title: "4Kn 磁盘不支持重建为 MBR 分区表".to_string(),
+                            detail: "MBR 仅支持 512B 逻辑扇区。".to_string(),
+                            blocking: true,
+                        });
+                    }
+                    let live_style = match layout.table_style {
+                        PartitionTableStyle::Gpt => PartitionStyle::Gpt,
+                        PartitionTableStyle::Mbr => PartitionStyle::Mbr,
+                        PartitionTableStyle::Raw => PartitionStyle::Raw,
+                        PartitionTableStyle::Unknown => PartitionStyle::Unknown,
+                    };
+                    if *preserve_existing_partitions && live_style != *target_style {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "SOURCE_PARTITION_STYLE_MISMATCH".to_string(),
+                            title: "态 B 增量重建目标样式与当前分区表不一致".to_string(),
+                            detail: format!(
+                                "当前磁盘样式为 {live_style:?}，无法在保留现存分区的同时按 {target_style:?} 写入。"
+                            ),
+                            blocking: true,
+                        });
+                    }
+                    if *preserve_existing_partitions && *target_style == PartitionStyle::Mbr {
+                        let primary_slots = layout
+                            .partitions
+                            .iter()
+                            .filter(|p| {
+                                !p.type_label.to_ascii_lowercase().contains("logical")
+                                    && !p.type_label.contains("逻辑")
+                            })
+                            .count();
+                        if primary_slots.saturating_add(partitions_to_add.len()) > 4 {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "MBR_PRIMARY_SLOTS_FULL".to_string(),
+                                title: "MBR 主分区槽位不足".to_string(),
+                                detail: format!(
+                                    "现存主槽位 {primary_slots} 个，新增 {} 个将超出 MBR 4 槽上限。",
+                                    partitions_to_add.len()
+                                ),
+                                blocking: true,
+                            });
+                        }
+                    }
+                    let sec_opt = layout.logical_sector_size.map(u64::from);
+                    let mut add_intervals: Vec<(u64, u64)> =
+                        Vec::with_capacity(partitions_to_add.len());
+                    for spec in partitions_to_add {
+                        if let Some(sec) = sec_opt {
+                            if !spec.starting_offset.is_multiple_of(sec)
+                                || !spec.partition_length.is_multiple_of(sec)
+                            {
+                                blockers.push(DiskOpsPreflightIssue {
+                                    code: "CANDIDATE_MISALIGNED".to_string(),
+                                    title: "候选分区未按磁盘逻辑扇区对齐".to_string(),
+                                    detail: format!(
+                                        "偏移 0x{:X} 或长度 {}B 不是 {sec}B 的整数倍。",
+                                        spec.starting_offset, spec.partition_length
+                                    ),
+                                    blocking: true,
+                                });
+                            }
+                        }
+                        let end = spec.starting_offset.saturating_add(spec.partition_length);
+                        if end > snap.disk_length_bytes {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "CANDIDATE_OUT_OF_BOUNDS".to_string(),
+                                title: "候选分区超出目标磁盘容量".to_string(),
+                                detail: format!("候选末尾 {end} > 磁盘长度 {}。", snap.disk_length_bytes),
+                                blocking: true,
+                            });
+                        }
+                        if *preserve_existing_partitions
+                            && layout.partitions.iter().any(|p| {
+                                p.size_bytes > 0
+                                    && spec.starting_offset
+                                        < p.starting_offset.saturating_add(p.size_bytes)
+                                    && p.starting_offset < end
+                            })
+                        {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "PARTITION_OVERLAP_BLOCKED".to_string(),
+                                title: "待写回候选与现存分区或扩展容器重叠".to_string(),
+                                detail: format!(
+                                    "候选（0x{:X}+{}B）与现有分区表记录存在交集，已拦截。",
+                                    spec.starting_offset, spec.partition_length
+                                ),
+                                blocking: true,
+                            });
+                        }
+                        add_intervals.push((spec.starting_offset, end));
+                    }
+                    add_intervals.sort_by_key(|&(s, _)| s);
+                    if add_intervals.windows(2).any(|w| w[0].1 > w[1].0) {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "PARTITION_OVERLAP_BLOCKED".to_string(),
+                            title: "待写回候选分区之间存在重叠".to_string(),
+                            detail: "请取消勾选冲突候选后重试。".to_string(),
+                            blocking: true,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -1838,39 +1960,63 @@ pub async fn diskops_restore_disk_snapshot(
             let verified = decode_and_verify_snapshot(&bytes)
                 .map_err(|e| format!("SNAPSHOT_INVALID: {e}"))?;
             if let Some(live) = resolve_live_disk_match_target(request.target_disk_number) {
-                if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
-                    && live.is_system_disk
+                if verified.manifest.source_operation
+                    == Some(SnapshotSourceOp::RebuildPartitionTable)
                 {
-                    return Err(
-                        "SNAPSHOT_RESTORE_SYSTEM_DISK_FORBIDDEN: 系统盘产生的 DeletePartition 快照禁止原地整表恢复（仅限取证参考）"
-                            .to_string(),
-                    );
-                }
-                if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
-                    && !live.is_hybrid_or_corrupt
-                    && !matches!(
-                        live.partition_style,
-                        PartitionStyle::Raw | PartitionStyle::Unknown
-                    )
-                {
-                    let live_matches_exact = live
-                        .fingerprint
-                        .as_ref()
-                        .is_some_and(|fp| verified.manifest.fingerprint.verify_against(fp).is_ok());
-                    check_delete_partition_snapshot_restore_eligibility(
+                    if live.is_system_disk {
+                        return Err(
+                            "SNAPSHOT_RESTORE_SYSTEM_DISK_FORBIDDEN: 系统盘禁止撤销 RebuildPartitionTable 快照恢复"
+                                .to_string(),
+                        );
+                    }
+                    if !live.is_hybrid_or_corrupt
+                        && !matches!(
+                            live.partition_style,
+                            PartitionStyle::Raw | PartitionStyle::Unknown
+                        )
+                    {
+                        check_rebuild_snapshot_restore_eligibility(
+                            &verified.manifest,
+                            live.is_system_disk,
+                            &live.live_all_partition_spans,
+                        )
+                        .map_err(|e| format!("SNAPSHOT_RESTORE_CONFLICT: {e}"))?;
+                    }
+                } else {
+                    if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                        && live.is_system_disk
+                    {
+                        return Err(
+                            "SNAPSHOT_RESTORE_SYSTEM_DISK_FORBIDDEN: 系统盘产生的 DeletePartition 快照禁止原地整表恢复（仅限取证参考）"
+                                .to_string(),
+                        );
+                    }
+                    if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                        && !live.is_hybrid_or_corrupt
+                        && !matches!(
+                            live.partition_style,
+                            PartitionStyle::Raw | PartitionStyle::Unknown
+                        )
+                    {
+                        let live_matches_exact = live
+                            .fingerprint
+                            .as_ref()
+                            .is_some_and(|fp| verified.manifest.fingerprint.verify_against(fp).is_ok());
+                        check_delete_partition_snapshot_restore_eligibility(
+                            &verified,
+                            &live.live_all_partition_spans,
+                            live_matches_exact,
+                        )
+                        .map_err(|e| format!("SNAPSHOT_RESTORE_CONFLICT: {e}"))?;
+                    }
+                    check_snapshot_restore_against_live_partitions(
                         &verified,
-                        &live.live_all_partition_spans,
-                        live_matches_exact,
+                        live.partition_style,
+                        live.is_hybrid_or_corrupt,
+                        &live.live_online_partitions,
                     )
-                    .map_err(|e| format!("SNAPSHOT_RESTORE_CONFLICT: {e}"))?;
+                    .map_err(|conflict| format!("SNAPSHOT_RESTORE_CONFLICT: {conflict}"))?;
                 }
-                check_snapshot_restore_against_live_partitions(
-                    &verified,
-                    live.partition_style,
-                    live.is_hybrid_or_corrupt,
-                    &live.live_online_partitions,
-                )
-                .map_err(|conflict| format!("SNAPSHOT_RESTORE_CONFLICT: {conflict}"))?;
             }
             let plan = build_restore_draft_from_verified_snapshot(
                 &bytes,
@@ -2161,6 +2307,7 @@ mod tests {
             partition_offsets: vec![1024 * 1024],
             source_operation: None,
             partition_geometries: Vec::new(),
+            expected_post_op_partitions: None,
             raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
         })
         .expect("snap");
@@ -2398,6 +2545,7 @@ mod tests {
             shift_result: None,
             convert_result: None,
             crud_result: None,
+            rebuild_result: None,
         };
 
         // Case 2: DryRun still reports Unknown -> warning remains.
@@ -2930,5 +3078,109 @@ mod tests {
             collect_migrator_audit_drive_letters(&del_plan, Some(&snap)),
             vec!["D:".to_string()]
         );
+    }
+
+    #[test]
+    fn rebuild_partition_table_local_preflight_blocks_system_disk_same_disk_backup_and_overlap() {
+        use diskops_proto::{RebuildPartitionFsHint, RebuildPartitionSpec};
+
+        let mib = 1024 * 1024u64;
+        let fp = DiskFingerprint {
+            serial_number: Some("SN-REBUILD".to_string()),
+            disk_length_bytes: 256 * mib,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-4333-8444-555555555555".to_string()),
+            raw_layout_sha256: "d".repeat(64),
+        };
+        let make_plan = |start: u64, len: u64, preserve: bool| {
+            DiskOpPlan::seal(DiskOpPlanDraft {
+                op_id: "b3b-preflight".to_string(),
+                target_disk_number: 2,
+                expected_fingerprint: fp.clone(),
+                operation: DiskOpKind::RebuildPartitionTable {
+                    target_style: PartitionStyle::Gpt,
+                    preserve_existing_partitions: preserve,
+                    preserved_gpt_disk_guid: None,
+                    partitions_to_add: vec![RebuildPartitionSpec {
+                        starting_offset: start,
+                        partition_length: len,
+                        fs_hint: RebuildPartitionFsHint::Ntfs,
+                        gpt_type_guid: None,
+                        gpt_unique_guid: None,
+                        gpt_attributes: None,
+                        gpt_name: None,
+                        mbr_type: None,
+                    }],
+                    backup_path: r"E:\bak\rb.rslim-diskbak".to_string(),
+                },
+                backup_path: None,
+                expected_snapshot_sha256: None,
+                rollback_scope: RollbackScope::WholeDiskTableChange,
+                require_virtual_disk_only: true,
+            })
+            .expect("seal rebuild")
+        };
+
+        let data_p1 = sample_part(
+            1,
+            mib,
+            64 * mib,
+            "Basic Data",
+            Some("D:"),
+            None,
+            BitLockerStatus::NotEncrypted,
+        );
+        let mut snap = LocalDiskPreflightSnapshot {
+            physical_index: 2,
+            disk_model: "Test VHDX".to_string(),
+            disk_length_bytes: 256 * mib,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(PartitionTableStyle::Gpt, vec![data_p1.clone()], Vec::new()),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp.clone()),
+            backup_physical_disks: Some(vec![0]),
+        };
+
+        // Clean non-system State B append in free gap passes local preflight.
+        let ok_plan = make_plan(65 * mib, 64 * mib, true);
+        let ok_report =
+            evaluate_local_preflight(&ok_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(ok_report.can_proceed, "unexpected blockers: {:?}", ok_report.blockers);
+
+        // Overlapping candidate blocked.
+        let ov_plan = make_plan(32 * mib, 64 * mib, true);
+        let ov_report =
+            evaluate_local_preflight(&ov_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(!ov_report.can_proceed);
+        assert!(ov_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "PARTITION_OVERLAP_BLOCKED"));
+
+        // Same-disk backup blocked.
+        snap.backup_physical_disks = Some(vec![2]);
+        let same_report =
+            evaluate_local_preflight(&ok_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(!same_report.can_proceed);
+        assert!(same_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "CROSS_DISK_BACKUP_REQUIRED"));
+
+        // System disk blocked.
+        snap.backup_physical_disks = Some(vec![0]);
+        let mut sys_p1 = data_p1;
+        sys_p1.drive_letter = Some("C:".to_string());
+        snap.layout = sample_layout(PartitionTableStyle::Gpt, vec![sys_p1], Vec::new());
+        let sys_report =
+            evaluate_local_preflight(&ok_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(!sys_report.can_proceed);
+        assert!(sys_report
+            .blockers
+            .iter()
+            .any(|b| b.code == "SYSTEM_DISK_REBUILD_FORBIDDEN"));
     }
 }

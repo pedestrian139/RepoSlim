@@ -16,6 +16,8 @@ pub mod convert_ops;
 pub mod crud_codec;
 pub mod crud_ops;
 pub mod guards;
+pub mod rebuild_codec;
+pub mod rebuild_ops;
 pub mod resize_ops;
 pub mod shift_ops;
 pub mod snapshot_ops;

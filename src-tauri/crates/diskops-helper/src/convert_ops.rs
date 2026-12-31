@@ -43,11 +43,11 @@ const MOUNT_POLL_NUDGE_ATTEMPT: usize = 8;
 const MOUNT_POLL_INTERVAL_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
-struct SavedVolumeBinding {
-    starting_offset: u64,
-    extent_length: u64,
-    old_volume_guid_path: String,
-    mount_points: Vec<String>,
+pub(crate) struct SavedVolumeBinding {
+    pub(crate) starting_offset: u64,
+    pub(crate) extent_length: u64,
+    pub(crate) old_volume_guid_path: String,
+    pub(crate) mount_points: Vec<String>,
 }
 
 struct PreparedConversion {
@@ -547,138 +547,13 @@ where
         prepared.write_steps.len() as u64,
         "正在按分区偏移匹配新 Volume GUID 并恢复原盘符与挂载点",
     );
-    let mut restored_mount_points: Vec<String> = Vec::new();
-    let targets: Vec<&SavedVolumeBinding> = saved_bindings
-        .iter()
-        .filter(|b| !b.mount_points.is_empty())
-        .collect();
-
-    if !targets.is_empty() {
-        let mut resolved: Vec<(&SavedVolumeBinding, Option<LiveVolumeInfo>)> =
-            Vec::with_capacity(targets.len());
-        let mut nudged_mount_poll = false;
-        let mut remaining_polls = MOUNT_POLL_MAX_ATTEMPTS;
-
-        for binding in &targets {
-            let mut found = None;
-            loop {
-                if let Ok(Some(v)) = shift_backend.find_volume_at_offset(
-                    plan.target_disk_number,
-                    binding.starting_offset,
-                    binding.extent_length,
-                ) {
-                    found = Some(v);
-                    break;
-                }
-                if remaining_polls == 0 {
-                    break;
-                }
-                if !nudged_mount_poll
-                    && remaining_polls <= MOUNT_POLL_MAX_ATTEMPTS - MOUNT_POLL_NUDGE_ATTEMPT
-                {
-                    nudged_mount_poll = true;
-                    let _ = device.update_properties();
-                }
-                shift_backend.sleep_ms(MOUNT_POLL_INTERVAL_MS);
-                remaining_polls -= 1;
-            }
-            if found.is_none() {
-                warnings.push(format!(
-                    "超时未重枚举到偏移 0x{:X} 对应的新卷，跳过挂载点 {:?} 恢复",
-                    binding.starting_offset, binding.mount_points
-                ));
-            }
-            resolved.push((*binding, found));
-        }
-
-        // Collect all desired drive-letter roots so Pass 1 can clear cross-volume auto-assigned
-        // collisions (e.g. Windows gave old G: to volume 1 and old F: to volume 2).
-        let desired_letters: BTreeSet<String> = targets
-            .iter()
-            .flat_map(|b| b.mount_points.iter())
-            .filter(|mp| is_drive_letter_root(mp))
-            .map(|mp| mp.trim().to_ascii_uppercase())
-            .collect();
-
-        // Pass 1: detach conflicting temporary drive letters on newly arrived volumes of THIS disk.
-        for (binding, opt_vol) in &mut resolved {
-            let Some(ref mut new_vol) = opt_vol else {
-                continue;
-            };
-            let own_desired: BTreeSet<String> = binding
-                .mount_points
-                .iter()
-                .filter(|mp| is_drive_letter_root(mp))
-                .map(|mp| mp.trim().to_ascii_uppercase())
-                .collect();
-            let mut kept_mps = Vec::with_capacity(new_vol.mount_points.len());
-            for cur_mp in new_vol.mount_points.drain(..) {
-                let norm = cur_mp.trim().to_ascii_uppercase();
-                if is_drive_letter_root(&cur_mp)
-                    && desired_letters.contains(&norm)
-                    && !own_desired.contains(&norm)
-                {
-                    if let Err(e) = shift_backend
-                        .remove_mount_point_if_bound(&new_vol.volume_guid_path, &cur_mp)
-                    {
-                        warnings.push(format!(
-                            "预清理冲突临时盘符 {cur_mp} 失败（{}）：{e}",
-                            new_vol.volume_guid_path
-                        ));
-                        kept_mps.push(cur_mp);
-                    }
-                } else {
-                    kept_mps.push(cur_mp);
-                }
-            }
-            new_vol.mount_points = kept_mps;
-        }
-
-        // Pass 2: restore every saved drive letter & folder mount point.
-        for (binding, opt_vol) in &resolved {
-            let Some(ref new_vol) = opt_vol else {
-                continue;
-            };
-            for mp in &binding.mount_points {
-                let already = new_vol
-                    .mount_points
-                    .iter()
-                    .any(|m| m.trim().eq_ignore_ascii_case(mp.trim()));
-                if already {
-                    restored_mount_points.push(mp.clone());
-                    continue;
-                }
-                let mut ok = false;
-                let mut last_err = None;
-                for attempt in 0..3u32 {
-                    match shift_backend.restore_mount_point(
-                        &new_vol.volume_guid_path,
-                        mp,
-                        Some(&binding.old_volume_guid_path),
-                    ) {
-                        Ok(()) => {
-                            ok = true;
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                            if attempt < 2 {
-                                shift_backend.sleep_ms(200);
-                            }
-                        }
-                    }
-                }
-                if ok {
-                    restored_mount_points.push(mp.clone());
-                } else if let Some(e) = last_err {
-                    warnings.push(format!(
-                        "恢复挂载点 {mp} 至新卷 {} 失败：{e}",
-                        new_vol.volume_guid_path
-                    ));
-                }
-            }
-        }
-    }
+    let restored_mount_points = restore_saved_volume_mount_points(
+        plan.target_disk_number,
+        &saved_bindings,
+        device,
+        shift_backend,
+        &mut warnings,
+    );
 
     // ------------------------------------------------------------------------
     // Stage 8: completed
@@ -727,5 +602,157 @@ where
             verified_live_style,
         }),
         crud_result: None,
+        rebuild_result: None,
     }
+}
+
+/// Shared Stage 7 two-pass conflict-free mount point restoration across regenerated Volume GUIDs.
+/// Reused by both `convert_ops.rs` and `rebuild_ops.rs`.
+pub(crate) fn restore_saved_volume_mount_points<D, S>(
+    disk_number: u32,
+    saved_bindings: &[SavedVolumeBinding],
+    device: &mut D,
+    shift_backend: &mut S,
+    warnings: &mut Vec<String>,
+) -> Vec<String>
+where
+    D: BlockDevice,
+    S: PartitionShiftBackend,
+{
+    let mut restored_mount_points: Vec<String> = Vec::new();
+    let targets: Vec<&SavedVolumeBinding> = saved_bindings
+        .iter()
+        .filter(|b| !b.mount_points.is_empty())
+        .collect();
+
+    if targets.is_empty() {
+        return restored_mount_points;
+    }
+
+    let mut resolved: Vec<(&SavedVolumeBinding, Option<LiveVolumeInfo>)> =
+        Vec::with_capacity(targets.len());
+    let mut nudged_mount_poll = false;
+    let mut remaining_polls = MOUNT_POLL_MAX_ATTEMPTS;
+
+    for binding in &targets {
+        let mut found = None;
+        loop {
+            if let Ok(Some(v)) = shift_backend.find_volume_at_offset(
+                disk_number,
+                binding.starting_offset,
+                binding.extent_length,
+            ) {
+                found = Some(v);
+                break;
+            }
+            if remaining_polls == 0 {
+                break;
+            }
+            if !nudged_mount_poll
+                && remaining_polls <= MOUNT_POLL_MAX_ATTEMPTS - MOUNT_POLL_NUDGE_ATTEMPT
+            {
+                nudged_mount_poll = true;
+                let _ = device.update_properties();
+            }
+            shift_backend.sleep_ms(MOUNT_POLL_INTERVAL_MS);
+            remaining_polls -= 1;
+        }
+        if found.is_none() {
+            warnings.push(format!(
+                "超时未重枚举到偏移 0x{:X} 对应的新卷，跳过挂载点 {:?} 恢复",
+                binding.starting_offset, binding.mount_points
+            ));
+        }
+        resolved.push((*binding, found));
+    }
+
+    // Collect all desired drive-letter roots so Pass 1 can clear cross-volume auto-assigned
+    // collisions (e.g. Windows gave old G: to volume 1 and old F: to volume 2).
+    let desired_letters: BTreeSet<String> = targets
+        .iter()
+        .flat_map(|b| b.mount_points.iter())
+        .filter(|mp| is_drive_letter_root(mp))
+        .map(|mp| mp.trim().to_ascii_uppercase())
+        .collect();
+
+    // Pass 1: detach conflicting temporary drive letters on newly arrived volumes of THIS disk.
+    for (binding, opt_vol) in &mut resolved {
+        let Some(ref mut new_vol) = opt_vol else {
+            continue;
+        };
+        let own_desired: BTreeSet<String> = binding
+            .mount_points
+            .iter()
+            .filter(|mp| is_drive_letter_root(mp))
+            .map(|mp| mp.trim().to_ascii_uppercase())
+            .collect();
+        let mut kept_mps = Vec::with_capacity(new_vol.mount_points.len());
+        for cur_mp in new_vol.mount_points.drain(..) {
+            let norm = cur_mp.trim().to_ascii_uppercase();
+            if is_drive_letter_root(&cur_mp)
+                && desired_letters.contains(&norm)
+                && !own_desired.contains(&norm)
+            {
+                if let Err(e) = shift_backend
+                    .remove_mount_point_if_bound(&new_vol.volume_guid_path, &cur_mp)
+                {
+                    warnings.push(format!(
+                        "预清理冲突临时盘符 {cur_mp} 失败（{}）：{e}",
+                        new_vol.volume_guid_path
+                    ));
+                    kept_mps.push(cur_mp);
+                }
+            } else {
+                kept_mps.push(cur_mp);
+            }
+        }
+        new_vol.mount_points = kept_mps;
+    }
+
+    // Pass 2: restore every saved drive letter & folder mount point.
+    for (binding, opt_vol) in &resolved {
+        let Some(ref new_vol) = opt_vol else {
+            continue;
+        };
+        for mp in &binding.mount_points {
+            let already = new_vol
+                .mount_points
+                .iter()
+                .any(|m| m.trim().eq_ignore_ascii_case(mp.trim()));
+            if already {
+                restored_mount_points.push(mp.clone());
+                continue;
+            }
+            let mut ok = false;
+            let mut last_err = None;
+            for attempt in 0..3u32 {
+                match shift_backend.restore_mount_point(
+                    &new_vol.volume_guid_path,
+                    mp,
+                    Some(&binding.old_volume_guid_path),
+                ) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            shift_backend.sleep_ms(200);
+                        }
+                    }
+                }
+            }
+            if ok {
+                restored_mount_points.push(mp.clone());
+            } else if let Some(e) = last_err {
+                warnings.push(format!(
+                    "恢复挂载点 {mp} 至新卷 {} 失败：{e}",
+                    new_vol.volume_guid_path
+                ));
+            }
+        }
+    }
+
+    restored_mount_points
 }

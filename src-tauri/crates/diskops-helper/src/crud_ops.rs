@@ -421,6 +421,7 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }
 
@@ -739,6 +740,7 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }
 
@@ -1270,6 +1272,7 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }
 
@@ -2390,6 +2393,7 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }
 
@@ -2668,6 +2672,7 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }
 
@@ -3038,5 +3043,6 @@ where
             compensation: CompensationStatus::None,
             compensation_detail: None,
         }),
+        rebuild_result: None,
     }
 }

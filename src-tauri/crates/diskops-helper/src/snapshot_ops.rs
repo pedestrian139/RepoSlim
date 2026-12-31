@@ -14,7 +14,7 @@ use diskops_proto::{
     ProgressReporter, SegmentKind, MAX_SNAPSHOT_TOTAL_BYTES, PLAN_VERSION,
 };
 use diskops_proto::snapshot::{
-    SnapshotBuildInput, SnapshotPartitionGeometry, SnapshotSourceOp,
+    SnapshotBuildInput, SnapshotPartitionGeometry, SnapshotPartitionRange, SnapshotSourceOp,
 };
 
 use crate::block_device::{
@@ -99,6 +99,49 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
     device: &mut D,
     live: &LiveDiskInspection,
 ) -> Result<(Vec<u8>, MetadataSnapshot), String> {
+    capture_metadata_snapshot_inner(plan, device, live, &[], None)
+}
+
+/// Captures a `.rslim-diskbak` snapshot for `RebuildPartitionTable`, guaranteeing full coverage of
+/// every sector range modified by `write_steps` (including LBA `0..34` and trailing backup GPT
+/// on RAW/damaged disks) and embedding `expected_post_op_partitions` for `P0-02` undo validation.
+pub fn capture_metadata_snapshot_for_rebuild<D: BlockDevice>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    live: &LiveDiskInspection,
+    write_steps: &[crate::convert_codec::SectorWriteStep],
+    expected_post_op_partitions: Vec<SnapshotPartitionRange>,
+) -> Result<(Vec<u8>, MetadataSnapshot), String> {
+    capture_metadata_snapshot_inner(
+        plan,
+        device,
+        live,
+        write_steps,
+        Some(expected_post_op_partitions),
+    )
+}
+
+fn classify_rebuild_segment_kind(start_lba: u64, total_sectors: u64) -> SegmentKind {
+    if start_lba == 0 {
+        SegmentKind::MbrLba0
+    } else if start_lba == 1 {
+        SegmentKind::GptPrimaryHeader
+    } else if total_sectors > 0 && start_lba == total_sectors - 1 {
+        SegmentKind::GptBackupHeader
+    } else if total_sectors > 0 && start_lba >= total_sectors / 2 {
+        SegmentKind::GptBackupEntries
+    } else {
+        SegmentKind::GptPrimaryEntries
+    }
+}
+
+fn capture_metadata_snapshot_inner<D: BlockDevice>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    live: &LiveDiskInspection,
+    write_steps: &[crate::convert_codec::SectorWriteStep],
+    expected_post_op_partitions: Option<Vec<SnapshotPartitionRange>>,
+) -> Result<(Vec<u8>, MetadataSnapshot), String> {
     let sec = live.logical_sector_size as usize;
     let sec_u64 = u64::from(live.logical_sector_size);
     let total_sectors = live.fingerprint.disk_length_bytes / sec_u64;
@@ -120,7 +163,7 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         raw_segments.push((kind, lba, data));
     };
 
-    let strict_auto = plan.operation.is_disk_write();
+    let strict_auto = plan.operation.is_disk_write() && !plan.operation.is_rebuild_partition_table();
 
     // 1. Always capture LBA 0.
     let mut lba0 = vec![0u8; sec];
@@ -291,6 +334,64 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         }
     }
 
+    // 4. For RebuildPartitionTable (especially RAW/damaged disks), guarantee every sector range
+    //    touched by `write_steps` is captured verbatim (plus standard LBA 0..34 + tail 33 sectors
+    //    when RAW/Unknown and disk is large enough).
+    if plan.operation.is_rebuild_partition_table() {
+        let mut required_ranges: Vec<(u64, u64)> = Vec::new();
+        if matches!(
+            live.fingerprint.partition_style,
+            PartitionStyle::Raw | PartitionStyle::Unknown
+        ) {
+            if let Ok((_, first_usable, last_usable)) =
+                crate::convert_codec::compute_gpt_bounds(total_sectors, live.logical_sector_size)
+            {
+                required_ranges.push((0, first_usable.saturating_mul(sec_u64)));
+                let bak_start = last_usable.saturating_add(1).min(total_sectors);
+                required_ranges.push((
+                    bak_start.saturating_mul(sec_u64),
+                    total_sectors.saturating_mul(sec_u64),
+                ));
+            }
+        }
+        for ws in write_steps {
+            let end = ws.byte_offset.saturating_add(ws.data.len() as u64);
+            required_ranges.push((ws.byte_offset, end));
+        }
+
+        for (req_start, req_end) in required_ranges {
+            if req_end <= req_start || req_end > live.fingerprint.disk_length_bytes {
+                continue;
+            }
+            let mut covered: Vec<(u64, u64)> = seen_ranges
+                .iter()
+                .copied()
+                .filter(|&(s, e)| s < req_end && e > req_start)
+                .collect();
+            covered.sort_by_key(|&(s, _)| s);
+            let mut cursor = req_start;
+            let mut missing: Vec<(u64, u64)> = Vec::new();
+            for (cs, ce) in covered {
+                if cs > cursor {
+                    missing.push((cursor, cs));
+                }
+                cursor = cursor.max(ce);
+            }
+            if cursor < req_end {
+                missing.push((cursor, req_end));
+            }
+            for (ms, me) in missing {
+                let len = (me - ms) as usize;
+                let mut buf = vec![0u8; len];
+                device.read_exact_at(ms, &mut buf)?;
+                let start_lba = ms / sec_u64;
+                let kind = classify_rebuild_segment_kind(start_lba, total_sectors);
+                seen_ranges.push((ms, me));
+                raw_segments.push((kind, start_lba, buf));
+            }
+        }
+    }
+
     let source_operation = Some(match &plan.operation {
         DiskOpKind::CreateMetadataSnapshot => SnapshotSourceOp::ManualSnapshot,
         DiskOpKind::OnlineShrinkPartition { .. } => SnapshotSourceOp::OnlineShrink,
@@ -303,6 +404,7 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         DiskOpKind::SetPartitionHidden { .. } => SnapshotSourceOp::SetPartitionHidden,
         DiskOpKind::CreatePartition { .. } => SnapshotSourceOp::CreatePartition,
         DiskOpKind::DeletePartition { .. } => SnapshotSourceOp::DeletePartition,
+        DiskOpKind::RebuildPartitionTable { .. } => SnapshotSourceOp::RebuildPartitionTable,
         DiskOpKind::VerifyPlanDryRun
         | DiskOpKind::VerifyMetadataSnapshot
         | DiskOpKind::RestoreMetadataSnapshot
@@ -339,6 +441,7 @@ pub fn capture_metadata_snapshot<D: BlockDevice>(
         partition_offsets: live.partition_offsets.clone(),
         source_operation,
         partition_geometries,
+        expected_post_op_partitions,
         raw_segments,
     };
 
@@ -614,6 +717,7 @@ pub(crate) fn make_error_receipt(
         shift_result: None,
         convert_result: None,
         crud_result: None,
+        rebuild_result: None,
     }
 }
 
@@ -719,6 +823,17 @@ where
                 progress,
             )
         }
+        DiskOpKind::RebuildPartitionTable { .. } => {
+            crate::rebuild_ops::execute_rebuild_partition_table(
+                plan,
+                device,
+                locker,
+                resolver,
+                shift_backend,
+                crud_backend,
+                progress,
+            )
+        }
         DiskOpKind::VerifyPlanDryRun => {
             let preflight = match run_preflight_guards_with_snapshot(plan, device, None) {
                 Ok(outcome) => outcome,
@@ -754,6 +869,7 @@ where
                 shift_result: None,
                 convert_result: None,
         crud_result: None,
+        rebuild_result: None,
             }
         }
 
@@ -870,6 +986,7 @@ where
                 shift_result: None,
                 convert_result: None,
         crud_result: None,
+        rebuild_result: None,
             }
         }
 
@@ -1005,6 +1122,7 @@ where
                 shift_result: None,
                 convert_result: None,
         crud_result: None,
+        rebuild_result: None,
             }
         }
 
@@ -1166,10 +1284,13 @@ where
                 }
             };
 
-            // When rolling an MBR snapshot back onto a disk that currently carries a valid GPT
-            // table (e.g. MBR+EBR -> GPT -> RestoreMetadataSnapshot), wipe the stale backup &
-            // primary GPT headers/arrays FIRST to prevent leaving a pseudo-Hybrid split-brain disk.
-            if snapshot.manifest.partition_style == PartitionStyle::Mbr {
+            // When rolling an MBR or RAW snapshot back onto a disk that currently carries a valid
+            // GPT table (e.g. MBR+EBR -> GPT -> Restore, or RAW -> Rebuild GPT -> Undo), wipe the
+            // stale backup & primary GPT headers/arrays FIRST to prevent leaving a pseudo-Hybrid disk.
+            if matches!(
+                snapshot.manifest.partition_style,
+                PartitionStyle::Mbr | PartitionStyle::Raw
+            ) {
                 let sec_u64 = u64::from(live.logical_sector_size);
                 let total_lbas = live.fingerprint.disk_length_bytes / sec_u64;
                 if let Ok(stale_gpt) = crate::convert_codec::read_and_parse_gpt_table(device) {
@@ -1351,6 +1472,7 @@ where
                 shift_result: None,
                 convert_result: None,
         crud_result: None,
+        rebuild_result: None,
             }
         }
     }

@@ -1993,6 +1993,7 @@ where
         shift_result: None,
         convert_result: None,
         crud_result: None,
+        rebuild_result: None,
     }
 }
 
@@ -2685,6 +2686,7 @@ where
         shift_result: None,
         convert_result: None,
         crud_result: None,
+        rebuild_result: None,
     }
 }
 

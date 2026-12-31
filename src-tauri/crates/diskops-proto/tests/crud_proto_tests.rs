@@ -538,6 +538,7 @@ fn batch2_ops_predicates_rollback_scopes_and_crud_receipt_serde() {
             compensation: CompensationStatus::Succeeded,
             compensation_detail: Some("rebound E:".to_string()),
         }),
+        rebuild_result: None,
     };
     let json = serde_json::to_string(&receipt).unwrap();
     let decoded: DiskOpReceipt = serde_json::from_str(&json).unwrap();
@@ -732,6 +733,7 @@ fn batch3a_heavy_crud_predicates_validation_and_delete_restore_eligibility() {
                 partition_length: 128 * ONE_MIB,
             },
         ],
+        expected_post_op_partitions: None,
         raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
     })
     .unwrap();

@@ -4699,6 +4699,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                     shift_result: None,
                     convert_result: None,
                     crud_result: None,
+                    rebuild_result: None,
                 };
             }
             Err(DiskMutexError::OsError(msg)) => {
@@ -4721,6 +4722,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                     shift_result: None,
                     convert_result: None,
                     crud_result: None,
+                    rebuild_result: None,
                 };
             }
         }
@@ -4749,6 +4751,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                 shift_result: None,
                 convert_result: None,
                 crud_result: None,
+                rebuild_result: None,
             };
         }
     };
@@ -4774,6 +4777,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                 shift_result: None,
                 convert_result: None,
                 crud_result: None,
+                rebuild_result: None,
             };
         }
     };
@@ -4799,6 +4803,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                 shift_result: None,
                 convert_result: None,
                 crud_result: None,
+                rebuild_result: None,
             };
         }
     };
@@ -4824,6 +4829,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                 shift_result: None,
                 convert_result: None,
                 crud_result: None,
+                rebuild_result: None,
             };
         }
     };
@@ -4849,6 +4855,7 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
                 shift_result: None,
                 convert_result: None,
                 crud_result: None,
+                rebuild_result: None,
             };
         }
     };

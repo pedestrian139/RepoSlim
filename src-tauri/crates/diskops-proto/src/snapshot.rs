@@ -84,6 +84,16 @@ pub enum SnapshotSourceOp {
     SetPartitionHidden,
     CreatePartition,
     DeletePartition,
+    RebuildPartitionTable,
+}
+
+/// Captured `(starting_offset, partition_length)` byte range used to guard undo-restore of
+/// `RebuildPartitionTable` snapshots against post-rebuild partition drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotPartitionRange {
+    pub starting_offset: u64,
+    pub partition_length: u64,
 }
 
 /// Captured partition geometry entry stored alongside raw sectors (backward-compatible optional metadata).
@@ -196,6 +206,8 @@ pub struct SnapshotManifest {
     #[serde(default)]
     pub partition_geometries: Vec<SnapshotPartitionGeometry>,
     pub segments: Vec<SectorSegmentMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_post_op_partitions: Option<Vec<SnapshotPartitionRange>>,
 }
 
 /// One verified raw sector segment paired with its metadata.
@@ -232,6 +244,7 @@ pub struct SnapshotBuildInput {
     pub partition_offsets: Vec<u64>,
     pub source_operation: Option<SnapshotSourceOp>,
     pub partition_geometries: Vec<SnapshotPartitionGeometry>,
+    pub expected_post_op_partitions: Option<Vec<SnapshotPartitionRange>>,
     pub raw_segments: Vec<(SegmentKind, u64, Vec<u8>)>,
 }
 
@@ -318,6 +331,37 @@ impl fmt::Display for SnapshotError {
 }
 
 impl std::error::Error for SnapshotError {}
+
+/// Validates optional manifest `expected_post_op_partitions` (count cap, alignment, bounds).
+fn validate_expected_post_op_partitions(
+    ranges: Option<&[SnapshotPartitionRange]>,
+    logical_sector_size: u32,
+    disk_length_bytes: u64,
+) -> Result<(), SnapshotError> {
+    let Some(list) = ranges else {
+        return Ok(());
+    };
+    if list.len() > MAX_SNAPSHOT_SEGMENTS {
+        return Err(SnapshotError::TooManySegments(list.len()));
+    }
+    let sec = u64::from(logical_sector_size);
+    for r in list {
+        if r.starting_offset == 0
+            || r.partition_length == 0
+            || !r.starting_offset.is_multiple_of(sec)
+            || !r.partition_length.is_multiple_of(sec)
+        {
+            return Err(SnapshotError::InvalidPartitionOffset(r.starting_offset));
+        }
+        let Some(end) = r.starting_offset.checked_add(r.partition_length) else {
+            return Err(SnapshotError::InvalidPartitionOffset(r.starting_offset));
+        };
+        if end > disk_length_bytes {
+            return Err(SnapshotError::InvalidPartitionOffset(r.starting_offset));
+        }
+    }
+    Ok(())
+}
 
 /// Validates optional manifest `partition_offsets` (count cap, alignment, overflow-safe bounds).
 fn validate_partition_offsets(
@@ -455,6 +499,11 @@ pub fn build_and_encode_snapshot(
         .into_iter()
         .collect();
     validate_partition_offsets(&dedup_offsets, logical_sec, input.disk_length_bytes)?;
+    validate_expected_post_op_partitions(
+        input.expected_post_op_partitions.as_deref(),
+        logical_sec,
+        input.disk_length_bytes,
+    )?;
 
     let manifest = SnapshotManifest {
         format_version: SNAPSHOT_FORMAT_VERSION,
@@ -472,6 +521,7 @@ pub fn build_and_encode_snapshot(
         source_operation: input.source_operation,
         partition_geometries: input.partition_geometries,
         segments: seg_metas,
+        expected_post_op_partitions: input.expected_post_op_partitions,
     };
 
     let manifest_bytes = serde_json::to_vec(&manifest)
@@ -576,6 +626,11 @@ pub fn decode_and_verify_snapshot(bytes: &[u8]) -> Result<MetadataSnapshot, Snap
 
     validate_segment_ranges(&manifest.segments, logical_sec, manifest.disk_length_bytes)?;
     validate_partition_offsets(&manifest.partition_offsets, logical_sec, manifest.disk_length_bytes)?;
+    validate_expected_post_op_partitions(
+        manifest.expected_post_op_partitions.as_deref(),
+        logical_sec,
+        manifest.disk_length_bytes,
+    )?;
 
     let payload = &bytes[manifest_end..body_end];
     if manifest.payload_total_bytes != payload.len() as u64 {
@@ -907,6 +962,62 @@ pub fn check_delete_partition_snapshot_restore_eligibility(
                 ));
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Validates whether a `RebuildPartitionTable` `.rslim-diskbak` snapshot can be safely undone:
+/// - System/boot disks are ALWAYS hard-rejected.
+/// - `manifest.expected_post_op_partitions` MUST be present and non-empty.
+/// - The live disk's `(starting_offset, partition_length)` set MUST match
+///   `expected_post_op_partitions` identically (zero post-rebuild resize, shift, delete, or add).
+pub fn check_rebuild_snapshot_restore_eligibility(
+    manifest: &SnapshotManifest,
+    is_system_disk: bool,
+    live_partitions: &[(u64, u64)],
+) -> Result<(), String> {
+    if is_system_disk {
+        return Err("系统盘禁止撤销 RebuildPartitionTable 快照恢复".to_string());
+    }
+    if manifest.source_operation != Some(SnapshotSourceOp::RebuildPartitionTable) {
+        return Err("快照来源操作不是 RebuildPartitionTable，无法按重建撤销规则放行".to_string());
+    }
+    let Some(ref expected) = manifest.expected_post_op_partitions else {
+        return Err(
+            "拒绝撤销重建快照：清单缺少 expectedPostOpPartitions 字段，无法确认重建后分区未被修改"
+                .to_string(),
+        );
+    };
+    if expected.is_empty() {
+        return Err(
+            "拒绝撤销重建快照：expectedPostOpPartitions 为空，无法安全校验实盘一致性".to_string(),
+        );
+    }
+
+    let mut expected_set = BTreeSet::new();
+    for r in expected {
+        if r.starting_offset == 0 || r.partition_length == 0 {
+            return Err(
+                "拒绝撤销重建快照：expectedPostOpPartitions 包含非法零偏移或零长度区间".to_string(),
+            );
+        }
+        expected_set.insert((r.starting_offset, r.partition_length));
+    }
+
+    let live_vec: Vec<(u64, u64)> = live_partitions
+        .iter()
+        .copied()
+        .filter(|&(s, l)| s > 0 && l > 0)
+        .collect();
+    let live_set: BTreeSet<(u64, u64)> = live_vec.iter().copied().collect();
+
+    if live_vec.len() != live_set.len() || live_set != expected_set {
+        return Err(format!(
+            "拒绝撤销 RebuildPartitionTable 快照：当前实盘分区集合（{} 个）与重建后预期集合（{} 个）不完全一致，疑似重建后发生过扩容、缩容、平移、新增或删除操作",
+            live_vec.len(),
+            expected_set.len()
+        ));
     }
 
     Ok(())
