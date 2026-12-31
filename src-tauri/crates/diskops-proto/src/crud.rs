@@ -170,7 +170,7 @@ pub fn validate_assignable_drive_letter(
 ) -> Result<String, String> {
     let ch = parse_drive_letter_char(letter, false)
         .ok_or_else(|| format!("盘符格式非法：{letter:?}（仅支持单个英文字母如 D 或 D:）"))?;
-    if matches!(ch, 'A' | 'B' | 'C') {
+    if matches!(ch, 'A'..='C') {
         return Err(format!("盘符 {ch}: 属于系统保留盘符，永久禁止分配或改写"));
     }
     let canonical = format!("{ch}:");
