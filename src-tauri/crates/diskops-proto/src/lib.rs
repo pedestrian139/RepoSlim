@@ -41,12 +41,13 @@ pub use journal::{
     SHIFT_JOURNAL_TRAILER_LEN,
 };
 pub use plan::{
-    compute_raw_layout_sha256, normalize_disk_serial, validate_journal_path_syntax,
-    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult,
-    DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt,
-    FingerprintMismatch, HelperBitLockerStatus, PartitionLocator, PartitionShrinkPath,
-    PartitionStyle, PlanValidationError, ResizeOpResult, ShiftOpResult, ShrinkBlockerInfo,
-    PLAN_VERSION,
+    compute_raw_layout_sha256, normalize_disk_serial, parse_rfc4122_guid_mixed_endian,
+    validate_journal_path_syntax, BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus,
+    ConvertOpResult, DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
+    DiskOpReceipt, FingerprintMismatch, HelperBitLockerStatus, PartitionLocator,
+    PartitionShrinkPath, PartitionStyle, PlanValidationError, RebuildOpResult,
+    RebuildPartitionFsHint, RebuildPartitionSpec, RebuiltPartitionStatus, ResizeOpResult,
+    ShiftOpResult, ShrinkBlockerInfo, PLAN_VERSION,
 };
 pub use rollback::{
     evaluate_rollback_policy, RollbackPathContext, RollbackPolicyDecision, RollbackPolicyError,
@@ -54,12 +55,12 @@ pub use rollback::{
 };
 pub use snapshot::{
     build_and_encode_snapshot, check_delete_partition_snapshot_restore_eligibility,
-    check_snapshot_restore_against_live_partitions, decode_and_verify_snapshot,
-    extract_snapshot_partition_spans, verify_snapshot_fingerprint_exact,
-    verify_snapshot_hardware_compat, LiveOnlinePartitionSpan,
+    check_rebuild_snapshot_restore_eligibility, check_snapshot_restore_against_live_partitions,
+    decode_and_verify_snapshot, extract_snapshot_partition_spans,
+    verify_snapshot_fingerprint_exact, verify_snapshot_hardware_compat, LiveOnlinePartitionSpan,
     MetadataSnapshot, SectorSegmentMeta, SegmentKind, SnapshotError, SnapshotManifest,
-    SnapshotPartitionGeometry, SnapshotRestoreConflict, SnapshotSegment, SnapshotSourceOp,
-    MAX_SNAPSHOT_MANIFEST_BYTES, MAX_SNAPSHOT_SEGMENTS, MAX_SNAPSHOT_TOTAL_BYTES,
+    SnapshotPartitionGeometry, SnapshotPartitionRange, SnapshotRestoreConflict, SnapshotSegment,
+    SnapshotSourceOp, MAX_SNAPSHOT_MANIFEST_BYTES, MAX_SNAPSHOT_SEGMENTS, MAX_SNAPSHOT_TOTAL_BYTES,
     SNAPSHOT_EXTENSION, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
 };
 

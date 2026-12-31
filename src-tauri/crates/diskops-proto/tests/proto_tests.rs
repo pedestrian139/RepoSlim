@@ -187,6 +187,7 @@ fn snapshot_512e_and_4kn_roundtrip_truncation_bitflip_and_sector_mismatch() {
             partition_offsets: vec![u64::from(sec) * 64],
             source_operation: None,
             partition_geometries: Vec::new(),
+            expected_post_op_partitions: None,
             raw_segments: vec![
                 (SegmentKind::MbrLba0, 0, lba0.clone()),
                 (SegmentKind::GptPrimaryHeader, 1, lba1.clone()),
@@ -265,6 +266,7 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         partition_offsets: Vec::new(),
         source_operation: None,
         partition_geometries: Vec::new(),
+        expected_post_op_partitions: None,
         raw_segments: vec![(SegmentKind::MbrEbrSector, 100, vec![0u8; 512])],
     });
     assert!(matches!(oob, Err(SnapshotError::SegmentOutOfBounds { .. })));
@@ -282,6 +284,7 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         partition_offsets: Vec::new(),
         source_operation: None,
         partition_geometries: Vec::new(),
+        expected_post_op_partitions: None,
         raw_segments: vec![
             (SegmentKind::GptPrimaryEntries, 2, vec![0u8; 1024]),
             (SegmentKind::MbrEbrSector, 3, vec![0u8; 512]),
@@ -302,6 +305,7 @@ fn snapshot_rejects_oob_lba_and_overlapping_segments() {
         partition_offsets: vec![512 * 100],
         source_operation: None,
         partition_geometries: Vec::new(),
+        expected_post_op_partitions: None,
         raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
     });
     assert_eq!(bad_part_off, Err(SnapshotError::InvalidPartitionOffset(512 * 100)));
@@ -484,6 +488,7 @@ fn oneshot_ipc_roundtrip_nonce_check_and_frame_cap() {
             shift_result: None,
             convert_result: None,
             crud_result: None,
+            rebuild_result: None,
         })
     });
 
@@ -617,7 +622,8 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     resize_result: None,
                     shift_result: None,
                     convert_result: None,
-            crud_result: None,
+                    crud_result: None,
+                    rebuild_result: None,
                 }
             },
         )
@@ -670,7 +676,8 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     resize_result: None,
                     shift_result: None,
                     convert_result: None,
-            crud_result: None,
+                    crud_result: None,
+                    rebuild_result: None,
                 }
             },
         )
@@ -1263,6 +1270,7 @@ fn legacy_snapshot_manifest_without_provenance_deserializes_and_blocks_truncatio
             starting_offset: 64 * sec,
             partition_length: 128 * sec,
         }],
+        expected_post_op_partitions: None,
         raw_segments: vec![(SegmentKind::MbrLba0, 0, lba0)],
     })
     .expect("build snap");
@@ -1350,4 +1358,291 @@ fn journal_rejects_chunk_size_above_16mib_cap() {
     let digest = sha256_bytes(&framed);
     framed.extend_from_slice(&digest);
     assert!(decode_and_verify_shift_journal(&framed).is_err());
+}
+
+#[test]
+fn rebuild_partition_table_predicates_and_validation() {
+    use diskops_proto::{
+        check_rebuild_snapshot_restore_eligibility, parse_rfc4122_guid_mixed_endian,
+        RebuildPartitionFsHint, RebuildPartitionSpec, SnapshotPartitionRange, SnapshotSourceOp,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    let raw_fp = DiskFingerprint {
+        serial_number: Some("VHD-REBUILD-1".to_string()),
+        disk_length_bytes: 512 * MIB,
+        partition_style: PartitionStyle::Raw,
+        disk_id: None,
+        raw_layout_sha256: "a".repeat(64),
+    };
+    let valid_op = DiskOpKind::RebuildPartitionTable {
+        target_style: PartitionStyle::Gpt,
+        preserve_existing_partitions: false,
+        preserved_gpt_disk_guid: Some("11111111-2222-4333-8444-555555555555".to_string()),
+        partitions_to_add: vec![
+            RebuildPartitionSpec {
+                starting_offset: MIB,
+                partition_length: 64 * MIB,
+                fs_hint: RebuildPartitionFsHint::Ntfs,
+                gpt_type_guid: Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string()),
+                gpt_unique_guid: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string()),
+                gpt_attributes: Some(0),
+                gpt_name: Some("Data".to_string()),
+                mbr_type: None,
+            },
+            RebuildPartitionSpec {
+                starting_offset: 65 * MIB,
+                partition_length: 32 * MIB,
+                fs_hint: RebuildPartitionFsHint::Fat32,
+                gpt_type_guid: None,
+                gpt_unique_guid: None,
+                gpt_attributes: None,
+                gpt_name: None,
+                mbr_type: Some(0x0C),
+            },
+        ],
+        backup_path: r"E:\bak\rebuild.rslim-diskbak".to_string(),
+    };
+    assert!(valid_op.is_disk_write());
+    assert!(valid_op.requires_cross_process_mutex());
+    assert!(valid_op.opens_physical_disk_writable());
+    assert!(valid_op.mutates_partition_table());
+    assert!(!valid_op.is_destructive_to_volume_data());
+    assert!(valid_op.requires_backup_path());
+    assert!(valid_op.is_rebuild_partition_table());
+    assert_eq!(
+        valid_op.embedded_backup_path(),
+        Some(r"E:\bak\rebuild.rslim-diskbak")
+    );
+
+    let sealed = DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-ok".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: valid_op.clone(),
+        backup_path: Some(r"E:\bak\rebuild.rslim-diskbak".to_string()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .expect("valid rebuild plan seals");
+    sealed.verify_integrity().expect("integrity ok");
+
+    // Wrong rollback scope must be rejected.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-bad-scope".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: valid_op.clone(),
+        backup_path: Some(r"E:\bak\rebuild.rslim-diskbak".to_string()),
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::SinglePartitionTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // Overlapping candidates must be rejected.
+    let overlap_op = DiskOpKind::RebuildPartitionTable {
+        target_style: PartitionStyle::Gpt,
+        preserve_existing_partitions: false,
+        preserved_gpt_disk_guid: None,
+        partitions_to_add: vec![
+            RebuildPartitionSpec {
+                starting_offset: MIB,
+                partition_length: 64 * MIB,
+                fs_hint: RebuildPartitionFsHint::Ntfs,
+                gpt_type_guid: None,
+                gpt_unique_guid: None,
+                gpt_attributes: None,
+                gpt_name: None,
+                mbr_type: None,
+            },
+            RebuildPartitionSpec {
+                starting_offset: 32 * MIB,
+                partition_length: 64 * MIB,
+                fs_hint: RebuildPartitionFsHint::Exfat,
+                gpt_type_guid: None,
+                gpt_unique_guid: None,
+                gpt_attributes: None,
+                gpt_name: None,
+                mbr_type: None,
+            },
+        ],
+        backup_path: r"E:\bak\rebuild.rslim-diskbak".to_string(),
+    };
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-overlap".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: overlap_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // LDM GUID must be rejected.
+    let ldm_op = DiskOpKind::RebuildPartitionTable {
+        target_style: PartitionStyle::Gpt,
+        preserve_existing_partitions: false,
+        preserved_gpt_disk_guid: None,
+        partitions_to_add: vec![RebuildPartitionSpec {
+            starting_offset: MIB,
+            partition_length: 64 * MIB,
+            fs_hint: RebuildPartitionFsHint::BackupGptPreserved,
+            gpt_type_guid: Some("5808c8aa-7e8f-42e0-85d2-e1e90434cfb3".to_string()),
+            gpt_unique_guid: None,
+            gpt_attributes: None,
+            gpt_name: None,
+            mbr_type: None,
+        }],
+        backup_path: r"E:\bak\rebuild.rslim-diskbak".to_string(),
+    };
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-ldm".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: ldm_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // BackupGptPreserved on MBR must be rejected.
+    let mbr_bak_op = DiskOpKind::RebuildPartitionTable {
+        target_style: PartitionStyle::Mbr,
+        preserve_existing_partitions: false,
+        preserved_gpt_disk_guid: None,
+        partitions_to_add: vec![RebuildPartitionSpec {
+            starting_offset: MIB,
+            partition_length: 64 * MIB,
+            fs_hint: RebuildPartitionFsHint::BackupGptPreserved,
+            gpt_type_guid: Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string()),
+            gpt_unique_guid: None,
+            gpt_attributes: None,
+            gpt_name: None,
+            mbr_type: None,
+        }],
+        backup_path: r"E:\bak\rebuild.rslim-diskbak".to_string(),
+    };
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-mbr-bak".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: mbr_bak_op,
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // preserve_existing_partitions == true with mismatched fingerprint style must fail.
+    assert!(DiskOpPlan::seal(DiskOpPlanDraft {
+        op_id: "rebuild-style-mismatch".to_string(),
+        target_disk_number: 7,
+        expected_fingerprint: raw_fp.clone(),
+        operation: DiskOpKind::RebuildPartitionTable {
+            target_style: PartitionStyle::Gpt,
+            preserve_existing_partitions: true,
+            preserved_gpt_disk_guid: None,
+            partitions_to_add: vec![RebuildPartitionSpec {
+                starting_offset: MIB,
+                partition_length: 64 * MIB,
+                fs_hint: RebuildPartitionFsHint::Ntfs,
+                gpt_type_guid: None,
+                gpt_unique_guid: None,
+                gpt_attributes: None,
+                gpt_name: None,
+                mbr_type: None,
+            }],
+            backup_path: r"E:\bak\rebuild.rslim-diskbak".to_string(),
+        },
+        backup_path: None,
+        expected_snapshot_sha256: None,
+        rollback_scope: RollbackScope::WholeDiskTableChange,
+        require_virtual_disk_only: true,
+    })
+    .is_err());
+
+    // GUID mixed-endian parser sanity + zero rejection.
+    assert!(parse_rfc4122_guid_mixed_endian("00000000-0000-0000-0000-000000000000").is_none());
+    assert!(parse_rfc4122_guid_mixed_endian("not-a-guid").is_none());
+    let parsed_guid =
+        parse_rfc4122_guid_mixed_endian("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7").unwrap();
+    assert_eq!(parsed_guid[0..4], [0xA2, 0xA0, 0xD0, 0xEB]);
+    assert_eq!(parsed_guid[8..10], [0x87, 0xC0]);
+
+    // Snapshot round-trip with expected_post_op_partitions & eligibility matrix.
+    let (encoded, _) = build_and_encode_snapshot(SnapshotBuildInput {
+        created_at_unix_ms: 1,
+        op_id: "rebuild-snap".to_string(),
+        target_disk_number: 7,
+        disk_length_bytes: 512 * MIB,
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        partition_style: PartitionStyle::Raw,
+        fingerprint: raw_fp,
+        is_virtual_disk: true,
+        partition_offsets: Vec::new(),
+        source_operation: Some(SnapshotSourceOp::RebuildPartitionTable),
+        partition_geometries: Vec::new(),
+        expected_post_op_partitions: Some(vec![
+            SnapshotPartitionRange {
+                starting_offset: MIB,
+                partition_length: 64 * MIB,
+            },
+            SnapshotPartitionRange {
+                starting_offset: 65 * MIB,
+                partition_length: 32 * MIB,
+            },
+        ]),
+        raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
+    })
+    .expect("build rebuild snapshot");
+    let decoded = decode_and_verify_snapshot(&encoded).expect("decode rebuild snapshot");
+    assert_eq!(
+        decoded.manifest.source_operation,
+        Some(SnapshotSourceOp::RebuildPartitionTable)
+    );
+    assert!(check_rebuild_snapshot_restore_eligibility(
+        &decoded.manifest,
+        false,
+        &[(65 * MIB, 32 * MIB), (MIB, 64 * MIB)],
+    )
+    .is_ok());
+    assert!(check_rebuild_snapshot_restore_eligibility(
+        &decoded.manifest,
+        true,
+        &[(MIB, 64 * MIB), (65 * MIB, 32 * MIB)],
+    )
+    .is_err());
+    assert!(check_rebuild_snapshot_restore_eligibility(
+        &decoded.manifest,
+        false,
+        &[(MIB, 80 * MIB), (65 * MIB, 32 * MIB)],
+    )
+    .is_err());
+    assert!(check_rebuild_snapshot_restore_eligibility(
+        &decoded.manifest,
+        false,
+        &[(MIB, 64 * MIB)],
+    )
+    .is_err());
+
+    // Backward compatibility: legacy SnapshotManifest JSON without expectedPostOpPartitions still parses.
+    let mut legacy_val = serde_json::to_value(&decoded.manifest).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("expectedPostOpPartitions");
+    let legacy_manifest: diskops_proto::SnapshotManifest =
+        serde_json::from_value(legacy_val).expect("legacy manifest parses");
+    assert!(legacy_manifest.expected_post_op_partitions.is_none());
+    assert!(check_rebuild_snapshot_restore_eligibility(
+        &legacy_manifest,
+        false,
+        &[(MIB, 64 * MIB), (65 * MIB, 32 * MIB)],
+    )
+    .is_err());
 }

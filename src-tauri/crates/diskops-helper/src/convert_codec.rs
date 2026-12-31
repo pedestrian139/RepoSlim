@@ -356,7 +356,7 @@ fn map_mbr_type_to_gpt_guid(mbr_type: u8) -> Result<[u8; 16], ConvertCodecError>
     }
 }
 
-fn encode_utf16le_name(name: &str) -> [u8; 72] {
+pub(crate) fn encode_utf16le_name(name: &str) -> [u8; 72] {
     let mut out = [0u8; 72];
     for (idx, code_unit) in name.encode_utf16().take(36).enumerate() {
         out[idx * 2..idx * 2 + 2].copy_from_slice(&code_unit.to_le_bytes());
@@ -564,7 +564,7 @@ pub fn read_mbr_and_ebr_chain<D: BlockDevice>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_gpt_header_sector(
+pub(crate) fn build_gpt_header_sector(
     sec: usize,
     my_lba: u64,
     alternate_lba: u64,
@@ -594,7 +594,7 @@ fn build_gpt_header_sector(
     hdr
 }
 
-fn build_protective_mbr_sector(sec: usize, total_lbas: u64) -> Vec<u8> {
+pub(crate) fn build_protective_mbr_sector(sec: usize, total_lbas: u64) -> Vec<u8> {
     let mut mbr = vec![0u8; sec];
     let protective_len = (total_lbas.saturating_sub(1)).min(MBR_MAX_U32_LBA) as u32;
     let base = 446;

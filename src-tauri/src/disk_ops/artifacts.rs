@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use diskops_proto::{
     check_delete_partition_snapshot_restore_eligibility,
+    check_rebuild_snapshot_restore_eligibility,
     check_snapshot_restore_against_live_partitions, decode_and_verify_shift_journal,
     decode_and_verify_snapshot, verify_journal_hardware_compat, verify_snapshot_hardware_compat,
     DiskFingerprint, LiveOnlinePartitionSpan, PartitionStyle, ShiftJournalPhase, SnapshotSourceOp,
@@ -413,7 +414,31 @@ where
                                 .fingerprint
                                 .as_ref()
                                 .is_some_and(|fp| m.fingerprint.verify_against(fp).is_ok());
-                            if m.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                            if m.source_operation == Some(SnapshotSourceOp::RebuildPartitionTable) {
+                                if live.is_system_disk {
+                                    (
+                                        ArtifactHardwareMatch::Matched,
+                                        Some("系统盘禁止撤销 RebuildPartitionTable 快照恢复".to_string()),
+                                        true,
+                                    )
+                                } else if !live.is_hybrid_or_corrupt
+                                    && !matches!(
+                                        live.partition_style,
+                                        PartitionStyle::Raw | PartitionStyle::Unknown
+                                    )
+                                {
+                                    match check_rebuild_snapshot_restore_eligibility(
+                                        m,
+                                        live.is_system_disk,
+                                        &live.live_all_partition_spans,
+                                    ) {
+                                        Ok(()) => (ArtifactHardwareMatch::Matched, None, false),
+                                        Err(msg) => (ArtifactHardwareMatch::Matched, Some(msg), true),
+                                    }
+                                } else {
+                                    (ArtifactHardwareMatch::Matched, None, false)
+                                }
+                            } else if m.source_operation == Some(SnapshotSourceOp::DeletePartition)
                                 && live.is_system_disk
                             {
                                 (
@@ -848,6 +873,7 @@ mod tests {
             partition_offsets: vec![1024 * 1024],
             source_operation: None,
             partition_geometries: Vec::new(),
+            expected_post_op_partitions: None,
             raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
         };
         let (bytes, snap) = build_and_encode_snapshot(input).expect("encode snapshot");
@@ -1044,6 +1070,7 @@ mod tests {
             partition_offsets: vec![1024 * 1024],
             source_operation: Some(diskops_proto::SnapshotSourceOp::OnlineGrow),
             partition_geometries: Vec::new(),
+            expected_post_op_partitions: None,
             raw_segments: vec![(SegmentKind::MbrLba0, 0, lba0)],
         })
         .expect("encode snapshot");
@@ -1102,6 +1129,7 @@ mod tests {
                 starting_offset: 1024 * 1024,
                 partition_length: 64 * 1024 * 1024,
             }],
+            expected_post_op_partitions: None,
             raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
         })
         .expect("encode snapshot");
@@ -1135,5 +1163,71 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("取证"));
+    }
+
+    #[test]
+    fn scanner_evaluates_rebuild_partition_table_undo_eligibility() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mib = 1024 * 1024u64;
+        let (bytes, _) = build_and_encode_snapshot(SnapshotBuildInput {
+            created_at_unix_ms: 1_700_000_000_000,
+            op_id: "rebuild-undo".to_string(),
+            target_disk_number: 5,
+            disk_length_bytes: 128 * mib,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            partition_style: PartitionStyle::Raw,
+            fingerprint: sample_fingerprint(Some("RB-SN-5")),
+            is_virtual_disk: true,
+            partition_offsets: Vec::new(),
+            source_operation: Some(SnapshotSourceOp::RebuildPartitionTable),
+            partition_geometries: Vec::new(),
+            expected_post_op_partitions: Some(vec![diskops_proto::SnapshotPartitionRange {
+                starting_offset: mib,
+                partition_length: 64 * mib,
+            }]),
+            raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
+        })
+        .expect("encode rebuild snap");
+        fs::write(tmp.path().join("rb_undo.rslim-diskbak"), bytes).expect("write");
+
+        let make_live = |sys: bool, spans: Vec<(u64, u64)>| LiveDiskMatchTarget {
+            physical_index: 5,
+            disk_length_bytes: 128 * mib,
+            logical_sector_size: 512,
+            partition_style: PartitionStyle::Gpt,
+            serial_number: Some("RB-SN-5".to_string()),
+            is_virtual_disk: true,
+            fingerprint: None,
+            is_hybrid_or_corrupt: false,
+            live_online_partitions: Vec::new(),
+            is_system_disk: sys,
+            live_all_partition_spans: spans,
+        };
+
+        // Exact post-op match -> can_execute = true.
+        let ok_scan = scan_recovery_artifacts_in_dir(tmp.path(), tmp.path(), None, |_| {
+            Some(make_live(false, vec![(mib, 64 * mib)]))
+        })
+        .expect("scan ok");
+        assert!(ok_scan.snapshots[0].can_execute);
+        assert_eq!(
+            ok_scan.snapshots[0].source_operation,
+            Some(SnapshotSourceOp::RebuildPartitionTable)
+        );
+
+        // Drifted live layout (grown partition) -> can_execute = false.
+        let drift_scan = scan_recovery_artifacts_in_dir(tmp.path(), tmp.path(), None, |_| {
+            Some(make_live(false, vec![(mib, 80 * mib)]))
+        })
+        .expect("scan drift");
+        assert!(!drift_scan.snapshots[0].can_execute);
+
+        // System disk -> can_execute = false.
+        let sys_scan = scan_recovery_artifacts_in_dir(tmp.path(), tmp.path(), None, |_| {
+            Some(make_live(true, vec![(mib, 64 * mib)]))
+        })
+        .expect("scan sys");
+        assert!(!sys_scan.snapshots[0].can_execute);
     }
 }

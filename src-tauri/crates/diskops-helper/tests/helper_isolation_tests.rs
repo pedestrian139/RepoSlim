@@ -986,6 +986,7 @@ fn rescue_rejects_hybrid_snapshot_and_reports_fve_diagnostics_on_unknown() {
         partition_offsets: vec![64 * 512],
         source_operation: None,
         partition_geometries: Vec::new(),
+        expected_post_op_partitions: None,
         raw_segments: vec![
             (SegmentKind::MbrLba0, 0, lba0),
             (SegmentKind::GptPrimaryHeader, 1, lba1),

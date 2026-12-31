@@ -670,6 +670,16 @@ pub fn run_preflight_phase1_identity_and_hard_blockers<D: BlockDevice>(
             diagnostics: None,
         });
     }
+    if live.is_system_or_boot_disk && plan.operation.is_rebuild_partition_table() {
+        return Err(GuardRejection {
+            stage: "topology",
+            error_code: "SYSTEM_OR_BOOT_DISK_REBUILD_BLOCKED",
+            message: "禁止对系统盘/引导盘/包含页文件、休眠或活动引导分区的磁盘执行无快照分区表重建写回"
+                .to_string(),
+            bitlocker_status: HelperBitLockerStatus::Unknown,
+            diagnostics: None,
+        });
+    }
 
     let system_disk_forbidden = plan.rollback_scope != RollbackScope::NoSnapshotRequired
         && !plan.operation.is_online_partition_resize()
@@ -949,6 +959,38 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                         rescue_whitelist_reason =
                             Some("delete_partition_free_gap_verified_restore".to_string());
                     }
+                } else if ctx.snapshot.manifest.source_operation
+                    == Some(SnapshotSourceOp::RebuildPartitionTable)
+                {
+                    let live_all_spans: Vec<(u64, u64)> = live
+                        .partitions
+                        .iter()
+                        .filter(|p| {
+                            !p.is_mbr_extended_container
+                                && !p.is_mbr_ebr_link
+                                && p.starting_offset > 0
+                                && p.partition_length > 0
+                        })
+                        .map(|p| (p.starting_offset, p.partition_length))
+                        .collect();
+                    if let Err(msg) = diskops_proto::check_rebuild_snapshot_restore_eligibility(
+                        &ctx.snapshot.manifest,
+                        live.is_system_or_boot_disk,
+                        &live_all_spans,
+                    ) {
+                        return Err(GuardRejection {
+                            stage: "restore",
+                            error_code: "SNAPSHOT_RESTORE_REBUILD_DRIFT_BLOCKED",
+                            message: msg,
+                            bitlocker_status: HelperBitLockerStatus::Unknown,
+                            diagnostics: None,
+                        });
+                    }
+                    if !live_matches_snapshot {
+                        rescue_whitelist_used = true;
+                        rescue_whitelist_reason =
+                            Some("rebuild_partition_table_verified_undo".to_string());
+                    }
                 } else {
                     let live_online_partitions =
                         collect_live_online_partition_spans(device, &live);
@@ -987,6 +1029,14 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
     if let Some(ref topo) = snapshot_topo {
         for &off in &topo.partition_offsets {
             check_offsets.insert(off);
+        }
+    }
+    if let DiskOpKind::RebuildPartitionTable {
+        partitions_to_add, ..
+    } = &plan.operation
+    {
+        for spec in partitions_to_add {
+            check_offsets.insert(spec.starting_offset);
         }
     }
 
@@ -1244,6 +1294,23 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
         layer2_unknown = false;
         warnings.push(format!(
             "目标盘当前枚举到 0 个已挂载卷（分区表损坏救盘态），已改用第一层实盘首扇区 BitLocker/To-Go 双特征核验（共核查 {} 个原始分区偏移）",
+            layer1_checked_offsets.len()
+        ));
+    } else if plan.operation.is_rebuild_partition_table()
+        && live.volumes.is_empty()
+        && !live.wmi_available
+        && hybrid_kind == HybridMbrKind::None
+        && matches!(
+            live.fingerprint.partition_style,
+            PartitionStyle::Raw | PartitionStyle::Unknown
+        )
+    {
+        // RAW disk rebuild with 0 mounted volumes when WMI is unavailable: rely on Layer 1
+        // raw boot-sector BitLocker/To-Go scan over every candidate starting_offset.
+        zero_volume_layer1_fallback_used = true;
+        layer2_unknown = false;
+        warnings.push(format!(
+            "目标 RAW 盘当前枚举到 0 个已挂载卷且 WMI 不可用，已改用第一层候选首扇区 BitLocker/To-Go 双特征核验（共核查 {} 个偏移）",
             layer1_checked_offsets.len()
         ));
     } else if !live.wmi_available
@@ -2724,4 +2791,125 @@ pub fn run_preflight_guards_stage3c1<D: BlockDevice>(
     }
 
     Ok(preflight)
+}
+
+/// Scans the trailing 1 MiB of `device` on 512-byte boundaries for an LDM `PRIVHEAD` signature.
+pub fn detect_ldm_privhead_in_tail<D: BlockDevice>(device: &mut D) -> Result<bool, String> {
+    const TAIL_SCAN_BYTES: u64 = 1_048_576;
+    const LDM_PRIVHEAD_SIG: &[u8; 8] = b"PRIVHEAD";
+    let disk_len = device.disk_length_bytes();
+    let sec_u64 = u64::from(device.logical_sector_size());
+    if sec_u64 == 0 || !sec_u64.is_power_of_two() || disk_len < 512 {
+        return Ok(false);
+    }
+    let scan_len = disk_len.min(TAIL_SCAN_BYTES);
+    let raw_start = disk_len - scan_len;
+    let aligned_start = raw_start - (raw_start % sec_u64);
+    let read_len = disk_len.saturating_sub(aligned_start);
+    let aligned_len = read_len - (read_len % sec_u64);
+    let Ok(read_usize) = usize::try_from(aligned_len) else {
+        return Ok(false);
+    };
+    if read_usize < 512 {
+        return Ok(false);
+    }
+    let mut buf = vec![0u8; read_usize];
+    device.read_exact_at(aligned_start, &mut buf)?;
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        if &buf[off..off + 8] == LDM_PRIVHEAD_SIG {
+            return Ok(true);
+        }
+        off += 512;
+    }
+    Ok(false)
+}
+
+/// Strict Batch 3B preflight guard pipeline for `RebuildPartitionTable`:
+/// - Phase 1 identity/hard-blockers (5-tuple anti-TOCTOU, non-system, non-LDM/Storage Spaces/RO/offline).
+/// - Explicit blocks for active MBR boot partitions, ESP/WinRE partitions, and multi-extent volumes.
+/// - Tail 1 MiB LDM `PRIVHEAD` raw-sector scan (Fail-Closed on read error or hit).
+/// - Phase 2 Hybrid MBR block + dual-layer BitLocker check (with all candidate offsets injected into Layer 1).
+pub fn run_preflight_guards_rebuild<D: BlockDevice>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+) -> Result<PreflightOutcome, GuardRejection> {
+    if !plan.operation.is_rebuild_partition_table() {
+        return Err(reject_stage3b(
+            "dispatch",
+            "INVALID_OPERATION",
+            "非 Batch 3B RebuildPartitionTable 操作调用了 run_preflight_guards_rebuild",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    }
+
+    let live = run_preflight_phase1_identity_and_hard_blockers(plan, device)?;
+
+    if live.is_system_or_boot_disk || live.volumes.iter().any(|v| v.is_system_volume) {
+        return Err(reject_stage3b(
+            "topology",
+            "SYSTEM_OR_BOOT_DISK_REBUILD_BLOCKED",
+            "禁止对系统盘/引导盘或包含系统卷的磁盘执行无快照分区表重建写回",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    }
+    if live.partitions.iter().any(|p| p.is_mbr_boot_active) {
+        return Err(reject_stage3b(
+            "topology",
+            "SYSTEM_OR_BOOT_DISK_REBUILD_BLOCKED",
+            "检测到目标磁盘存在活动引导分区（BootIndicator=0x80），禁止执行分区表重建写回",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    }
+    if live.partitions.iter().any(|p| {
+        let is_esp_or_winre_gpt = p.gpt_type_guid.as_deref().is_some_and(|g| {
+            let low = g.trim().to_ascii_lowercase();
+            matches!(low.as_str(), GPT_ESP_GUID_LOWER | GPT_WINRE_GUID_LOWER)
+        });
+        is_esp_or_winre_gpt || p.mbr_type == Some(0x27)
+    }) {
+        return Err(reject_stage3b(
+            "topology",
+            "SYSTEM_OR_BOOT_DISK_REBUILD_BLOCKED",
+            "检测到目标磁盘存在 ESP / WinRE 恢复分区，禁止执行分区表重建写回",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    }
+    if live.volumes.iter().any(|v| v.extent_count != 1) {
+        return Err(reject_stage3b(
+            "topology",
+            "MULTI_EXTENT_VOLUME_BLOCKED",
+            "目标磁盘存在跨盘/跨区卷（extent_count > 1），禁止执行分区表重建写回",
+            HelperBitLockerStatus::Unknown,
+            None,
+        ));
+    }
+
+    match detect_ldm_privhead_in_tail(device) {
+        Ok(true) => {
+            return Err(reject_stage3b(
+                "topology",
+                "LDM_DYNAMIC_DISK_BLOCKED",
+                "盘尾 1 MiB 检测到 LDM PRIVHEAD 动态磁盘签名，禁止执行分区表重建写回",
+                HelperBitLockerStatus::Unknown,
+                None,
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Err(reject_stage3b(
+                "topology",
+                "LDM_PROBE_FAILED",
+                format!("盘尾 1 MiB LDM PRIVHEAD 探查失败（Fail-Closed）：{e}"),
+                HelperBitLockerStatus::Unknown,
+                None,
+            ));
+        }
+    }
+
+    run_preflight_phase2_topology_and_bitlocker(plan, device, live, None)
 }
