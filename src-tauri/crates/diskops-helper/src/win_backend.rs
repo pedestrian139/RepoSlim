@@ -84,21 +84,25 @@ use windows_sys::Win32::System::Threading::{
 use diskops_proto::{
     crc32_ieee, is_valid_diskops_pipe_name, is_valid_session_nonce, normalize_disk_serial,
     run_helper_streaming, sanitize_sector_size, BitLockerVolumeDiag, DiskFingerprint, DiskOpPlan,
-    DiskOpReceipt, HelperBitLockerStatus, PartitionStyle, ProgressReporter, RollbackPathContext,
-    IPC_HANDSHAKE_TIMEOUT_MS, PLAN_VERSION,
+    DiskOpReceipt, HelperBitLockerStatus, PartitionLocator, PartitionStyle, ProgressReporter,
+    RollbackPathContext, TargetFileSystem, IPC_HANDSHAKE_TIMEOUT_MS, PLAN_VERSION,
 };
 
 use crate::block_device::{
     bitlocker_probe_label, classify_wmi_volume_record, normalize_volume_device_id,
-    BitLockerProbeStatus, BlockDevice, ChunkCopyError, LiveDiskInspection, LivePartitionInfo,
-    LiveVolumeInfo, LockedVolumesToken, ReusableAlignedBuf, RollbackPathResolver, VolumeLocker,
-    WmiEncryptableVolumeRecord,
+    BitLockerProbeStatus, BlockDevice, BlockWriteError, ChunkCopyError, LiveDiskInspection,
+    LivePartitionInfo, LiveVolumeInfo, LockedVolumesToken, ReusableAlignedBuf,
+    RollbackPathResolver, VolumeLocker, WmiEncryptableVolumeRecord,
 };
 use crate::crud_codec::{
-    compute_gpt_hidden_attributes, is_protected_partition_entry,
-    parse_protected_volume_registry_refs, GPT_ESP_GUID_LOWER,
+    compute_gpt_hidden_attributes, encode_create_partition_in_drive_layout_ex,
+    encode_delete_partition_in_drive_layout_ex, is_protected_partition_entry,
+    parse_protected_volume_registry_refs, PlannedNewPartitionSlot, GPT_ESP_GUID_LOWER,
 };
-use crate::crud_ops::VolumePropertyBackend;
+use crate::crud_ops::{
+    scan_dir_for_incomplete_shift_journal, PartitionCrudBackend, VolumeFormatBackend,
+    VolumePropertyBackend, WmiFormatError,
+};
 use crate::resize_ops::{
     parse_lookup_stream_output, BackendIoError, BitmapWindow, FileClusterExtent,
     NtfsVolumeGeometry, OnlineVolumeHandle, StreamClusterMatch, VolumeResizeBackend,
@@ -108,7 +112,9 @@ use crate::shift_ops::{
     decode_reagentc_output_bytes, parse_reagentc_info_bytes, PartitionShiftBackend,
     PartitionTableUpdateOutcome, WinReController, WinReQueryStatus,
 };
-use crate::snapshot_ops::{execute_plan_streaming_with_crud, path_contains_symlink_or_reparse};
+use crate::snapshot_ops::{
+    execute_plan_streaming_with_heavy_crud, path_contains_symlink_or_reparse,
+};
 
 const DISK_ATTR_OFFLINE_BIT: u64 = 0x0000_0000_0000_0001;
 const DISK_ATTR_READ_ONLY_BIT: u64 = 0x0000_0000_0000_0002;
@@ -1828,6 +1834,79 @@ impl BlockDevice for WinBlockDevice {
         Ok(())
     }
 
+    fn write_exact_at_checked(
+        &mut self,
+        byte_offset: u64,
+        data: &[u8],
+    ) -> Result<(), BlockWriteError> {
+        if !self.writable {
+            return Err(BlockWriteError::Other(
+                "当前物理盘句柄为只读模式，禁止写入".to_string(),
+            ));
+        }
+        let sec = u64::from(self.logical_sector_size);
+        if !byte_offset.is_multiple_of(sec) || !(data.len() as u64).is_multiple_of(sec) {
+            return Err(BlockWriteError::Other(
+                "物理盘写入未按逻辑扇区对齐".to_string(),
+            ));
+        }
+        let end = byte_offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| BlockWriteError::Other("物理盘写偏移溢出".to_string()))?;
+        if end > self.disk_length_bytes {
+            return Err(BlockWriteError::Other(
+                "物理盘写入越出磁盘容量边界".to_string(),
+            ));
+        }
+        let off_i64 = i64::try_from(byte_offset)
+            .map_err(|_| BlockWriteError::Other("写偏移超出 i64 范围".to_string()))?;
+        let mut new_pos = 0i64;
+        // SAFETY: handle is valid; new_pos is writable i64.
+        if unsafe { SetFilePointerEx(self.handle.raw(), off_i64, &mut new_pos, FILE_BEGIN) } == 0 {
+            // SAFETY: immediate call strictly after failure.
+            let code = unsafe { GetLastError() };
+            return Err(BlockWriteError::Other(format!(
+                "SetFilePointerEx(写) 失败（Win32 错误码 {code}）"
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let aligned = self
+            .io_buf
+            .acquire(data.len(), self.logical_sector_size as usize)
+            .map_err(BlockWriteError::Other)?;
+        aligned.copy_from_slice(data);
+        let mut bytes_written = 0u32;
+        // SAFETY: aligned buffer is sector-aligned and matches data.len().
+        let ok = unsafe {
+            WriteFile(
+                self.handle.raw(),
+                aligned.as_ptr(),
+                data.len() as u32,
+                &mut bytes_written,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate call strictly after WriteFile returned 0 (failure).
+            let code = unsafe { GetLastError() };
+            let msg = format!("WriteFile 失败（Win32 错误码 {code}）");
+            if code == ERROR_ACCESS_DENIED {
+                return Err(BlockWriteError::AccessDenied(msg));
+            }
+            return Err(BlockWriteError::Other(msg));
+        }
+        if (bytes_written as usize) != data.len() {
+            return Err(BlockWriteError::Other(format!(
+                "WriteFile 短写（期望 {}B，实际 {}B）",
+                data.len(),
+                bytes_written
+            )));
+        }
+        Ok(())
+    }
+
     fn copy_chunk_exact(
         &mut self,
         src_offset: u64,
@@ -2231,7 +2310,7 @@ impl VolumeLocker for WinVolumeLocker {
 
             let mut lock_ok = false;
             let mut last_err = 0u32;
-            for attempt in 0..3u32 {
+            for attempt in 0..6u32 {
                 let mut returned = 0u32;
                 // SAFETY: FSCTL_LOCK_VOLUME takes no buffers.
                 let ok = unsafe {
@@ -2255,9 +2334,9 @@ impl VolumeLocker for WinVolumeLocker {
                 if matches!(
                     last_err,
                     ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
-                ) && attempt < 2
+                ) && attempt < 5
                 {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(150));
                     continue;
                 }
                 break;
@@ -3909,6 +3988,518 @@ impl VolumePropertyBackend for WinVolumePropertyBackend {
     }
 }
 
+struct WinVolumeFormatBackend;
+
+impl WinVolumeFormatBackend {
+    fn storage_wmi_fs_name(fs: TargetFileSystem) -> &'static str {
+        match fs {
+            TargetFileSystem::Ntfs => "NTFS",
+            TargetFileSystem::ExFat => "exFAT",
+            TargetFileSystem::Fat32 => "FAT32",
+        }
+    }
+
+    fn format_com_exe_path() -> Result<String, String> {
+        let mut buf = [0u16; 260];
+        // SAFETY: buffer size passed in u16 elements; inspect return length FIRST.
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return Err("无法解析系统 Windows 目录以定位 System32\\format.com".to_string());
+        }
+        let win_dir = String::from_utf16_lossy(&buf[..len as usize]);
+        let win_dir = win_dir.trim_end_matches('\\');
+        Ok(format!(r"{win_dir}\System32\format.com"))
+    }
+}
+
+impl VolumeFormatBackend for WinVolumeFormatBackend {
+    fn format_volume_wmi(
+        &mut self,
+        volume_guid_path: &str,
+        filesystem: TargetFileSystem,
+        label: &str,
+        allocation_unit_size: Option<u32>,
+    ) -> Result<(), WmiFormatError> {
+        const WMI_STORAGE_NS: &str = r"ROOT\Microsoft\Windows\Storage";
+        let _com = ComApartmentGuard::init_mta()
+            .map_err(|(_, msg)| WmiFormatError::ServiceUnavailable(msg))?;
+        // SAFETY: standard COM security setup; RPC_E_TOO_LATE means already configured.
+        if let Err(err) = unsafe {
+            CoInitializeSecurity(
+                None,
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        } {
+            if err.code() != RPC_E_TOO_LATE {
+                return Err(WmiFormatError::ServiceUnavailable(format!(
+                    "CoInitializeSecurity 失败（HRESULT {}）",
+                    fmt_hresult(err.code().0)
+                )));
+            }
+        }
+
+        // SAFETY: standard in-proc WbemLocator COM instantiation.
+        let locator: IWbemLocator = unsafe {
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| {
+            WmiFormatError::ServiceUnavailable(format!(
+                "CoCreateInstance(WbemLocator) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+
+        let ns_bstr = BSTR::from(WMI_STORAGE_NS);
+        let empty = BSTR::new();
+        // SAFETY: valid BSTR namespace and locator interface.
+        let services = unsafe {
+            locator.ConnectServer(&ns_bstr, &empty, &empty, &empty, 0, &empty, None)
+        }
+        .map_err(|e| {
+            WmiFormatError::ServiceUnavailable(format!(
+                "WMI ConnectServer({WMI_STORAGE_NS}) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+
+        // SAFETY: enforce PKT_PRIVACY on IWbemServices proxy.
+        unsafe {
+            CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                PCWSTR::null(),
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            )
+        }
+        .map_err(|e| {
+            WmiFormatError::ServiceUnavailable(format!(
+                "CoSetProxyBlanket(Storage IWbemServices) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+
+        let target_norm = normalize_volume_device_id(volume_guid_path);
+        let wql = BSTR::from("WQL");
+        let query = BSTR::from("SELECT __PATH, UniqueId FROM MSFT_Volume");
+        let mut matched_path: Option<String> = None;
+
+        for attempt in 0..4usize {
+            // SAFETY: valid IWbemServices proxy secured with PKT_PRIVACY.
+            let enumerator = unsafe {
+                services.ExecQuery(
+                    &wql,
+                    &query,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    None,
+                )
+            }
+            .map_err(|e| {
+                WmiFormatError::ServiceUnavailable(format!(
+                    "WMI ExecQuery(MSFT_Volume) 失败（HRESULT {}）",
+                    fmt_hresult(e.code().0)
+                ))
+            })?;
+
+            // SAFETY: enforce PKT_PRIVACY on enumerator proxy as well.
+            unsafe {
+                CoSetProxyBlanket(
+                    &enumerator,
+                    RPC_C_AUTHN_WINNT,
+                    RPC_C_AUTHZ_NONE,
+                    PCWSTR::null(),
+                    RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    None,
+                    EOAC_NONE,
+                )
+            }
+            .map_err(|e| {
+                WmiFormatError::ServiceUnavailable(format!(
+                    "CoSetProxyBlanket(Storage enumerator) 失败（HRESULT {}）",
+                    fmt_hresult(e.code().0)
+                ))
+            })?;
+
+            loop {
+                let mut objs: [Option<IWbemClassObject>; 1] = [None];
+                let mut returned = 0u32;
+                // SAFETY: valid enumerator and single-element output buffer.
+                let hr = unsafe { enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned) };
+                if hr.0 == WBEM_S_FALSE.0 || returned == 0 {
+                    break;
+                }
+                if hr.0 != WBEM_S_NO_ERROR.0 {
+                    return Err(WmiFormatError::ServiceUnavailable(format!(
+                        "IEnumWbemClassObject::Next(MSFT_Volume) 失败（HRESULT {}）",
+                        fmt_hresult(hr.0)
+                    )));
+                }
+                let Some(obj) = objs[0].take() else {
+                    break;
+                };
+                if let Ok(Some(uid)) = read_wmi_string(&obj, w!("UniqueId"), "UniqueId") {
+                    if normalize_volume_device_id(&uid) == target_norm {
+                        if let Ok(Some(path)) = read_wmi_string(&obj, w!("__PATH"), "__PATH") {
+                            matched_path = Some(path);
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_path.is_some() {
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        let Some(instance_path) = matched_path else {
+            return Err(WmiFormatError::ServiceUnavailable(format!(
+                "Storage WMI MSFT_Volume 未找到匹配的卷 UniqueId={volume_guid_path}"
+            )));
+        };
+
+        let class_name = BSTR::from("MSFT_Volume");
+        let mut class_obj: Option<IWbemClassObject> = None;
+        // SAFETY: valid IWbemServices proxy.
+        unsafe {
+            services.GetObject(
+                &class_name,
+                Default::default(),
+                None,
+                Some(&mut class_obj),
+                None,
+            )
+        }
+        .map_err(|e| {
+            WmiFormatError::ServiceUnavailable(format!(
+                "GetObject(MSFT_Volume) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+        let Some(class_obj) = class_obj else {
+            return Err(WmiFormatError::ServiceUnavailable(
+                "GetObject(MSFT_Volume) 返回空对象".to_string(),
+            ));
+        };
+
+        let mut in_sig: Option<IWbemClassObject> = None;
+        // SAFETY: valid MSFT_Volume class object; `ppOutSignature` unused (null).
+        unsafe { class_obj.GetMethod(w!("Format"), 0, &mut in_sig, ptr::null_mut()) }.map_err(
+            |e| {
+                WmiFormatError::ServiceUnavailable(format!(
+                    "GetMethod(MSFT_Volume::Format) 失败（HRESULT {}）",
+                    fmt_hresult(e.code().0)
+                ))
+            },
+        )?;
+        let Some(in_sig) = in_sig else {
+            return Err(WmiFormatError::ServiceUnavailable(
+                "GetMethod(MSFT_Volume::Format) 未返回输入参数签名".to_string(),
+            ));
+        };
+
+        // SAFETY: spawns a writable method-input instance.
+        let in_params = unsafe { in_sig.SpawnInstance(0) }.map_err(|e| {
+            WmiFormatError::ServiceUnavailable(format!(
+                "SpawnInstance(Format params) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+
+        let v_fs = VARIANT::from(BSTR::from(Self::storage_wmi_fs_name(filesystem)));
+        let v_label = VARIANT::from(BSTR::from(label));
+        let v_full = VARIANT::from(false);
+        let v_force = VARIANT::from(false);
+        // SAFETY: valid IWbemClassObject and initialized VARIANTs.
+        unsafe {
+            in_params.Put(w!("FileSystem"), 0, &v_fs, 0)
+                .map_err(|e| WmiFormatError::FormatFailed(format!("Put(FileSystem) 失败: {}", fmt_hresult(e.code().0))))?;
+            in_params.Put(w!("FileSystemLabel"), 0, &v_label, 0)
+                .map_err(|e| WmiFormatError::FormatFailed(format!("Put(FileSystemLabel) 失败: {}", fmt_hresult(e.code().0))))?;
+            if let Some(aus) = allocation_unit_size {
+                let v_aus = VARIANT::from(aus);
+                in_params.Put(w!("AllocationUnitSize"), 0, &v_aus, 0)
+                    .map_err(|e| WmiFormatError::FormatFailed(format!("Put(AllocationUnitSize) 失败: {}", fmt_hresult(e.code().0))))?;
+            }
+            in_params.Put(w!("Full"), 0, &v_full, 0)
+                .map_err(|e| WmiFormatError::FormatFailed(format!("Put(Full) 失败: {}", fmt_hresult(e.code().0))))?;
+            in_params.Put(w!("Force"), 0, &v_force, 0)
+                .map_err(|e| WmiFormatError::FormatFailed(format!("Put(Force) 失败: {}", fmt_hresult(e.code().0))))?;
+        }
+
+        let inst_bstr = BSTR::from(instance_path);
+        let method_bstr = BSTR::from("Format");
+        let mut out_params: Option<IWbemClassObject> = None;
+        // SAFETY: valid IWbemServices proxy secured with PKT_PRIVACY.
+        unsafe {
+            services.ExecMethod(
+                &inst_bstr,
+                &method_bstr,
+                Default::default(),
+                None,
+                &in_params,
+                Some(&mut out_params),
+                None,
+            )
+        }
+        .map_err(|e| {
+            WmiFormatError::FormatFailed(format!(
+                "ExecMethod(MSFT_Volume::Format) 失败（HRESULT {}）",
+                fmt_hresult(e.code().0)
+            ))
+        })?;
+
+        let Some(out_obj) = out_params else {
+            return Err(WmiFormatError::FormatFailed(
+                "MSFT_Volume::Format 未返回输出对象".to_string(),
+            ));
+        };
+        let rv = read_wmi_u32(&out_obj, w!("ReturnValue"), "ReturnValue")
+            .map_err(WmiFormatError::FormatFailed)?;
+        match rv {
+            Some(0) => Ok(()),
+            other => Err(WmiFormatError::FormatFailed(format!(
+                "MSFT_Volume::Format 返回非零状态码 ReturnValue={other:?}"
+            ))),
+        }
+    }
+
+    fn format_volume_cli_empty_label(
+        &mut self,
+        volume_guid_path: &str,
+        filesystem: TargetFileSystem,
+        allocation_unit_size: Option<u32>,
+    ) -> Result<(), BackendIoError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let exe = Self::format_com_exe_path().map_err(|m| BackendIoError::new(None, m))?;
+        let vol_no_slash = volume_guid_path.trim().trim_end_matches('\\');
+        let fs_arg = format!("/FS:{}", Self::storage_wmi_fs_name(filesystem));
+        let mut cmd = Command::new(&exe);
+        cmd.arg(vol_no_slash)
+            .arg(&fs_arg)
+            .arg("/Q")
+            .arg("/Y")
+            .arg("/V:");
+        if let Some(aus) = allocation_unit_size {
+            cmd.arg(format!("/A:{aus}"));
+        }
+        // Step A0 invariant: empty label `/V:`, hidden window, null stdin/stdout/stderr,
+        // exit code `0` ONLY (zero stdout text parsing).
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| BackendIoError::new(None, format!("调用 {exe} 失败：{e}")))?;
+        if status.code() == Some(0) {
+            Ok(())
+        } else {
+            Err(BackendIoError::new(
+                status.code().and_then(|c| u32::try_from(c).ok()),
+                format!("format.com /V: 返回非零退出码 {:?}", status.code()),
+            ))
+        }
+    }
+}
+
+struct WinPartitionCrudBackend {
+    disk_handle: OwnedHandle,
+}
+
+impl PartitionCrudBackend for WinPartitionCrudBackend {
+    fn create_partition_in_table(
+        &mut self,
+        planned: &PlannedNewPartitionSlot,
+        logical_sector_size: u32,
+    ) -> Result<(), BackendIoError> {
+        let raw = query_raw_drive_layout(self.disk_handle.raw())
+            .map_err(|m| BackendIoError::new(None, m))?;
+        let updated = encode_create_partition_in_drive_layout_ex(&raw, planned, logical_sector_size)
+            .map_err(|e| BackendIoError::new(None, e.to_string()))?;
+        let mut returned = 0u32;
+        // SAFETY: updated buffer preserves untouched slots verbatim with RewritePartition = 0.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.disk_handle.raw(),
+                IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+                updated.as_ptr().cast::<c_void>(),
+                updated.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            // SAFETY: immediate call strictly after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                "IOCTL_DISK_SET_DRIVE_LAYOUT_EX(新建分区) 失败",
+            ))
+        }
+    }
+
+    fn delete_partition_in_table(
+        &mut self,
+        target: &PartitionLocator,
+    ) -> Result<(), BackendIoError> {
+        let raw = query_raw_drive_layout(self.disk_handle.raw())
+            .map_err(|m| BackendIoError::new(None, m))?;
+        let updated = encode_delete_partition_in_drive_layout_ex(&raw, target)
+            .map_err(|e| BackendIoError::new(None, e.to_string()))?;
+        let mut returned = 0u32;
+        // SAFETY: updated buffer removes/clears ONLY the target slot.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.disk_handle.raw(),
+                IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+                updated.as_ptr().cast::<c_void>(),
+                updated.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            // SAFETY: immediate call strictly after failure.
+            let code = unsafe { GetLastError() };
+            Err(BackendIoError::new(
+                Some(code),
+                "IOCTL_DISK_SET_DRIVE_LAYOUT_EX(删除分区) 失败",
+            ))
+        }
+    }
+
+    fn query_self_protected_offsets(&mut self, disk_number: u32) -> Result<Vec<u64>, String> {
+        let mut paths = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            paths.push(exe);
+        }
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(val) = std::env::var_os(key) {
+                paths.push(std::path::PathBuf::from(val));
+            }
+        }
+        let mut offsets = BTreeSet::new();
+        for p in paths {
+            let Some(existing) = p.ancestors().find(|a| a.exists()) else {
+                continue;
+            };
+            let wide: Vec<u16> = existing
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut mount_buf = [0u16; 1024];
+            // SAFETY: wide is NUL-terminated; check return BOOL FIRST.
+            let got = unsafe {
+                GetVolumePathNameW(wide.as_ptr(), mount_buf.as_mut_ptr(), mount_buf.len() as u32)
+            };
+            if got == 0 {
+                continue;
+            }
+            if let Some(mut root) = wide_buf_to_opt_string(&mount_buf) {
+                if !root.ends_with('\\') {
+                    root.push('\\');
+                }
+                for (d, start_off) in resolve_volume_extents_for_mount_root(&root) {
+                    if d == disk_number {
+                        offsets.insert(start_off);
+                    }
+                }
+            }
+        }
+        Ok(offsets.into_iter().collect())
+    }
+
+    fn check_incomplete_shift_journal(
+        &mut self,
+        disk_number: u32,
+        fingerprint: &DiskFingerprint,
+        backup_dir: Option<&Path>,
+    ) -> Result<Option<String>, String> {
+        let mut dirs = Vec::new();
+        if let Some(d) = backup_dir {
+            dirs.push(d.to_path_buf());
+        }
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                dirs.push(
+                    std::path::PathBuf::from(base)
+                        .join("com.reposlim.app")
+                        .join("diskops-recovery"),
+                );
+            }
+        }
+        for dir in dirs {
+            if let Some(hit) = scan_dir_for_incomplete_shift_journal(&dir, disk_number, fingerprint)? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait_for_created_partition_volume(
+        &mut self,
+        disk_number: u32,
+        starting_offset: u64,
+        partition_length: u64,
+    ) -> Result<Option<LiveVolumeInfo>, BackendIoError> {
+        const MAX_ATTEMPTS: usize = 24;
+        const NUDGE_ATTEMPT: usize = 6;
+        for attempt in 0..MAX_ATTEMPTS {
+            if let Ok((vols, _)) = enumerate_disk_volumes_basic(disk_number) {
+                if let Some(found) = vols.into_iter().find(|v| {
+                    v.starting_offset == starting_offset && v.extent_length == partition_length
+                }) {
+                    return Ok(Some(found));
+                }
+            }
+            if attempt == NUDGE_ATTEMPT {
+                let mut r2 = 0u32;
+                // SAFETY: best-effort IOCTL_DISK_UPDATE_PROPERTIES nudge.
+                unsafe {
+                    let _ = DeviceIoControl(
+                        self.disk_handle.raw(),
+                        IOCTL_DISK_UPDATE_PROPERTIES,
+                        ptr::null(),
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        &mut r2,
+                        ptr::null_mut(),
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        Ok(None)
+    }
+}
+
 struct WinReCliController;
 
 impl WinReCliController {
@@ -4236,6 +4827,31 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
             };
         }
     };
+    let dup_crud = match device.duplicate_handle() {
+        Ok(h) => h,
+        Err(e) => {
+            return DiskOpReceipt {
+                plan_version: PLAN_VERSION,
+                op_id: plan.op_id.clone(),
+                plan_sha256: plan.plan_sha256.clone(),
+                ok: false,
+                stage: "open_disk".to_string(),
+                error_code: Some("OPEN_PHYSICAL_DRIVE_FAILED".to_string()),
+                message: e,
+                warnings: Vec::new(),
+                bitlocker_status: HelperBitLockerStatus::Unknown,
+                snapshot_sha256: None,
+                snapshot_matches_live_layout: None,
+                restored_segment_count: None,
+                verified_virtual_disk: None,
+                diagnostics: None,
+                resize_result: None,
+                shift_result: None,
+                convert_result: None,
+                crud_result: None,
+            };
+        }
+    };
     let mut resize_backend = WinVolumeResizeBackend {
         disk_handle: dup_resize,
     };
@@ -4245,10 +4861,14 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
     let mut prop_backend = WinVolumePropertyBackend {
         disk_handle: dup_prop,
     };
+    let mut format_backend = WinVolumeFormatBackend;
+    let mut crud_backend = WinPartitionCrudBackend {
+        disk_handle: dup_crud,
+    };
     let mut winre_ctrl = WinReCliController;
     let mut locker = WinVolumeLocker;
     let resolver = WinRollbackPathResolver;
-    let mut receipt = execute_plan_streaming_with_crud(
+    let mut receipt = execute_plan_streaming_with_heavy_crud(
         plan,
         &mut device,
         &mut locker,
@@ -4257,6 +4877,8 @@ fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskO
         &mut shift_backend,
         &mut winre_ctrl,
         &mut prop_backend,
+        &mut format_backend,
+        &mut crud_backend,
         progress,
     );
     if disk_mutex

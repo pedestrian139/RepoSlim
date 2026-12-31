@@ -8,7 +8,11 @@ use super::backup_gpt::{
     detect_ldm_privhead_in_tail, probe_backup_gpt_and_ldm, GPT_BASIC_DATA_GUID,
     GPT_LDM_DATA_GUID, GPT_STORAGE_SPACES_GUID,
 };
-use super::live_browser::{apply_indx_usa_fixup, browse_candidate_directory};
+use super::live_browser::{
+    apply_indx_usa_fixup, browse_candidate_directory, stream_candidate_file_to_writer,
+    LiveFileReadTarget,
+};
+use crate::recovery::ntfs::scanner::ExtractError;
 use super::scanner::{compute_exfat_boot_checksum, compute_unallocated_gaps, search_lost_partitions, ONE_MIB};
 use super::types::{
     ByteRange, CandidateConfidence, CandidateFsKind, DiskSearchGeometry, SearchMode,
@@ -1365,4 +1369,407 @@ fn t12_exfat_and_fat32_live_browser_labels_and_active_entries() {
     assert_eq!(fat_listing.entries.len(), 1);
     assert_eq!(fat_listing.entries[0].name, "photo.jpg");
     assert_eq!(fat_listing.entries[0].size, 8192);
+}
+
+#[test]
+fn t13_ntfs_live_file_stream_resident_nonresident_and_backup_boot_fallback() {
+    let disk_size = 8 * ONE_MIB as usize;
+    let mut disk = vec![0u8; disk_size];
+    let part_len = 4 * ONE_MIB;
+    let total_sectors = (part_len / 512) - 1;
+    write_synthetic_ntfs(
+        &mut disk,
+        NtfsFixtureOpts {
+            start_off: ONE_MIB as usize,
+            total_sectors,
+            backup_at_off: None,
+            serial: 0x5151_5151_5151_5151,
+            label: "STREAMNTFS",
+            write_primary: true,
+            write_backup: true,
+            include_indx_alloc: false,
+            root_entries: vec![],
+            bps: 512,
+        },
+    );
+
+    let mft_base = ONE_MIB as usize + 4 * 4096;
+
+    // FRN 20: resident $DATA file.
+    let resident_payload = b"hello resident NTFS stream payload 12345!".to_vec();
+    let res_rec = build_mft_record(
+        20,
+        0x0001,
+        &[build_resident_attr(0x80, None, &resident_payload)],
+    );
+    disk[mft_base + 20 * 1024..mft_base + 21 * 1024].copy_from_slice(&res_rec);
+
+    // FRN 21: non-resident fragmented $DATA (LCN 40 len 1, sparse len 1, LCN 30 len 1) with unaligned tail.
+    let frag_runs = vec![
+        // Run 1: LCN +40, len 1
+        0x11,
+        1,
+        40,
+        // Run 2: sparse, len 1
+        0x01,
+        1,
+        // Run 3: delta LCN -10 (40 -> 30), len 1
+        0x11,
+        1,
+        (-10i8) as u8,
+        0x00,
+    ];
+
+    let logical_size = 2 * 4096 + 321;
+    let nonres_rec = build_mft_record(
+        21,
+        0x0001,
+        &[build_non_resident_attr(0x80, None, &frag_runs, 3, logical_size)],
+    );
+    disk[mft_base + 21 * 1024..mft_base + 22 * 1024].copy_from_slice(&nonres_rec);
+
+    let mut expected_nonres = vec![0u8; logical_size as usize];
+    for (i, b) in expected_nonres[..4096].iter_mut().enumerate() {
+        *b = ((i * 7 + 13) & 0xFF) as u8;
+    }
+    // Middle cluster [4096..8192] is sparse zeros.
+    for (i, b) in expected_nonres[8192..].iter_mut().enumerate() {
+        *b = ((i * 11 + 29) & 0xFF) as u8;
+    }
+    let lcn40_off = ONE_MIB as usize + 40 * 4096;
+    let lcn30_off = ONE_MIB as usize + 30 * 4096;
+    disk[lcn40_off..lcn40_off + 4096].copy_from_slice(&expected_nonres[..4096]);
+    disk[lcn30_off..lcn30_off + 321].copy_from_slice(&expected_nonres[8192..]);
+
+    let cancel = AtomicBool::new(false);
+    let mut reader = SliceVolumeReader::new(&disk, 512).unwrap();
+
+    // 1. Resident read.
+    let mut out_res = Vec::new();
+    let rep_res = stream_candidate_file_to_writer(
+        &mut reader,
+        ONE_MIB,
+        part_len,
+        512,
+        CandidateFsKind::Ntfs,
+        &LiveFileReadTarget {
+            node_id: 20,
+            file_size: 0,
+            no_fat_chain: false,
+        },
+        &mut out_res,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out_res, resident_payload);
+    assert_eq!(rep_res.bytes_written, resident_payload.len() as u64);
+    assert_eq!(rep_res.bad_bytes, 0);
+
+    // 2. Non-resident fragmented + sparse read.
+    let mut out_nonres = Vec::new();
+    let rep_nonres = stream_candidate_file_to_writer(
+        &mut reader,
+        ONE_MIB,
+        part_len,
+        512,
+        CandidateFsKind::Ntfs,
+        &LiveFileReadTarget {
+            node_id: 21,
+            file_size: 0,
+            no_fat_chain: false,
+        },
+        &mut out_nonres,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out_nonres, expected_nonres);
+    assert_eq!(rep_nonres.bytes_written, logical_size);
+    assert_eq!(rep_nonres.bad_bytes, 0);
+
+    // 3. Directory FRN 5 must be rejected.
+    let mut out_dir = Vec::new();
+    assert!(stream_candidate_file_to_writer(
+        &mut reader,
+        ONE_MIB,
+        part_len,
+        512,
+        CandidateFsKind::Ntfs,
+        &LiveFileReadTarget {
+            node_id: 5,
+            file_size: 0,
+            no_fat_chain: false,
+        },
+        &mut out_dir,
+        &cancel,
+        |_| {},
+    )
+    .is_err());
+
+    // 4. Pre-cancelled token returns ExtractError::Cancelled.
+    let cancelled = AtomicBool::new(true);
+    let err = stream_candidate_file_to_writer(
+        &mut reader,
+        ONE_MIB,
+        part_len,
+        512,
+        CandidateFsKind::Ntfs,
+        &LiveFileReadTarget {
+            node_id: 20,
+            file_size: 0,
+            no_fat_chain: false,
+        },
+        &mut out_dir,
+        &cancelled,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExtractError::Cancelled));
+
+    // 5. Damaged primary $Boot falls back to trailing backup $Boot losslessly.
+    let mut damaged_disk = disk;
+    damaged_disk[ONE_MIB as usize..ONE_MIB as usize + 512].fill(0);
+    let mut bk_reader = SliceVolumeReader::new(&damaged_disk, 512).unwrap();
+    let mut out_bk = Vec::new();
+    stream_candidate_file_to_writer(
+        &mut bk_reader,
+        ONE_MIB,
+        part_len,
+        512,
+        CandidateFsKind::Ntfs,
+        &LiveFileReadTarget {
+            node_id: 21,
+            file_size: 0,
+            no_fat_chain: false,
+        },
+        &mut out_bk,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out_bk, expected_nonres);
+}
+
+#[test]
+fn t14_exfat_and_fat32_live_file_stream_chains_and_loop_guard() {
+    let cancel = AtomicBool::new(false);
+
+    // --- exFAT ---
+    let ex_disk_size = 12 * ONE_MIB as usize;
+    let ex_part_len = 8192 * 512u64;
+    let mut ex_disk = vec![0u8; ex_disk_size];
+    write_synthetic_exfat(
+        &mut ex_disk,
+        ONE_MIB as usize,
+        ONE_MIB / 512,
+        8192,
+        "EXSTREAM",
+        false,
+        None,
+    );
+    let ex_fat_off = ONE_MIB as usize + 32 * SECTOR;
+    let ex_heap_off = ONE_MIB as usize + 64 * SECTOR;
+    let ex_bpc = 4096usize;
+
+    // Fragmented chain: cluster 5 -> 8 -> EOC (size = 4096 + 500).
+    write_u32_le(&mut ex_disk, ex_fat_off + 5 * 4, 8);
+    write_u32_le(&mut ex_disk, ex_fat_off + 8 * 4, 0xFFFF_FFFF);
+    let mut ex_expected = vec![0u8; ex_bpc + 500];
+    for (i, b) in ex_expected.iter_mut().enumerate() {
+        *b = ((i * 5 + 3) & 0xFF) as u8;
+    }
+    let ex_c5 = ex_heap_off + (5 - 2) * ex_bpc;
+    let ex_c8 = ex_heap_off + (8 - 2) * ex_bpc;
+    ex_disk[ex_c5..ex_c5 + ex_bpc].copy_from_slice(&ex_expected[..ex_bpc]);
+    ex_disk[ex_c8..ex_c8 + 500].copy_from_slice(&ex_expected[ex_bpc..]);
+
+    // Contiguous NoFatChain: clusters 12, 13.
+    let mut ex_contig = vec![0u8; ex_bpc + 250];
+    for (i, b) in ex_contig.iter_mut().enumerate() {
+        *b = ((i * 9 + 1) & 0xFF) as u8;
+    }
+    let ex_c12 = ex_heap_off + (12 - 2) * ex_bpc;
+    ex_disk[ex_c12..ex_c12 + ex_contig.len()].copy_from_slice(&ex_contig);
+
+    // Cyclic FAT chain: cluster 20 -> 21 -> 20.
+    write_u32_le(&mut ex_disk, ex_fat_off + 20 * 4, 21);
+    write_u32_le(&mut ex_disk, ex_fat_off + 21 * 4, 20);
+
+    let mut ex_reader = SliceVolumeReader::new(&ex_disk, 512).unwrap();
+    let mut out = Vec::new();
+    stream_candidate_file_to_writer(
+        &mut ex_reader,
+        ONE_MIB,
+        ex_part_len,
+        512,
+        CandidateFsKind::Exfat,
+        &LiveFileReadTarget {
+            node_id: 5,
+            file_size: ex_expected.len() as u64,
+            no_fat_chain: false,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out, ex_expected);
+
+    out.clear();
+    stream_candidate_file_to_writer(
+        &mut ex_reader,
+        ONE_MIB,
+        ex_part_len,
+        512,
+        CandidateFsKind::Exfat,
+        &LiveFileReadTarget {
+            node_id: 12,
+            file_size: ex_contig.len() as u64,
+            no_fat_chain: true,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out, ex_contig);
+
+    // Loop must be rejected.
+    out.clear();
+    let ex_loop_err = stream_candidate_file_to_writer(
+        &mut ex_reader,
+        ONE_MIB,
+        ex_part_len,
+        512,
+        CandidateFsKind::Exfat,
+        &LiveFileReadTarget {
+            node_id: 20,
+            file_size: (4 * ex_bpc) as u64,
+            no_fat_chain: false,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(ex_loop_err.to_string().contains("环路"));
+
+    // Oversized file exceeding partition boundary must be rejected.
+    assert!(stream_candidate_file_to_writer(
+        &mut ex_reader,
+        ONE_MIB,
+        ex_part_len,
+        512,
+        CandidateFsKind::Exfat,
+        &LiveFileReadTarget {
+            node_id: 5,
+            file_size: ex_part_len + 1,
+            no_fat_chain: false,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .is_err());
+
+    // --- FAT32 ---
+    let fat_sectors = 70_000u32;
+    let fat_part_len = u64::from(fat_sectors) * 512;
+    let fat_disk_size = 40 * ONE_MIB as usize;
+    let mut fat_disk = vec![0u8; fat_disk_size];
+    write_synthetic_fat32(
+        &mut fat_disk,
+        Fat32FixtureOpts {
+            start_off: ONE_MIB as usize,
+            total_sectors: fat_sectors,
+            fs_info_sec: 0xFFFF,
+            bk_boot_sec: 0,
+            label: "FATSTREAM",
+            valid_fat1_head: true,
+            active_lfn_file: None,
+        },
+    );
+    let fat1_off = ONE_MIB as usize + 32 * SECTOR;
+    let fat_data_off = ONE_MIB as usize + (32 + 2 * 520) * SECTOR;
+
+    // Fragmented chain: cluster 10 -> 14 -> 11 -> EOC (size = 2 * 512 + 123).
+    write_u32_le(&mut fat_disk, fat1_off + 10 * 4, 14);
+    write_u32_le(&mut fat_disk, fat1_off + 14 * 4, 11);
+    write_u32_le(&mut fat_disk, fat1_off + 11 * 4, 0x0FFF_FFFF);
+    let mut fat_expected = vec![0u8; 2 * SECTOR + 123];
+    for (i, b) in fat_expected.iter_mut().enumerate() {
+        *b = ((i * 13 + 7) & 0xFF) as u8;
+    }
+    let c10 = fat_data_off + (10 - 2) * SECTOR;
+    let c14 = fat_data_off + (14 - 2) * SECTOR;
+    let c11 = fat_data_off + (11 - 2) * SECTOR;
+    fat_disk[c10..c10 + SECTOR].copy_from_slice(&fat_expected[..SECTOR]);
+    fat_disk[c14..c14 + SECTOR].copy_from_slice(&fat_expected[SECTOR..2 * SECTOR]);
+    fat_disk[c11..c11 + 123].copy_from_slice(&fat_expected[2 * SECTOR..]);
+
+    // Self-loop: cluster 30 -> 30.
+    write_u32_le(&mut fat_disk, fat1_off + 30 * 4, 30);
+    // Two-node loop: cluster 32 -> 33 -> 32.
+    write_u32_le(&mut fat_disk, fat1_off + 32 * 4, 33);
+    write_u32_le(&mut fat_disk, fat1_off + 33 * 4, 32);
+
+    let mut fat_reader = SliceVolumeReader::new(&fat_disk, 512).unwrap();
+    out.clear();
+    stream_candidate_file_to_writer(
+        &mut fat_reader,
+        ONE_MIB,
+        fat_part_len,
+        512,
+        CandidateFsKind::Fat32,
+        &LiveFileReadTarget {
+            node_id: 10,
+            file_size: fat_expected.len() as u64,
+            no_fat_chain: false,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out, fat_expected);
+
+    for loop_head in [30u64, 32u64] {
+        out.clear();
+        let err = stream_candidate_file_to_writer(
+            &mut fat_reader,
+            ONE_MIB,
+            fat_part_len,
+            512,
+            CandidateFsKind::Fat32,
+            &LiveFileReadTarget {
+                node_id: loop_head,
+                file_size: (4 * SECTOR) as u64,
+                no_fat_chain: false,
+            },
+            &mut out,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("环路"));
+    }
+
+    // Oversized FAT32 file rejected.
+    assert!(stream_candidate_file_to_writer(
+        &mut fat_reader,
+        ONE_MIB,
+        fat_part_len,
+        512,
+        CandidateFsKind::Fat32,
+        &LiveFileReadTarget {
+            node_id: 10,
+            file_size: fat_part_len + 1,
+            no_fat_chain: false,
+        },
+        &mut out,
+        &cancel,
+        |_| {},
+    )
+    .is_err());
 }

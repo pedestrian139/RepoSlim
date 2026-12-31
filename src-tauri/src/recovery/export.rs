@@ -824,6 +824,34 @@ fn try_create_unique_export_with_segments(
     CreateExportAttempt::Err("同名文件冲突次数过多，请更换空的导出目录".to_string())
 }
 
+/// Resolves sanitized path segments strictly inside `target_root`, creates parent folders,
+/// and opens the target file with `create_new(true)` (appending `_1`, `_2`, ... on conflict).
+/// Never overwrites any existing file.
+///
+/// On `EILSEQ` (macOS APFS rejecting unassigned BMP/Plane 1 code points), transparently retries
+/// once with deterministic ASCII `_uXXXX` fallback segments.
+pub(crate) fn create_unique_export_file_from_segments(
+    target_root: &Path,
+    segments: &[String],
+) -> Result<(PathBuf, File), String> {
+    match try_create_unique_export_with_segments(target_root, segments) {
+        CreateExportAttempt::Ok(pair) => Ok(pair),
+        CreateExportAttempt::Err(msg) => Err(msg),
+        CreateExportAttempt::IllegalByteSequence(_) => {
+            let ascii_segments: Vec<String> = segments
+                .iter()
+                .map(|seg| sanitize_ascii_fallback_segment(seg))
+                .collect();
+            match try_create_unique_export_with_segments(target_root, &ascii_segments) {
+                CreateExportAttempt::Ok(pair) => Ok(pair),
+                CreateExportAttempt::IllegalByteSequence(msg) | CreateExportAttempt::Err(msg) => {
+                    Err(msg)
+                }
+            }
+        }
+    }
+}
+
 /// Resolves a sanitized destination path strictly inside `target_root`, creates parent folders,
 /// and opens the target file with `create_new(true)` (appending `_1`, `_2`, ... on conflict).
 /// Never overwrites any existing file.
@@ -840,22 +868,7 @@ pub fn create_unique_export_file(
         ExportPathMode::Flatten => vec![sanitize_filename_segment(&entry.name)],
     };
 
-    match try_create_unique_export_with_segments(target_root, &segments) {
-        CreateExportAttempt::Ok(pair) => Ok(pair),
-        CreateExportAttempt::Err(msg) => Err(msg),
-        CreateExportAttempt::IllegalByteSequence(_) => {
-            let ascii_segments: Vec<String> = segments
-                .iter()
-                .map(|seg| sanitize_ascii_fallback_segment(seg))
-                .collect();
-            match try_create_unique_export_with_segments(target_root, &ascii_segments) {
-                CreateExportAttempt::Ok(pair) => Ok(pair),
-                CreateExportAttempt::IllegalByteSequence(msg) | CreateExportAttempt::Err(msg) => {
-                    Err(msg)
-                }
-            }
-        }
-    }
+    create_unique_export_file_from_segments(target_root, &segments)
 }
 
 const FLUSH_TRANSIENT_BACKOFF_MS: [u64; 3] = [50, 100, 150];
@@ -881,6 +894,17 @@ fn flush_with_transient_retry<W: Write>(
                 }
             }
             Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Flushes an export [`BufWriter`] with transient antivirus-lock backoff and consumes it.
+pub(crate) fn flush_export_writer<W: Write>(mut writer: BufWriter<W>) -> std::io::Result<()> {
+    match flush_with_transient_retry(&mut writer, &FLUSH_TRANSIENT_BACKOFF_MS) {
+        Ok(()) => writer.into_inner().map(|_| ()).map_err(|e| e.into_error()),
+        Err(err) => {
+            drop(writer);
+            Err(err)
         }
     }
 }
@@ -1087,13 +1111,7 @@ pub fn run_export_with_source<S: RecoverySessionBackend, F: FnMut(RecoveryExport
 
         match extract_res {
             Ok(report) => {
-                let flush_res = match flush_with_transient_retry(&mut writer, &FLUSH_TRANSIENT_BACKOFF_MS) {
-                    Ok(()) => writer.into_inner().map(|_| ()).map_err(|e| e.into_error()),
-                    Err(err) => {
-                        drop(writer);
-                        Err(err)
-                    }
-                };
+                let flush_res = flush_export_writer(writer);
                 if let Err(err) = flush_res {
                     let _ = fs::remove_file(to_fs_path(&dest_path));
                     failed_items.push(ExportItemFailure {

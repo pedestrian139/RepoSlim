@@ -14,19 +14,26 @@
 //! - All Win32 return-value checks in `WinVolumePropertyBackend` inspect the API return BOOL first
 //!   and read `GetLastError()` ONLY on failure.
 
+use std::fs;
 use std::path::Path;
 
 use diskops_proto::{
-    canonicalize_drive_letter, evaluate_rollback_policy, validate_assignable_drive_letter,
-    validate_volume_label, CompensationStatus, CrudOpResult, DiskOpKind, DiskOpPlan, DiskOpReceipt,
-    HelperBitLockerStatus, PartitionLocator, ProgressReporter, TargetFileSystem, PLAN_VERSION,
+    canonicalize_drive_letter, decode_and_verify_shift_journal, evaluate_rollback_policy,
+    validate_assignable_drive_letter, validate_volume_label, CompensationStatus, CrudOpResult,
+    DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpReceipt, HelperBitLockerStatus,
+    PartitionLocator, PartitionStyle, ProgressReporter, QuickFormatSpec, ShiftJournalPhase,
+    TargetFileSystem, MAX_FAT32_PARTITION_BYTES, MAX_SHIFT_JOURNAL_BYTES,
+    MIN_FAT32_4KN_PARTITION_BYTES, PLAN_VERSION, SHIFT_JOURNAL_EXTENSION,
 };
 
 use crate::block_device::{
-    BitLockerProbeStatus, BlockDevice, LiveVolumeInfo, RollbackPathResolver,
+    BitLockerProbeStatus, BlockDevice, BlockWriteError, LiveVolumeInfo, RollbackPathResolver,
+    VolumeLocker,
 };
 use crate::crud_codec::{
-    compute_gpt_hidden_attributes, is_gpt_partition_hidden, is_protected_partition_entry,
+    compute_gpt_hidden_attributes, compute_pre_zero_ranges, is_gpt_partition_hidden,
+    is_protected_partition_entry, plan_new_partition_slot, validate_partition_deletable,
+    PlannedNewPartitionSlot,
 };
 use crate::guards::run_preflight_guards;
 use crate::resize_ops::BackendIoError;
@@ -1258,6 +1265,1774 @@ where
                 .as_ref()
                 .or(target_vol_opt.as_ref())
                 .and_then(|v| v.filesystem.clone()),
+            format_backend_used: None,
+            partial_state: None,
+            compensation: CompensationStatus::None,
+            compensation_detail: None,
+        }),
+    }
+}
+
+// ============================================================================
+// Batch 3A Heavy Partition CRUD: CreatePartition / FormatPartition / DeletePartition
+// ============================================================================
+
+/// Error returned by the Storage WMI (`ROOT\Microsoft\Windows\Storage` `MSFT_Volume::Format`) channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WmiFormatError {
+    /// WMI/COM service unavailable or `MSFT_Volume` provider unreachable: triggers `format.com /V:` fallback.
+    ServiceUnavailable(String),
+    /// WMI connected cleanly, invoked `Format`, and the operation returned a non-zero error: do NOT fall back.
+    FormatFailed(String),
+}
+
+/// Platform-abstracted dual-channel quick-format backend.
+pub trait VolumeFormatBackend {
+    /// Primary channel: Storage WMI `MSFT_Volume::Format(FileSystem, FileSystemLabel, AllocationUnitSize, Full=false, Force=false)`.
+    fn format_volume_wmi(
+        &mut self,
+        volume_guid_path: &str,
+        filesystem: TargetFileSystem,
+        label: &str,
+        allocation_unit_size: Option<u32>,
+    ) -> Result<(), WmiFormatError>;
+
+    /// Fallback channel (enabled strictly when WMI service is unavailable):
+    /// invokes `%SystemRoot%\System32\format.com <vol_no_slash> /FS:<FS> /Q /Y /V:` with empty label
+    /// and checks exit code `0` ONLY (zero stdout text parsing).
+    fn format_volume_cli_empty_label(
+        &mut self,
+        volume_guid_path: &str,
+        filesystem: TargetFileSystem,
+        allocation_unit_size: Option<u32>,
+    ) -> Result<(), BackendIoError>;
+}
+
+/// Stub backend used by legacy compatibility wrappers that do not enable Batch 3A formatting.
+pub struct UnsupportedVolumeFormatBackend;
+
+impl VolumeFormatBackend for UnsupportedVolumeFormatBackend {
+    fn format_volume_wmi(
+        &mut self,
+        _volume_guid_path: &str,
+        _filesystem: TargetFileSystem,
+        _label: &str,
+        _allocation_unit_size: Option<u32>,
+    ) -> Result<(), WmiFormatError> {
+        Err(WmiFormatError::FormatFailed(
+            "当前调用路径未启用 WMI 卷格式化后端".to_string(),
+        ))
+    }
+
+    fn format_volume_cli_empty_label(
+        &mut self,
+        _volume_guid_path: &str,
+        _filesystem: TargetFileSystem,
+        _allocation_unit_size: Option<u32>,
+    ) -> Result<(), BackendIoError> {
+        Err(BackendIoError::new(
+            None,
+            "当前调用路径未启用 format.com 兜底格式化后端",
+        ))
+    }
+}
+
+/// Platform-abstracted backend for partition-table slot creation/deletion and safety probes.
+pub trait PartitionCrudBackend {
+    fn create_partition_in_table(
+        &mut self,
+        planned: &PlannedNewPartitionSlot,
+        logical_sector_size: u32,
+    ) -> Result<(), BackendIoError>;
+
+    fn delete_partition_in_table(
+        &mut self,
+        target: &PartitionLocator,
+    ) -> Result<(), BackendIoError>;
+
+    /// Returns partition starting offsets on `disk_number` hosting RepoSlim's own executable or
+    /// `APPDATA` / `LOCALAPPDATA` directories so destructive ops never wipe the running app.
+    fn query_self_protected_offsets(&mut self, disk_number: u32) -> Result<Vec<u64>, String>;
+
+    /// Checks whether any incomplete `.rslim-shiftjournal` targets `disk_number` (Fail-Closed).
+    fn check_incomplete_shift_journal(
+        &mut self,
+        disk_number: u32,
+        fingerprint: &DiskFingerprint,
+        backup_dir: Option<&Path>,
+    ) -> Result<Option<String>, String>;
+
+    /// Polls until the newly created partition's volume GUID appears online.
+    fn wait_for_created_partition_volume(
+        &mut self,
+        disk_number: u32,
+        starting_offset: u64,
+        partition_length: u64,
+    ) -> Result<Option<LiveVolumeInfo>, BackendIoError>;
+}
+
+/// Stub backend used by legacy compatibility wrappers that do not enable Batch 3A heavy CRUD.
+pub struct UnsupportedPartitionCrudBackend;
+
+impl PartitionCrudBackend for UnsupportedPartitionCrudBackend {
+    fn create_partition_in_table(
+        &mut self,
+        _planned: &PlannedNewPartitionSlot,
+        _logical_sector_size: u32,
+    ) -> Result<(), BackendIoError> {
+        Err(BackendIoError::new(
+            None,
+            "当前调用路径未启用新建分区写表后端",
+        ))
+    }
+
+    fn delete_partition_in_table(
+        &mut self,
+        _target: &PartitionLocator,
+    ) -> Result<(), BackendIoError> {
+        Err(BackendIoError::new(
+            None,
+            "当前调用路径未启用删除分区写表后端",
+        ))
+    }
+
+    fn query_self_protected_offsets(&mut self, _disk_number: u32) -> Result<Vec<u64>, String> {
+        Ok(Vec::new())
+    }
+
+    fn check_incomplete_shift_journal(
+        &mut self,
+        _disk_number: u32,
+        _fingerprint: &DiskFingerprint,
+        _backup_dir: Option<&Path>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn wait_for_created_partition_volume(
+        &mut self,
+        _disk_number: u32,
+        _starting_offset: u64,
+        _partition_length: u64,
+    ) -> Result<Option<LiveVolumeInfo>, BackendIoError> {
+        Err(BackendIoError::new(
+            None,
+            "当前调用路径未启用新建分区卷轮询后端",
+        ))
+    }
+}
+
+/// Scans `dir` (skipping symlinks/reparse points) for any incomplete or unreadable
+/// `.rslim-shiftjournal` associated with `disk_number` (Fail-Closed).
+pub fn scan_dir_for_incomplete_shift_journal(
+    dir: &Path,
+    disk_number: u32,
+    fingerprint: &DiskFingerprint,
+) -> Result<Option<String>, String> {
+    if !dir.exists() {
+        return Ok(None);
+    }
+    if path_contains_symlink_or_reparse(dir)? {
+        return Ok(Some(format!(
+            "灾备目录 {} 含符号链接/重解析点，无法安全核验 .rslim-shiftjournal 状态",
+            dir.display()
+        )));
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Some(format!(
+                "无法枚举灾备目录 {} 以核验 .rslim-shiftjournal：{e}",
+                dir.display()
+            )));
+        }
+    };
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                return Ok(Some(format!("读取灾备目录项失败：{e}")));
+            }
+        };
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if !file_name
+            .to_ascii_lowercase()
+            .ends_with(SHIFT_JOURNAL_EXTENSION)
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Ok(Some(format!(
+                "检测到无法读取元数据的续传日志：{file_name}（Fail-Closed 阻断）"
+            )));
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.len() > MAX_SHIFT_JOURNAL_BYTES as u64 {
+            return Ok(Some(format!(
+                "检测到异常超大的续传日志 {file_name}（Fail-Closed 阻断）"
+            )));
+        }
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(Some(format!(
+                    "无法读取续传日志 {file_name}：{e}（Fail-Closed 阻断）"
+                )));
+            }
+        };
+        let verified = match decode_and_verify_shift_journal(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Some(format!(
+                    "检测到损坏或无法校验的续传日志 {file_name}：{e}（Fail-Closed 阻断）"
+                )));
+            }
+        };
+        if matches!(verified.record.phase, ShiftJournalPhase::Completed) {
+            continue;
+        }
+        let matches_disk = verified.record.target_disk_number == disk_number
+            || (verified.record.disk_length_bytes == fingerprint.disk_length_bytes
+                && verified.record.serial_number.is_some()
+                && verified.record.serial_number == fingerprint.serial_number);
+        if matches_disk {
+            return Ok(Some(format!(
+                "检测到目标盘 PhysicalDrive{disk_number} 存在未完成的分区平移事务日志 {file_name}（阶段 {:?}），请先完成断点续传",
+                verified.record.phase
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn target_fs_display_name(fs: TargetFileSystem) -> &'static str {
+    match fs {
+        TargetFileSystem::Ntfs => "NTFS",
+        TargetFileSystem::ExFat => "exFAT",
+        TargetFileSystem::Fat32 => "FAT32",
+    }
+}
+
+fn execute_dual_channel_quick_format<P, F>(
+    vol_guid_with_slash: &str,
+    spec: &QuickFormatSpec,
+    prop_backend: &mut P,
+    format_backend: &mut F,
+    warnings: &mut Vec<String>,
+) -> Result<(String, String, String), String>
+where
+    P: VolumePropertyBackend,
+    F: VolumeFormatBackend,
+{
+    let canon_label = validate_volume_label(spec.filesystem, &spec.volume_label)?;
+    let fs_name = target_fs_display_name(spec.filesystem).to_string();
+
+    match format_backend.format_volume_wmi(
+        vol_guid_with_slash,
+        spec.filesystem,
+        &canon_label,
+        spec.allocation_unit_size,
+    ) {
+        Ok(()) => Ok(("wmi_msft_volume".to_string(), canon_label, fs_name)),
+        Err(WmiFormatError::FormatFailed(msg)) => Err(format!("WMI 快速格式化失败：{msg}")),
+        Err(WmiFormatError::ServiceUnavailable(wmi_err)) => {
+            warnings.push(format!(
+                "Storage WMI 服务不可用（{wmi_err}），已自动切换至 format.com /V: + SetVolumeLabelW 兜底通道"
+            ));
+            format_backend
+                .format_volume_cli_empty_label(
+                    vol_guid_with_slash,
+                    spec.filesystem,
+                    spec.allocation_unit_size,
+                )
+                .map_err(|e| format!("format.com /V: 兜底格式化失败：{e}"))?;
+            prop_backend
+                .set_volume_label(vol_guid_with_slash, &canon_label)
+                .map_err(|e| {
+                    format!("format.com 格式化成功，但后续 SetVolumeLabelW 写入卷标失败：{e}")
+                })?;
+            Ok(("format_com_fallback".to_string(), canon_label, fs_name))
+        }
+    }
+}
+
+fn ranges_overlap_bytes(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+fn is_system_reserved_letter(canon_letter: &str) -> bool {
+    matches!(canon_letter, "A:" | "B:" | "C:")
+}
+
+/// Executes `DiskOpKind::CreatePartition` with full anti-TOCTOU pre-zeroing, honest failure
+/// receipts, optional GPT bit-63 popup suppression, dual-channel quick format (NEVER deleting
+/// the created table slot on format failure), and dual-session drive letter assignment.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_create_partition<D, L, R, P, F, C>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    locker: &mut L,
+    resolver: &R,
+    prop_backend: &mut P,
+    format_backend: &mut F,
+    crud_backend: &mut C,
+    progress: &ProgressReporter,
+) -> DiskOpReceipt
+where
+    D: BlockDevice,
+    L: VolumeLocker,
+    R: RollbackPathResolver,
+    P: VolumePropertyBackend,
+    F: VolumeFormatBackend,
+    C: PartitionCrudBackend,
+{
+    let DiskOpKind::CreatePartition {
+        starting_offset,
+        partition_length,
+        format,
+        drive_letter,
+        user_session_occupied_letters,
+        backup_path: backup_path_str,
+    } = &plan.operation
+    else {
+        return make_error_receipt(
+            plan,
+            "dispatch",
+            "INVALID_OPERATION",
+            "非 CreatePartition 操作调用了 execute_create_partition".to_string(),
+            HelperBitLockerStatus::Unknown,
+            Vec::new(),
+            None,
+        );
+    };
+
+    progress.report("preflight", 5.0, 0, 100, 0, "正在核验目标磁盘指纹与 BitLocker 安全门禁");
+    let preflight = match run_preflight_guards(plan, device) {
+        Ok(p) => p,
+        Err(rej) => {
+            return make_error_receipt(
+                plan,
+                rej.stage,
+                rej.error_code,
+                rej.message,
+                rej.bitlocker_status,
+                Vec::new(),
+                rej.diagnostics.map(|d| *d),
+            );
+        }
+    };
+    let live = preflight.live;
+    let bitlocker_status = preflight.bitlocker_status;
+    let mut warnings = preflight.warnings;
+    let diagnostics = preflight.diagnostics;
+
+    if matches!(
+        live.fingerprint.partition_style,
+        PartitionStyle::Raw | PartitionStyle::Unknown
+    ) {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "UNSUPPORTED_PARTITION_STYLE",
+            "目标磁盘尚未初始化为 GPT 或 MBR 分区表，禁止新建分区".to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    let backup_path = Path::new(backup_path_str);
+    match crud_backend.check_incomplete_shift_journal(
+        plan.target_disk_number,
+        &live.fingerprint,
+        backup_path.parent(),
+    ) {
+        Ok(Some(detail)) => {
+            return make_error_receipt(
+                plan,
+                "preflight",
+                "INCOMPLETE_SHIFT_JOURNAL_BLOCKED",
+                detail,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "preflight",
+                "INCOMPLETE_SHIFT_JOURNAL_CHECK_FAILED",
+                format!("核验 .rslim-shiftjournal 状态失败（Fail-Closed）：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    // Pre-validate optional quick-format label.
+    if let Some(ref spec) = format {
+        if let Err(msg) = validate_volume_label(spec.filesystem, &spec.volume_label) {
+            return make_error_receipt(
+                plan,
+                "preflight",
+                "INVALID_VOLUME_LABEL",
+                msg,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    // Pre-validate optional drive letter against both user and admin sessions.
+    let validated_drive_letter = if let Some(ref raw_letter) = drive_letter {
+        let admin_occupied = match prop_backend.query_admin_occupied_letters() {
+            Ok(list) => list,
+            Err(err) => {
+                return make_error_receipt(
+                    plan,
+                    "drive_letter",
+                    "ADMIN_DRIVE_QUERY_FAILED",
+                    format!("无法查询管理员会话已占盘符：{err}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                );
+            }
+        };
+        match validate_assignable_drive_letter(
+            raw_letter,
+            user_session_occupied_letters,
+            &admin_occupied,
+        ) {
+            Ok(canon) => Some(canon),
+            Err(err) => {
+                return make_error_receipt(
+                    plan,
+                    "drive_letter",
+                    "DRIVE_LETTER_CONFLICT",
+                    err,
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut rand_bytes = [0u8; 16];
+    if let Err(err) = getrandom::fill(&mut rand_bytes) {
+        return make_error_receipt(
+            plan,
+            "preflight",
+            "CSPRNG_FAILED",
+            format!("生成 GPT 分区 GUID 随机字节失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    let planned = match plan_new_partition_slot(
+        &live,
+        *starting_offset,
+        *partition_length,
+        format.as_ref(),
+        rand_bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "geometry",
+                err.error_code(),
+                err.to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+
+    // Rollback policy + atomic `.rslim-diskbak` capture (no existing volume is affected).
+    let ctx = match resolver.resolve_backup_path(backup_path, plan.target_disk_number, &[]) {
+        Ok(c) => c,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "rollback_policy",
+                "BACKUP_PATH_RESOLVE_FAILED",
+                err,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+    if let Err(err) = evaluate_rollback_policy(plan.rollback_scope, &ctx) {
+        return make_error_receipt(
+            plan,
+            "rollback_policy",
+            "ROLLBACK_POLICY_REJECTED",
+            err.to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    progress.report("snapshot", 18.0, 15, 100, 0, "正在捕获新建分区前 .rslim-diskbak 快照");
+    let (encoded_snap, snapshot) = match capture_metadata_snapshot(plan, device, &live) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "snapshot",
+                "SNAPSHOT_CAPTURE_FAILED",
+                err,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+    if let Err(err) =
+        persist_snapshot_atomically(backup_path, &encoded_snap, &snapshot.file_sha256)
+    {
+        return make_error_receipt(
+            plan,
+            "snapshot",
+            "SNAPSHOT_PERSIST_FAILED",
+            err,
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    // Anti-TOCTOU re-inspection on the SAME handle right before pre-zeroing unallocated space.
+    progress.report("pre_zero", 30.0, 28, 100, 0, "正在复核未分配空隙并预清零首尾扇区");
+    let live_recheck = match device.query_live_inspection() {
+        Ok(l) => l,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "pre_zero",
+                "INSPECTION_FAILED",
+                format!("预清零前复查实盘布局失败：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+    if let Err(mismatch) = live.fingerprint.verify_against(&live_recheck.fingerprint) {
+        return make_error_receipt(
+            plan,
+            "pre_zero",
+            "UNALLOCATED_GAP_CHANGED_TOCTOU",
+            format!("预清零前检测到实盘布局已变化（TOCTOU）：{mismatch}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+    for part in &live_recheck.partitions {
+        if part.partition_length > 0
+            && ranges_overlap_bytes(
+                *starting_offset,
+                *partition_length,
+                part.starting_offset,
+                part.partition_length,
+            )
+        {
+            return make_error_receipt(
+                plan,
+                "pre_zero",
+                "UNALLOCATED_GAP_CHANGED_TOCTOU",
+                format!(
+                    "预清零前发现目标区间与现存分区（偏移 0x{:X}）重叠，已零写入中止",
+                    part.starting_offset
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+    for vol in &live_recheck.volumes {
+        if vol.extent_length > 0
+            && ranges_overlap_bytes(
+                *starting_offset,
+                *partition_length,
+                vol.starting_offset,
+                vol.extent_length,
+            )
+        {
+            return make_error_receipt(
+                plan,
+                "pre_zero",
+                "UNALLOCATED_GAP_CHANGED_TOCTOU",
+                format!(
+                    "预清零前发现目标区间与现存卷（偏移 0x{:X}）重叠，已零写入中止",
+                    vol.starting_offset
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let sec_u64 = u64::from(live_recheck.logical_sector_size);
+    let (usable_start, usable_end) = match live_recheck.fingerprint.partition_style {
+        PartitionStyle::Gpt => {
+            let first = live_recheck.gpt_first_usable_lba.unwrap_or(0);
+            let last = live_recheck.gpt_last_usable_lba.unwrap_or(0);
+            (
+                first.saturating_mul(sec_u64),
+                last.saturating_add(1).saturating_mul(sec_u64),
+            )
+        }
+        _ => (sec_u64, live_recheck.fingerprint.disk_length_bytes),
+    };
+    let zero_ranges = match compute_pre_zero_ranges(
+        *starting_offset,
+        *partition_length,
+        live_recheck.logical_sector_size,
+        usable_start,
+        usable_end,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "pre_zero",
+                err.error_code(),
+                err.to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+
+    const ZERO_CHUNK_BYTES: usize = 256 * 1024;
+    let zero_buf = vec![0u8; ZERO_CHUNK_BYTES];
+    for (range_start, range_len) in zero_ranges {
+        let mut written = 0u64;
+        while written < range_len {
+            let step = (range_len - written).min(ZERO_CHUNK_BYTES as u64) as usize;
+            let write_off = range_start + written;
+            match device.write_exact_at_checked(write_off, &zero_buf[..step]) {
+                Ok(()) => written += step as u64,
+                Err(BlockWriteError::AccessDenied(msg)) => {
+                    return make_error_receipt(
+                        plan,
+                        "pre_zero",
+                        "UNALLOCATED_GAP_CHANGED_TOCTOU",
+                        format!(
+                            "预清零未分配区（偏移 0x{write_off:X}）遭遇拒绝访问，疑似区间已被系统卷占用；已中止写表：{msg}"
+                        ),
+                        bitlocker_status,
+                        warnings,
+                        Some(diagnostics),
+                    );
+                }
+                Err(BlockWriteError::Other(msg)) => {
+                    return make_error_receipt(
+                        plan,
+                        "pre_zero",
+                        "PRE_ZERO_WRITE_FAILED",
+                        format!("预清零未分配区（偏移 0x{write_off:X}）失败，未修改分区表：{msg}"),
+                        bitlocker_status,
+                        warnings,
+                        Some(diagnostics),
+                    );
+                }
+            }
+        }
+    }
+    if let Err(err) = device.flush() {
+        return make_crud_error_receipt(
+            plan,
+            "pre_zero",
+            "PRE_ZERO_FLUSH_FAILED",
+            format!("未分配区已预清零，但 FlushFileBuffers 失败，尚未写入分区表：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(CrudOpResult {
+                operation_tag: "create_partition".to_string(),
+                affected_partition: None,
+                volume_guid: None,
+                effective_drive_letter: None,
+                applied_label: None,
+                hidden_state: None,
+                formatted_filesystem: None,
+                format_backend_used: None,
+                partial_state: Some("unallocated_gap_prezeroed_table_write_failed".to_string()),
+                compensation: CompensationStatus::None,
+                compensation_detail: None,
+            }),
+        );
+    }
+
+    // Write the new partition slot into the partition table.
+    progress.report("table_write", 50.0, 48, 100, 0, "正在写入新分区表项");
+    if let Err(err) = crud_backend.create_partition_in_table(&planned, live_recheck.logical_sector_size) {
+        return make_crud_error_receipt(
+            plan,
+            "table_write",
+            "CREATE_PARTITION_TABLE_WRITE_FAILED",
+            format!("未分配区已预清零但分区表写入失败，现存分区未受影响：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(CrudOpResult {
+                operation_tag: "create_partition".to_string(),
+                affected_partition: None,
+                volume_guid: None,
+                effective_drive_letter: None,
+                applied_label: None,
+                hidden_state: None,
+                formatted_filesystem: None,
+                format_backend_used: None,
+                partial_state: Some("unallocated_gap_prezeroed_table_write_failed".to_string()),
+                compensation: CompensationStatus::None,
+                compensation_detail: None,
+            }),
+        );
+    }
+    if let Err(err) = device.flush() {
+        return make_crud_error_receipt(
+            plan,
+            "flush",
+            "DISK_FLUSH_FAILED",
+            format!("新分区表项已提交，但 FlushFileBuffers(hDisk) 失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(CrudOpResult {
+                operation_tag: "create_partition".to_string(),
+                affected_partition: None,
+                volume_guid: None,
+                effective_drive_letter: None,
+                applied_label: None,
+                hidden_state: planned.temp_no_drive_letter_applied.then_some(true),
+                formatted_filesystem: None,
+                format_backend_used: None,
+                partial_state: Some("partition_created_flush_failed".to_string()),
+                compensation: CompensationStatus::None,
+                compensation_detail: None,
+            }),
+        );
+    }
+    if let Err(err) = device.update_properties() {
+        return make_crud_error_receipt(
+            plan,
+            "refresh",
+            "UPDATE_PROPERTIES_FAILED",
+            format!("新分区表项已写入，但 IOCTL_DISK_UPDATE_PROPERTIES 失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+            Some(CrudOpResult {
+                operation_tag: "create_partition".to_string(),
+                affected_partition: None,
+                volume_guid: None,
+                effective_drive_letter: None,
+                applied_label: None,
+                hidden_state: planned.temp_no_drive_letter_applied.then_some(true),
+                formatted_filesystem: None,
+                format_backend_used: None,
+                partial_state: Some("partition_created_refresh_failed".to_string()),
+                compensation: CompensationStatus::None,
+                compensation_detail: None,
+            }),
+        );
+    }
+
+    // Confirm partition table landing by (starting_offset, partition_length).
+    let created_locator = match device.query_live_layout_brief() {
+        Ok((_, _, live_parts)) => live_parts
+            .into_iter()
+            .find(|p| {
+                !p.is_mbr_extended_container
+                    && !p.is_mbr_ebr_link
+                    && p.starting_offset == *starting_offset
+                    && p.partition_length == *partition_length
+            })
+            .map(|p| PartitionLocator {
+                partition_number: p.partition_number,
+                expected_starting_offset: p.starting_offset,
+                expected_partition_length: p.partition_length,
+            }),
+        Err(_) => None,
+    };
+
+    let created_vol = match crud_backend.wait_for_created_partition_volume(
+        plan.target_disk_number,
+        *starting_offset,
+        *partition_length,
+    ) {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => None,
+        Err(err) => {
+            warnings.push(format!("等待新建分区卷 GUID 就绪时发生异常：{err}"));
+            None
+        }
+    };
+
+    // MBR popup/race cleanup: remove any MountMgr auto-assigned non-target drive letter.
+    let mut current_vol_guid = created_vol
+        .as_ref()
+        .map(|v| ensure_trailing_backslash(&v.volume_guid_path));
+    let mut effective_letter = created_vol
+        .as_ref()
+        .and_then(|v| canonical_letter_from_mount_points(&v.mount_points));
+    if planned.style == PartitionStyle::Mbr {
+        if let (Some(ref assigned), Some(ref vol_guid)) = (&effective_letter, &current_vol_guid) {
+            let should_remove = !is_system_reserved_letter(assigned)
+                && (format.is_some()
+                    || validated_drive_letter
+                        .as_deref()
+                        .is_some_and(|want| want != assigned.as_str()));
+            if should_remove {
+                let mp = format!("{assigned}\\");
+                match prop_backend.delete_mount_point(&mp, vol_guid) {
+                    Ok(()) => effective_letter = None,
+                    Err(err) => warnings.push(format!(
+                        "移除 MBR 新建分区自动分配的临时盘符 {mp} 失败：{err}"
+                    )),
+                }
+            }
+        }
+    }
+
+    // Optional quick format (probe lock & immediately release before WMI/format.com!).
+    let mut applied_label: Option<String> = None;
+    let mut formatted_fs: Option<String> = None;
+    let mut format_backend_used: Option<String> = None;
+
+    if let Some(ref spec) = format {
+        let Some(ref vol) = created_vol else {
+            return make_crud_error_receipt(
+                plan,
+                "format",
+                "FORMAT_AFTER_CREATE_FAILED",
+                "新分区已落表，但未能在超时内绑定卷 GUID 以执行快速格式化（未删表回滚）"
+                    .to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(CrudOpResult {
+                    operation_tag: "create_partition".to_string(),
+                    affected_partition: created_locator,
+                    volume_guid: None,
+                    effective_drive_letter: effective_letter,
+                    applied_label: None,
+                    hidden_state: planned.temp_no_drive_letter_applied.then_some(true),
+                    formatted_filesystem: None,
+                    format_backend_used: None,
+                    partial_state: Some("partition_created_format_failed".to_string()),
+                    compensation: CompensationStatus::None,
+                    compensation_detail: None,
+                }),
+            );
+        };
+        let vol_guid = ensure_trailing_backslash(&vol.volume_guid_path);
+        progress.report("format", 65.0, 60, 100, 0, "正在探锁并执行双通道快速格式化");
+        if let Err(err) = locker.probe_lock_unlock(std::slice::from_ref(vol)) {
+            return make_crud_error_receipt(
+                plan,
+                "format",
+                "FORMAT_AFTER_CREATE_FAILED",
+                format!("新分区已创建但格式化前探锁失败（未删表回滚）：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(CrudOpResult {
+                    operation_tag: "create_partition".to_string(),
+                    affected_partition: created_locator,
+                    volume_guid: Some(vol_guid),
+                    effective_drive_letter: effective_letter,
+                    applied_label: None,
+                    hidden_state: planned.temp_no_drive_letter_applied.then_some(true),
+                    formatted_filesystem: None,
+                    format_backend_used: None,
+                    partial_state: Some("partition_created_format_failed".to_string()),
+                    compensation: CompensationStatus::None,
+                    compensation_detail: None,
+                }),
+            );
+        }
+        match execute_dual_channel_quick_format(
+            &vol_guid,
+            spec,
+            prop_backend,
+            format_backend,
+            &mut warnings,
+        ) {
+            Ok((backend_used, label, fs_name)) => {
+                format_backend_used = Some(backend_used);
+                applied_label = Some(label);
+                formatted_fs = Some(fs_name);
+            }
+            Err(err) => {
+                // Step A0 invariant: NEVER delete the partition table entry when post-create format fails.
+                return make_crud_error_receipt(
+                    plan,
+                    "format",
+                    "FORMAT_AFTER_CREATE_FAILED",
+                    format!("新分区已创建但快速格式化失败（未删表回滚）：{err}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                    Some(CrudOpResult {
+                        operation_tag: "create_partition".to_string(),
+                        affected_partition: created_locator,
+                        volume_guid: Some(vol_guid),
+                        effective_drive_letter: effective_letter,
+                        applied_label: None,
+                        hidden_state: planned.temp_no_drive_letter_applied.then_some(true),
+                        formatted_filesystem: None,
+                        format_backend_used: None,
+                        partial_state: Some("partition_created_format_failed".to_string()),
+                        compensation: CompensationStatus::None,
+                        compensation_detail: None,
+                    }),
+                );
+            }
+        }
+    }
+
+    // Clear temporary GPT bit 63 (`NO_DRIVE_LETTER`) applied during create+format.
+    let mut final_hidden_state = planned.temp_no_drive_letter_applied.then_some(false);
+    if planned.temp_no_drive_letter_applied {
+        let part_num = created_locator.map_or(0, |l| l.partition_number);
+        progress.report("gpt_attribute", 82.0, 80, 100, 0, "正在清除临时 GPT NO_DRIVE_LETTER 隐藏位");
+        if let Err(err) = prop_backend.set_gpt_partition_no_drive_letter(
+            part_num,
+            *starting_offset,
+            *partition_length,
+            false,
+        ) {
+            return make_crud_error_receipt(
+                plan,
+                "gpt_attribute",
+                "CLEAR_TEMP_HIDDEN_FAILED",
+                format!("新分区已创建并格式化，但清除临时 GPT bit 63 失败：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(CrudOpResult {
+                    operation_tag: "create_partition".to_string(),
+                    affected_partition: created_locator,
+                    volume_guid: current_vol_guid,
+                    effective_drive_letter: effective_letter,
+                    applied_label,
+                    hidden_state: Some(true),
+                    formatted_filesystem: formatted_fs,
+                    format_backend_used,
+                    partial_state: Some("partition_created_formatted_clear_hidden_failed".to_string()),
+                    compensation: CompensationStatus::None,
+                    compensation_detail: None,
+                }),
+            );
+        }
+        if let Err(err) = device.flush() {
+            warnings.push(format!("清除临时 bit 63 后 FlushFileBuffers 警告：{err}"));
+        }
+        if let Ok(Some(ready_vol)) = prop_backend.update_disk_properties_and_wait_volume(
+            plan.target_disk_number,
+            *starting_offset,
+            *partition_length,
+        ) {
+            current_vol_guid = Some(ensure_trailing_backslash(&ready_vol.volume_guid_path));
+            if let Some(l) = canonical_letter_from_mount_points(&ready_vol.mount_points) {
+                effective_letter = Some(l);
+            }
+        }
+        final_hidden_state = Some(false);
+    }
+
+    // Bind requested drive letter after re-verifying dual-session conflicts.
+    if let Some(ref target_letter) = validated_drive_letter {
+        let admin_now = prop_backend.query_admin_occupied_letters().unwrap_or_default();
+        if effective_letter.as_deref() != Some(target_letter.as_str()) {
+            if let Err(err) = validate_assignable_drive_letter(
+                target_letter,
+                user_session_occupied_letters,
+                &admin_now,
+            ) {
+                return make_crud_error_receipt(
+                    plan,
+                    "drive_letter",
+                    "DRIVE_LETTER_CONFLICT",
+                    format!("新分区已创建，但绑定盘符 {target_letter} 前检测到双会话冲突：{err}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                    Some(CrudOpResult {
+                        operation_tag: "create_partition".to_string(),
+                        affected_partition: created_locator,
+                        volume_guid: current_vol_guid,
+                        effective_drive_letter: effective_letter,
+                        applied_label,
+                        hidden_state: final_hidden_state,
+                        formatted_filesystem: formatted_fs,
+                        format_backend_used,
+                        partial_state: Some("partition_created_drive_letter_bind_failed".to_string()),
+                        compensation: CompensationStatus::None,
+                        compensation_detail: None,
+                    }),
+                );
+            }
+            let Some(ref vguid) = current_vol_guid else {
+                return make_crud_error_receipt(
+                    plan,
+                    "drive_letter",
+                    "TARGET_VOLUME_NOT_READY",
+                    format!("新分区已创建，但未获取到卷 GUID，未能绑定盘符 {target_letter}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                    Some(CrudOpResult {
+                        operation_tag: "create_partition".to_string(),
+                        affected_partition: created_locator,
+                        volume_guid: None,
+                        effective_drive_letter: effective_letter,
+                        applied_label,
+                        hidden_state: final_hidden_state,
+                        formatted_filesystem: formatted_fs,
+                        format_backend_used,
+                        partial_state: Some("partition_created_drive_letter_bind_failed".to_string()),
+                        compensation: CompensationStatus::None,
+                        compensation_detail: None,
+                    }),
+                );
+            };
+            progress.report("drive_letter", 92.0, 90, 100, 0, "正在绑定目标盘符");
+            let mp = format!("{target_letter}\\");
+            if let Err(err) = prop_backend.set_mount_point(&mp, vguid) {
+                return make_crud_error_receipt(
+                    plan,
+                    "drive_letter",
+                    "SET_MOUNT_POINT_FAILED",
+                    format!("新分区已创建，但绑定盘符 {mp} 失败：{err}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                    Some(CrudOpResult {
+                        operation_tag: "create_partition".to_string(),
+                        affected_partition: created_locator,
+                        volume_guid: Some(vguid.clone()),
+                        effective_drive_letter: effective_letter,
+                        applied_label,
+                        hidden_state: final_hidden_state,
+                        formatted_filesystem: formatted_fs,
+                        format_backend_used,
+                        partial_state: Some("partition_created_drive_letter_bind_failed".to_string()),
+                        compensation: CompensationStatus::None,
+                        compensation_detail: None,
+                    }),
+                );
+            }
+            effective_letter = Some(target_letter.clone());
+        }
+    }
+
+    progress.report("completed", 100.0, 100, 100, 0, "新建分区完成");
+    DiskOpReceipt {
+        plan_version: PLAN_VERSION,
+        op_id: plan.op_id.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        ok: true,
+        stage: "completed".to_string(),
+        error_code: None,
+        message: match (&formatted_fs, &effective_letter) {
+            (Some(fs_name), Some(ltr)) => format!("新建分区并快速格式化为 {fs_name}，已挂载盘符 {ltr}"),
+            (Some(fs_name), None) => format!("新建分区并快速格式化为 {fs_name}"),
+            (None, Some(ltr)) => format!("新建 RAW 分区并已绑定盘符 {ltr}"),
+            (None, None) => "新建 RAW 分区完成".to_string(),
+        },
+        warnings,
+        bitlocker_status,
+        snapshot_sha256: Some(snapshot.file_sha256),
+        snapshot_matches_live_layout: Some(true),
+        restored_segment_count: None,
+        verified_virtual_disk: Some(live.is_virtual_disk),
+        diagnostics: Some(diagnostics),
+        resize_result: None,
+        shift_result: None,
+        convert_result: None,
+        crud_result: Some(CrudOpResult {
+            operation_tag: "create_partition".to_string(),
+            affected_partition: created_locator,
+            volume_guid: current_vol_guid,
+            effective_drive_letter: effective_letter,
+            applied_label,
+            hidden_state: final_hidden_state,
+            formatted_filesystem: formatted_fs,
+            format_backend_used,
+            partial_state: None,
+            compensation: CompensationStatus::None,
+            compensation_detail: None,
+        }),
+    }
+}
+
+/// Executes `DiskOpKind::FormatPartition` using strictly read-only physical disk inspection,
+/// per-volume BitLocker `NotEncrypted` verification, probe-lock-and-release, and dual-channel format.
+pub fn execute_format_partition<D, L, P, F, C>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    locker: &mut L,
+    prop_backend: &mut P,
+    format_backend: &mut F,
+    crud_backend: &mut C,
+    progress: &ProgressReporter,
+) -> DiskOpReceipt
+where
+    D: BlockDevice,
+    L: VolumeLocker,
+    P: VolumePropertyBackend,
+    F: VolumeFormatBackend,
+    C: PartitionCrudBackend,
+{
+    let DiskOpKind::FormatPartition { target, format } = &plan.operation else {
+        return make_error_receipt(
+            plan,
+            "dispatch",
+            "INVALID_OPERATION",
+            "非 FormatPartition 操作调用了 execute_format_partition".to_string(),
+            HelperBitLockerStatus::Unknown,
+            Vec::new(),
+            None,
+        );
+    };
+
+    progress.report("preflight", 10.0, 0, 100, 0, "正在校验目标卷安全门禁与 BitLocker 状态");
+    let preflight = match run_preflight_guards(plan, device) {
+        Ok(p) => p,
+        Err(rej) => {
+            return make_error_receipt(
+                plan,
+                rej.stage,
+                rej.error_code,
+                rej.message,
+                rej.bitlocker_status,
+                Vec::new(),
+                rej.diagnostics.map(|d| *d),
+            );
+        }
+    };
+    let live = preflight.live;
+    let bitlocker_status = preflight.bitlocker_status;
+    let mut warnings = preflight.warnings;
+    let diagnostics = preflight.diagnostics;
+
+    let target_part = match verify_target_partition_locator(&live, target) {
+        Ok(p) => p,
+        Err(msg) => {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "TARGET_PARTITION_MISMATCH",
+                msg,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+
+    if live
+        .protected_system_offsets
+        .contains(&target.expected_starting_offset)
+        || is_protected_partition_entry(target_part)
+    {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "PROTECTED_SYSTEM_VOLUME_BLOCKED",
+            format!(
+                "目标分区 #{} 属于受保护系统/引导/ESP/MSR/WinRE/页文件/休眠/转储卷，严禁格式化",
+                target.partition_number
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+    if let Err(err) = validate_partition_deletable(target_part) {
+        return make_error_receipt(
+            plan,
+            "topology",
+            err.error_code(),
+            format!("目标分区类型不允许直接格式化：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    if let Ok(self_offsets) = crud_backend.query_self_protected_offsets(plan.target_disk_number) {
+        if self_offsets.contains(&target.expected_starting_offset) {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "REPOSLIM_SELF_VOLUME_BLOCKED",
+                "目标卷存放着 RepoSlim 程序自身或 AppData 数据目录，严禁格式化".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let Some(target_vol) = live
+        .volumes
+        .iter()
+        .find(|v| v.starting_offset == target.expected_starting_offset)
+    else {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "TARGET_VOLUME_NOT_FOUND",
+            format!(
+                "未找到偏移 0x{:X} 对应的联机目标卷，无法格式化",
+                target.expected_starting_offset
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    };
+    if target_vol.is_system_volume || is_volume_c_root(target_vol) {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "PROTECTED_SYSTEM_VOLUME_BLOCKED",
+            "目标卷为系统卷（含 C:），严禁格式化".to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+    if target_vol.extent_count != 1 {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "MULTI_EXTENT_VOLUME_BLOCKED",
+            format!(
+                "目标卷跨越 {} 个物理区间（跨区/跨盘卷），严禁格式化",
+                target_vol.extent_count
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+    if is_volume_locked(target_vol) {
+        return make_error_receipt(
+            plan,
+            "bitlocker",
+            "BITLOCKER_LOCKED_BLOCKED",
+            "目标卷处于 BitLocker 已锁定状态，严禁格式化".to_string(),
+            HelperBitLockerStatus::Locked,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    if format.filesystem == TargetFileSystem::Fat32 {
+        if live.logical_sector_size == 4096
+            && target.expected_partition_length < MIN_FAT32_4KN_PARTITION_BYTES
+        {
+            return make_error_receipt(
+                plan,
+                "geometry",
+                "FAT32_SIZE_OUT_OF_RANGE",
+                "4Kn 磁盘 FAT32 分区最小长度需为 260 MiB".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+        if target.expected_partition_length > MAX_FAT32_PARTITION_BYTES {
+            return make_error_receipt(
+                plan,
+                "geometry",
+                "FAT32_SIZE_OUT_OF_RANGE",
+                "FAT32 目标分区最大长度不得超过 32 GiB".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let vol_guid = ensure_trailing_backslash(&target_vol.volume_guid_path);
+    let drive_letter = canonical_letter_from_mount_points(&target_vol.mount_points);
+
+    // Step A0 invariant: probe lock and IMMEDIATELY release before invoking WMI / format.com.
+    progress.report("lock_probe", 35.0, 30, 100, 0, "正在探锁确认目标卷未被占用（立即释放）");
+    if let Err(err) = locker.probe_lock_unlock(std::slice::from_ref(target_vol)) {
+        return make_error_receipt(
+            plan,
+            "lock_probe",
+            "VOLUME_LOCK_FAILED",
+            format!("格式化前探锁失败，未执行任何写入：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    progress.report("format", 65.0, 60, 100, 0, "正在执行双通道快速格式化");
+    let (backend_used, applied_label, formatted_fs) = match execute_dual_channel_quick_format(
+        &vol_guid,
+        format,
+        prop_backend,
+        format_backend,
+        &mut warnings,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return make_crud_error_receipt(
+                plan,
+                "format",
+                "FORMAT_PARTITION_FAILED",
+                format!("快速格式化失败或中断：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+                Some(CrudOpResult {
+                    operation_tag: "format_partition".to_string(),
+                    affected_partition: Some(*target),
+                    volume_guid: Some(vol_guid),
+                    effective_drive_letter: drive_letter,
+                    applied_label: None,
+                    hidden_state: None,
+                    formatted_filesystem: None,
+                    format_backend_used: None,
+                    partial_state: Some("format_interrupted_volume_may_be_raw".to_string()),
+                    compensation: CompensationStatus::None,
+                    compensation_detail: None,
+                }),
+            );
+        }
+    };
+
+    progress.report("completed", 100.0, 100, 100, 0, "快速格式化完成");
+    DiskOpReceipt {
+        plan_version: PLAN_VERSION,
+        op_id: plan.op_id.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        ok: true,
+        stage: "completed".to_string(),
+        error_code: None,
+        message: format!("已完成快速格式化（{formatted_fs}，通道：{backend_used}）"),
+        warnings,
+        bitlocker_status,
+        snapshot_sha256: None,
+        snapshot_matches_live_layout: Some(true),
+        restored_segment_count: None,
+        verified_virtual_disk: Some(live.is_virtual_disk),
+        diagnostics: Some(diagnostics),
+        resize_result: None,
+        shift_result: None,
+        convert_result: None,
+        crud_result: Some(CrudOpResult {
+            operation_tag: "format_partition".to_string(),
+            affected_partition: Some(*target),
+            volume_guid: Some(vol_guid),
+            effective_drive_letter: drive_letter,
+            applied_label: Some(applied_label),
+            hidden_state: None,
+            formatted_filesystem: Some(formatted_fs),
+            format_backend_used: Some(backend_used),
+            partial_state: None,
+            compensation: CompensationStatus::None,
+            compensation_detail: None,
+        }),
+    }
+}
+
+/// Executes `DiskOpKind::DeletePartition` by removing ONLY the partition table slot (retaining
+/// data-area VBR intact) while holding `FSCTL_LOCK_VOLUME -> Flush -> FSCTL_DISMOUNT_VOLUME`
+/// on the target mounted volume (NEVER `DISK_ATTRIBUTE_OFFLINE`).
+pub fn execute_delete_partition<D, L, R, C>(
+    plan: &DiskOpPlan,
+    device: &mut D,
+    locker: &mut L,
+    resolver: &R,
+    crud_backend: &mut C,
+    progress: &ProgressReporter,
+) -> DiskOpReceipt
+where
+    D: BlockDevice,
+    L: VolumeLocker,
+    R: RollbackPathResolver,
+    C: PartitionCrudBackend,
+{
+    let DiskOpKind::DeletePartition {
+        target,
+        backup_path: backup_path_str,
+    } = &plan.operation
+    else {
+        return make_error_receipt(
+            plan,
+            "dispatch",
+            "INVALID_OPERATION",
+            "非 DeletePartition 操作调用了 execute_delete_partition".to_string(),
+            HelperBitLockerStatus::Unknown,
+            Vec::new(),
+            None,
+        );
+    };
+
+    progress.report("preflight", 10.0, 0, 100, 0, "正在校验目标分区安全门禁与整盘 BitLocker 状态");
+    let preflight = match run_preflight_guards(plan, device) {
+        Ok(p) => p,
+        Err(rej) => {
+            return make_error_receipt(
+                plan,
+                rej.stage,
+                rej.error_code,
+                rej.message,
+                rej.bitlocker_status,
+                Vec::new(),
+                rej.diagnostics.map(|d| *d),
+            );
+        }
+    };
+    let live = preflight.live;
+    let bitlocker_status = preflight.bitlocker_status;
+    let warnings = preflight.warnings;
+    let diagnostics = preflight.diagnostics;
+
+    let backup_path = Path::new(backup_path_str);
+    match crud_backend.check_incomplete_shift_journal(
+        plan.target_disk_number,
+        &live.fingerprint,
+        backup_path.parent(),
+    ) {
+        Ok(Some(detail)) => {
+            return make_error_receipt(
+                plan,
+                "preflight",
+                "INCOMPLETE_SHIFT_JOURNAL_BLOCKED",
+                detail,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "preflight",
+                "INCOMPLETE_SHIFT_JOURNAL_CHECK_FAILED",
+                format!("核验 .rslim-shiftjournal 状态失败（Fail-Closed）：{err}"),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let target_part = match verify_target_partition_locator(&live, target) {
+        Ok(p) => p,
+        Err(msg) => {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "TARGET_PARTITION_MISMATCH",
+                msg,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+
+    if let Err(err) = validate_partition_deletable(target_part) {
+        return make_error_receipt(
+            plan,
+            "topology",
+            err.error_code(),
+            err.to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    if live
+        .protected_system_offsets
+        .contains(&target.expected_starting_offset)
+        || is_protected_partition_entry(target_part)
+    {
+        return make_error_receipt(
+            plan,
+            "topology",
+            "PROTECTED_SYSTEM_VOLUME_BLOCKED",
+            format!(
+                "目标分区 #{} 属于受保护系统/引导/ESP/MSR/WinRE/页文件/休眠/转储卷，严禁删除",
+                target.partition_number
+            ),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    if let Ok(self_offsets) = crud_backend.query_self_protected_offsets(plan.target_disk_number) {
+        if self_offsets.contains(&target.expected_starting_offset) {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "REPOSLIM_SELF_VOLUME_BLOCKED",
+                "目标卷存放着 RepoSlim 程序自身或 AppData 数据目录，严禁删除".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let target_vol_opt = live
+        .volumes
+        .iter()
+        .find(|v| v.starting_offset == target.expected_starting_offset)
+        .cloned();
+    if let Some(ref vol) = target_vol_opt {
+        if vol.is_system_volume || is_volume_c_root(vol) {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "PROTECTED_SYSTEM_VOLUME_BLOCKED",
+                "目标卷为系统卷（含 C:），严禁删除".to_string(),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+        if vol.extent_count != 1 {
+            return make_error_receipt(
+                plan,
+                "topology",
+                "MULTI_EXTENT_VOLUME_BLOCKED",
+                format!(
+                    "目标卷跨越 {} 个物理区间（跨区/跨盘卷），严禁删除",
+                    vol.extent_count
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    // Validate backup path (forbids storing `.rslim-diskbak` on the deleted partition itself!).
+    let affected_slice: &[LiveVolumeInfo] = match target_vol_opt {
+        Some(ref v) => std::slice::from_ref(v),
+        None => &[],
+    };
+    let ctx = match resolver.resolve_backup_path(
+        backup_path,
+        plan.target_disk_number,
+        affected_slice,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "rollback_policy",
+                "BACKUP_PATH_RESOLVE_FAILED",
+                err,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+    if let Err(err) = evaluate_rollback_policy(plan.rollback_scope, &ctx) {
+        return make_error_receipt(
+            plan,
+            "rollback_policy",
+            "ROLLBACK_POLICY_REJECTED",
+            err.to_string(),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    progress.report("snapshot", 30.0, 25, 100, 0, "正在捕获删除前 .rslim-diskbak 快照");
+    let (encoded_snap, snapshot) = match capture_metadata_snapshot(plan, device, &live) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return make_error_receipt(
+                plan,
+                "snapshot",
+                "SNAPSHOT_CAPTURE_FAILED",
+                err,
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    };
+    if let Err(err) =
+        persist_snapshot_atomically(backup_path, &encoded_snap, &snapshot.file_sha256)
+    {
+        return make_error_receipt(
+            plan,
+            "snapshot",
+            "SNAPSHOT_PERSIST_FAILED",
+            err,
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    // Lock & dismount ONLY the target mounted volume before removing its partition table slot.
+    let locked_token = if !affected_slice.is_empty() {
+        progress.report("lock", 50.0, 45, 100, 0, "正在联机锁卷并卸载目标卷");
+        match locker.lock_and_dismount_all(affected_slice) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                return make_error_receipt(
+                    plan,
+                    "lock",
+                    "VOLUME_LOCK_FAILED",
+                    format!("目标卷锁卷/卸载失败，未修改分区表：{err}"),
+                    bitlocker_status,
+                    warnings,
+                    Some(diagnostics),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    progress.report("table_write", 70.0, 65, 100, 0, "正在移除分区表槽位（保留数据区 VBR）");
+    if let Err(err) = crud_backend.delete_partition_in_table(target) {
+        drop(locked_token);
+        return make_error_receipt(
+            plan,
+            "table_write",
+            "DELETE_PARTITION_TABLE_WRITE_FAILED",
+            format!("删除分区表槽位失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+    if let Err(err) = device.flush() {
+        drop(locked_token);
+        return make_error_receipt(
+            plan,
+            "flush",
+            "DISK_FLUSH_FAILED",
+            format!("FlushFileBuffers(hDisk) 失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    // Release target volume lock BEFORE telling the kernel to rescan the partition table.
+    drop(locked_token);
+
+    if let Err(err) = device.update_properties() {
+        return make_error_receipt(
+            plan,
+            "refresh",
+            "UPDATE_PROPERTIES_FAILED",
+            format!("IOCTL_DISK_UPDATE_PROPERTIES 失败：{err}"),
+            bitlocker_status,
+            warnings,
+            Some(diagnostics),
+        );
+    }
+
+    // Confirm target offset disappeared from live partition table.
+    if let Ok((_, _, live_parts)) = device.query_live_layout_brief() {
+        if live_parts.iter().any(|p| {
+            !p.is_mbr_extended_container
+                && !p.is_mbr_ebr_link
+                && p.starting_offset == target.expected_starting_offset
+                && p.partition_length == target.expected_partition_length
+        }) {
+            return make_error_receipt(
+                plan,
+                "verify",
+                "DELETE_PARTITION_VERIFY_FAILED",
+                format!(
+                    "回查发现目标分区 #{}（偏移 0x{:X}）仍存在于内核分区表中",
+                    target.partition_number, target.expected_starting_offset
+                ),
+                bitlocker_status,
+                warnings,
+                Some(diagnostics),
+            );
+        }
+    }
+
+    let vol_guid = target_vol_opt
+        .as_ref()
+        .map(|v| ensure_trailing_backslash(&v.volume_guid_path));
+    let old_letter = target_vol_opt
+        .as_ref()
+        .and_then(|v| canonical_letter_from_mount_points(&v.mount_points));
+    progress.report("completed", 100.0, 100, 100, 0, "安全删除分区表槽位完成");
+    DiskOpReceipt {
+        plan_version: PLAN_VERSION,
+        op_id: plan.op_id.clone(),
+        plan_sha256: plan.plan_sha256.clone(),
+        ok: true,
+        stage: "completed".to_string(),
+        error_code: None,
+        message: format!(
+            "已安全移除分区 #{} 表项（数据区 VBR 原样保留），快照已落盘",
+            target.partition_number
+        ),
+        warnings,
+        bitlocker_status,
+        snapshot_sha256: Some(snapshot.file_sha256),
+        snapshot_matches_live_layout: Some(true),
+        restored_segment_count: None,
+        verified_virtual_disk: Some(live.is_virtual_disk),
+        diagnostics: Some(diagnostics),
+        resize_result: None,
+        shift_result: None,
+        convert_result: None,
+        crud_result: Some(CrudOpResult {
+            operation_tag: "delete_partition".to_string(),
+            affected_partition: Some(*target),
+            volume_guid: vol_guid,
+            effective_drive_letter: old_letter,
+            applied_label: None,
+            hidden_state: None,
+            formatted_filesystem: target_vol_opt.and_then(|v| v.filesystem),
             format_backend_used: None,
             partial_state: None,
             compensation: CompensationStatus::None,

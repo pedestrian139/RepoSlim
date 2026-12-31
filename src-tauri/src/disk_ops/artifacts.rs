@@ -15,9 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use diskops_proto::{
+    check_delete_partition_snapshot_restore_eligibility,
     check_snapshot_restore_against_live_partitions, decode_and_verify_shift_journal,
     decode_and_verify_snapshot, verify_journal_hardware_compat, verify_snapshot_hardware_compat,
-    DiskFingerprint, LiveOnlinePartitionSpan, PartitionStyle, ShiftJournalPhase,
+    DiskFingerprint, LiveOnlinePartitionSpan, PartitionStyle, ShiftJournalPhase, SnapshotSourceOp,
     MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, SHIFT_JOURNAL_EXTENSION, SNAPSHOT_EXTENSION,
 };
 
@@ -54,6 +55,8 @@ pub struct LiveDiskMatchTarget {
     pub fingerprint: Option<DiskFingerprint>,
     pub is_hybrid_or_corrupt: bool,
     pub live_online_partitions: Vec<LiveOnlinePartitionSpan>,
+    pub is_system_disk: bool,
+    pub live_all_partition_spans: Vec<(u64, u64)>,
 }
 
 /// Summary DTO for a discovered `.rslim-diskbak` snapshot file.
@@ -80,6 +83,8 @@ pub struct SnapshotArtifactSummary {
     pub hardware_match: ArtifactHardwareMatch,
     pub hardware_match_reason: Option<String>,
     pub can_execute: bool,
+    #[serde(default)]
+    pub source_operation: Option<SnapshotSourceOp>,
 }
 
 /// Summary DTO for a discovered `.rslim-shiftjournal` crash-resume journal file.
@@ -387,6 +392,7 @@ where
                     hardware_match: ArtifactHardwareMatch::Unchecked,
                     hardware_match_reason: None,
                     can_execute: false,
+                    source_operation: None,
                 };
             }
         };
@@ -402,19 +408,65 @@ where
                         live.disk_length_bytes,
                         live.serial_number.as_deref(),
                     ) {
-                        Ok(()) => match check_snapshot_restore_against_live_partitions(
-                            &snapshot,
-                            live.partition_style,
-                            live.is_hybrid_or_corrupt,
-                            &live.live_online_partitions,
-                        ) {
-                            Ok(()) => (ArtifactHardwareMatch::Matched, None, false),
-                            Err(conflict) => (
-                                ArtifactHardwareMatch::Matched,
-                                Some(conflict.to_string()),
-                                true,
-                            ),
-                        },
+                        Ok(()) => {
+                            let live_matches_exact = live
+                                .fingerprint
+                                .as_ref()
+                                .is_some_and(|fp| m.fingerprint.verify_against(fp).is_ok());
+                            if m.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                                && live.is_system_disk
+                            {
+                                (
+                                    ArtifactHardwareMatch::Matched,
+                                    Some("系统盘产生的 DeletePartition 快照禁止原地整表恢复（仅限取证参考）".to_string()),
+                                    true,
+                                )
+                            } else if m.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                                && !live.is_hybrid_or_corrupt
+                                && !matches!(
+                                    live.partition_style,
+                                    PartitionStyle::Raw | PartitionStyle::Unknown
+                                )
+                            {
+                                if let Err(msg) =
+                                    check_delete_partition_snapshot_restore_eligibility(
+                                        &snapshot,
+                                        &live.live_all_partition_spans,
+                                        live_matches_exact,
+                                    )
+                                {
+                                    (ArtifactHardwareMatch::Matched, Some(msg), true)
+                                } else {
+                                    match check_snapshot_restore_against_live_partitions(
+                                        &snapshot,
+                                        live.partition_style,
+                                        live.is_hybrid_or_corrupt,
+                                        &live.live_online_partitions,
+                                    ) {
+                                        Ok(()) => (ArtifactHardwareMatch::Matched, None, false),
+                                        Err(conflict) => (
+                                            ArtifactHardwareMatch::Matched,
+                                            Some(conflict.to_string()),
+                                            true,
+                                        ),
+                                    }
+                                }
+                            } else {
+                                match check_snapshot_restore_against_live_partitions(
+                                    &snapshot,
+                                    live.partition_style,
+                                    live.is_hybrid_or_corrupt,
+                                    &live.live_online_partitions,
+                                ) {
+                                    Ok(()) => (ArtifactHardwareMatch::Matched, None, false),
+                                    Err(conflict) => (
+                                        ArtifactHardwareMatch::Matched,
+                                        Some(conflict.to_string()),
+                                        true,
+                                    ),
+                                }
+                            }
+                        }
                         Err(e) => (ArtifactHardwareMatch::Mismatched, Some(e.to_string()), false),
                     },
                     None => (
@@ -448,6 +500,7 @@ where
                 hardware_match,
                 hardware_match_reason,
                 can_execute,
+                source_operation: m.source_operation,
             }
         }
         Err(err) => SnapshotArtifactSummary {
@@ -471,6 +524,7 @@ where
             hardware_match: ArtifactHardwareMatch::Unchecked,
             hardware_match_reason: None,
             can_execute: false,
+            source_operation: None,
         },
     }
 }
@@ -893,6 +947,8 @@ mod tests {
                 fingerprint: Some(sample_fingerprint(Some("VHD-SN-3"))),
                 is_hybrid_or_corrupt: false,
                 live_online_partitions: Vec::new(),
+                is_system_disk: false,
+                live_all_partition_spans: Vec::new(),
             })
         })
         .expect("scan must succeed");
@@ -935,6 +991,8 @@ mod tests {
                 fingerprint: None,
                 is_hybrid_or_corrupt: false,
                 live_online_partitions: Vec::new(),
+                is_system_disk: false,
+                live_all_partition_spans: Vec::new(),
             })
         })
         .expect("mismatch scan");
@@ -1008,6 +1066,8 @@ mod tests {
                     effective_length: 150 * 1024 * 1024,
                     filesystem: Some("NTFS".to_string()),
                 }],
+                is_system_disk: false,
+                live_all_partition_spans: vec![(1024 * 1024, 150 * 1024 * 1024)],
             })
         })
         .expect("scan grown");
@@ -1020,5 +1080,60 @@ mod tests {
         fs::write(&big_path, vec![0u8; 64]).expect("write big");
         assert!(read_artifact_bytes_bounded(&big_path, 32).is_err());
         assert_eq!(read_artifact_bytes_bounded(&big_path, 64).unwrap().0.len(), 64);
+    }
+
+    #[test]
+    fn scanner_marks_system_disk_delete_partition_snapshot_forensic_only() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (bytes, _) = build_and_encode_snapshot(SnapshotBuildInput {
+            created_at_unix_ms: 1_700_000_000_000,
+            op_id: "del-sys-snap".to_string(),
+            target_disk_number: 0,
+            disk_length_bytes: 128 * 1024 * 1024,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            partition_style: PartitionStyle::Gpt,
+            fingerprint: sample_fingerprint(Some("SYS-SN-0")),
+            is_virtual_disk: true,
+            partition_offsets: vec![1024 * 1024],
+            source_operation: Some(SnapshotSourceOp::DeletePartition),
+            partition_geometries: vec![diskops_proto::SnapshotPartitionGeometry {
+                partition_number: 1,
+                starting_offset: 1024 * 1024,
+                partition_length: 64 * 1024 * 1024,
+            }],
+            raw_segments: vec![(SegmentKind::MbrLba0, 0, vec![0u8; 512])],
+        })
+        .expect("encode snapshot");
+        fs::write(tmp.path().join("del_sys.rslim-diskbak"), bytes).expect("write");
+
+        let scan = scan_recovery_artifacts_in_dir(tmp.path(), tmp.path(), None, |disk| {
+            (disk == 0).then(|| LiveDiskMatchTarget {
+                physical_index: 0,
+                disk_length_bytes: 128 * 1024 * 1024,
+                logical_sector_size: 512,
+                partition_style: PartitionStyle::Gpt,
+                serial_number: Some("SYS-SN-0".to_string()),
+                is_virtual_disk: true,
+                fingerprint: Some(sample_fingerprint(Some("SYS-SN-0"))),
+                is_hybrid_or_corrupt: false,
+                live_online_partitions: Vec::new(),
+                is_system_disk: true,
+                live_all_partition_spans: Vec::new(),
+            })
+        })
+        .expect("scan");
+
+        assert_eq!(scan.snapshots.len(), 1);
+        assert!(!scan.snapshots[0].can_execute);
+        assert_eq!(
+            scan.snapshots[0].source_operation,
+            Some(SnapshotSourceOp::DeletePartition)
+        );
+        assert!(scan.snapshots[0]
+            .hardware_match_reason
+            .as_deref()
+            .unwrap()
+            .contains("取证"));
     }
 }

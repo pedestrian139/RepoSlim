@@ -1,6 +1,8 @@
 //! Read-only single-level live directory browser for unmounted partition candidates.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::types::{CandidateFsKind, LiveDirEntry, LiveDirListing, PartSearchError};
 use crate::recovery::exfat::bpb::ExfatBpb;
@@ -18,19 +20,26 @@ use crate::recovery::fat32::scanner::{
 };
 use crate::recovery::image::PartitionSliceReader;
 use crate::recovery::ntfs::bpb::NtfsBpb;
+use crate::recovery::ntfs::lznt1::{decompress_lznt1_unit, validate_compression_unit, Lznt1Error};
 use crate::recovery::ntfs::mft::{
     apply_usa_fixup, decode_data_runs, map_runs_offset, ntfs_filetime_to_unix_ms,
-    parse_attribute_list_entries, parse_mft_record_raw, read_runs_into_vec, AttributeListSource,
-    DataRun, MftTable, ATTR_ATTRIBUTE_LIST, ATTR_END_MARKER, MAX_ATTR_LIST_BYTES,
+    parse_attribute_list_entries, parse_mft_record_raw, read_runs_into_vec,
+    resolve_complete_record, AttributeListSource, DataRun, DataRunCursor, MftParseError, MftTable,
+    ResolvedData, ATTR_ATTRIBUTE_LIST, ATTR_END_MARKER, MAX_ATTR_LIST_BYTES,
     MAX_DATA_RUNS_PER_FILE, MAX_EXTENSION_RECORDS, MFT_FLAG_DIRECTORY, MFT_RECORD_ROOT_DIR,
     USA_STRIDE_BYTES,
 };
-use crate::recovery::reader::{read_exact_unaligned, ReadFault, VolumeReader};
+use crate::recovery::ntfs::scanner::{
+    write_phys_chunk_with_fallback, write_zeros, DataEncoding, ExtractError,
+};
+use crate::recovery::reader::{read_exact_unaligned, AlignedBuffer, ReadFault, VolumeReader};
 
 pub const MAX_LIVE_DIR_ENTRIES: usize = 1000;
 pub const MAX_NTFS_INDX_BLOCKS: usize = 64;
 const MAX_FAT_DIR_CLUSTERS: usize = 256;
 const FAT_CACHE_WINDOW_BYTES: usize = 64 * 1024;
+const LIVE_STREAM_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+const LIVE_CLUSTER_BATCH_CAP: usize = 1024;
 
 const ATTR_VOLUME_NAME: u32 = 0x60;
 const ATTR_INDEX_ROOT: u32 = 0x90;
@@ -1144,5 +1153,794 @@ pub fn browse_candidate_directory(
         CandidateFsKind::Exfat => browse_exfat(&mut part_reader, dir_node_id, dir_no_fat_chain),
         CandidateFsKind::Fat32 => browse_fat32(&mut part_reader, dir_node_id),
         _ => Err(PartSearchError::UnsupportedFs(fs_kind)),
+    }
+}
+
+/// Target metadata identifying a single active file inside a partition candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFileReadTarget {
+    /// NTFS FRN, or exFAT / FAT32 starting cluster number.
+    pub node_id: u64,
+    /// Expected logical file length in bytes (ignored for NTFS, which reads `$DATA` directly).
+    pub file_size: u64,
+    /// exFAT stream flag indicating contiguous clusters without consulting the FAT table.
+    pub no_fat_chain: bool,
+}
+
+/// Byte-accounting summary returned after streaming a single active file read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFileReadReport {
+    pub bytes_written: u64,
+    pub bad_bytes: u64,
+    pub fixup_degraded: bool,
+}
+
+fn read_allocated_runs_exact(
+    reader: &mut dyn VolumeReader,
+    bpb: &NtfsBpb,
+    runs: &[DataRun],
+    out: &mut Vec<u8>,
+) -> Result<(), ReadFault> {
+    let bpc = u64::from(bpb.bytes_per_cluster);
+    out.clear();
+    for run in runs {
+        let Some(lcn) = run.lcn else {
+            continue;
+        };
+        let byte_len_u64 = run
+            .cluster_count
+            .checked_mul(bpc)
+            .ok_or(ReadFault::OutOfBounds {
+                offset: lcn,
+                len: 0,
+                volume_size: bpb.volume_size_bytes,
+            })?;
+        let byte_len = usize::try_from(byte_len_u64).map_err(|_| ReadFault::OutOfBounds {
+            offset: lcn,
+            len: 0,
+            volume_size: bpb.volume_size_bytes,
+        })?;
+        let phys_off = bpb
+            .lcn_to_byte_offset(lcn)
+            .ok_or(ReadFault::OutOfBounds {
+                offset: lcn,
+                len: byte_len,
+                volume_size: bpb.volume_size_bytes,
+            })?;
+        let start = out.len();
+        out.resize(start + byte_len, 0);
+        read_exact_unaligned(reader, phys_off, &mut out[start..start + byte_len])?;
+    }
+    Ok(())
+}
+
+fn stream_ntfs_live_file<W: Write, F: FnMut(u64)>(
+    part_reader: &mut dyn VolumeReader,
+    partition_length: u64,
+    disk_sector_size: u32,
+    frn: u64,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    mut on_bytes_written: F,
+) -> Result<LiveFileReadReport, ExtractError> {
+    let (bpb, _) = parse_ntfs_bpb_for_browse(part_reader, partition_length, disk_sector_size)
+        .map_err(|e| ExtractError::Parse(e.to_string()))?;
+    let mft = MftTable::load(part_reader, &bpb)
+        .map_err(|e| ExtractError::Parse(format!("NTFS $MFT 加载失败：{e}")))?;
+
+    let raw = mft.read_record(part_reader, frn).map_err(|err| match err {
+        ReadFault::Disconnected { message } => ExtractError::Disconnected(message),
+        ReadFault::Cancelled => ExtractError::Cancelled,
+        other => ExtractError::Io(other.to_string()),
+    })?;
+    let base = parse_mft_record_raw(&raw, frn).map_err(|e| ExtractError::Parse(e.to_string()))?;
+    if !base.is_in_use() {
+        return Err(ExtractError::Parse(format!(
+            "FRN {frn} 当前不是在用文件记录"
+        )));
+    }
+    if base.is_directory() {
+        return Err(ExtractError::Parse(format!(
+            "FRN {frn} 是目录记录，不支持按文件导出"
+        )));
+    }
+
+    let resolved =
+        resolve_complete_record(&mft, part_reader, &bpb, base).map_err(|err| match err {
+            MftParseError::ReadFailed(ReadFault::Disconnected { message }) => {
+                ExtractError::Disconnected(message)
+            }
+            MftParseError::ReadFailed(ReadFault::Cancelled) => ExtractError::Cancelled,
+            other => ExtractError::Parse(other.to_string()),
+        })?;
+
+    if resolved.is_encrypted {
+        return Err(ExtractError::UnsupportedEncoding(DataEncoding::EncryptedEfs));
+    }
+    if resolved.is_wof {
+        return Err(ExtractError::UnsupportedEncoding(
+            DataEncoding::WofCompressed,
+        ));
+    }
+
+    let target_size = resolved.real_size.min(partition_length);
+    let mut bytes_written = 0u64;
+    let mut bad_bytes = 0u64;
+
+    match resolved.data {
+        ResolvedData::MissingMapping => return Err(ExtractError::MissingDataMapping),
+        ResolvedData::Empty => {
+            if target_size > 0 {
+                return Err(ExtractError::MissingDataMapping);
+            }
+            on_bytes_written(0);
+        }
+        ResolvedData::Resident(bytes) => {
+            let take = usize::try_from(target_size)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            writer
+                .write_all(&bytes[..take])
+                .map_err(|e| ExtractError::Io(e.to_string()))?;
+            bytes_written += take as u64;
+            if bytes_written < target_size {
+                bytes_written += write_zeros(writer, target_size - bytes_written)?;
+            }
+            on_bytes_written(bytes_written);
+        }
+        ResolvedData::NonResident {
+            runs,
+            initialized_size,
+            compression_unit,
+        } => {
+            let valid_len = initialized_size.min(target_size);
+            let cu_cfg = if resolved.is_compressed_lznt1 {
+                validate_compression_unit(compression_unit, bpb.bytes_per_cluster)
+                    .map_err(|e| ExtractError::Parse(e.to_string()))?
+            } else {
+                None
+            };
+
+            let sector = part_reader.sector_size().max(512);
+            let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
+            let sector_usize = usize::try_from(sector).unwrap_or(512);
+            let chunk_cap =
+                LIVE_STREAM_CHUNK_MAX_BYTES - (LIVE_STREAM_CHUNK_MAX_BYTES % sector_usize);
+            let mut staging = AlignedBuffer::new(chunk_cap.max(sector_usize), align)
+                .map_err(ExtractError::Io)?;
+
+            if let Some((cu_clusters, cu_bytes)) = cu_cfg {
+                let cu_bytes_u64 = cu_bytes as u64;
+                let mut cu_vcn = 0u64;
+                let mut file_pos = 0u64;
+                let mut raw_cu = Vec::new();
+                let mut run_cursor = DataRunCursor::new(&runs);
+                let mut cu_runs = Vec::new();
+
+                while file_pos < valid_len {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    let cu_need = (valid_len - file_pos).min(cu_bytes_u64);
+                    run_cursor.slice_vcn_window(cu_vcn, cu_clusters, &mut cu_runs);
+
+                    if cu_runs.is_empty() || cu_runs.iter().all(|r| r.lcn.is_none()) {
+                        bytes_written += write_zeros(writer, cu_need)?;
+                    } else if cu_runs.iter().all(|r| r.lcn.is_some()) {
+                        let mut cu_pos = 0u64;
+                        let mut cu_cursor = DataRunCursor::new(&cu_runs);
+                        while cu_pos < cu_need {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                return Err(ExtractError::Cancelled);
+                            }
+                            let Some((phys_opt, avail)) =
+                                cu_cursor.map_offset(bpb.bytes_per_cluster, cu_pos)
+                            else {
+                                break;
+                            };
+                            let step = (cu_need - cu_pos).min(avail).min(chunk_cap as u64);
+                            let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                            if let Some(phys_off) = phys_opt {
+                                let (w, bad) = write_phys_chunk_with_fallback(
+                                    part_reader,
+                                    phys_off,
+                                    step_usize,
+                                    &mut staging,
+                                    writer,
+                                )?;
+                                bytes_written += w;
+                                bad_bytes += bad;
+                            } else {
+                                bytes_written += write_zeros(writer, step)?;
+                            }
+                            cu_pos += step;
+                        }
+                        if cu_pos < cu_need {
+                            bytes_written += write_zeros(writer, cu_need - cu_pos)?;
+                        }
+                    } else {
+                        let mut seen_sparse = false;
+                        let mut malformed_layout = false;
+                        for r in &cu_runs {
+                            if r.lcn.is_none() {
+                                seen_sparse = true;
+                            } else if seen_sparse {
+                                malformed_layout = true;
+                                break;
+                            }
+                        }
+                        if malformed_layout {
+                            bytes_written += write_zeros(writer, cu_need)?;
+                            bad_bytes += cu_need;
+                        } else {
+                            let alloc_runs: Vec<DataRun> =
+                                cu_runs.iter().copied().filter(|r| r.lcn.is_some()).collect();
+                            match read_allocated_runs_exact(
+                                part_reader,
+                                &bpb,
+                                &alloc_runs,
+                                &mut raw_cu,
+                            ) {
+                                Ok(()) => match decompress_lznt1_unit(&raw_cu, cu_bytes) {
+                                    Ok(decompressed) => {
+                                        let need_usize = usize::try_from(cu_need)
+                                            .unwrap_or(decompressed.len());
+                                        let take = decompressed.len().min(need_usize);
+                                        if take > 0 {
+                                            writer
+                                                .write_all(&decompressed[..take])
+                                                .map_err(|e| ExtractError::Io(e.to_string()))?;
+                                            bytes_written += take as u64;
+                                        }
+                                        if (take as u64) < cu_need {
+                                            bytes_written +=
+                                                write_zeros(writer, cu_need - take as u64)?;
+                                        }
+                                    }
+                                    Err(Lznt1Error::CorruptedLznt1(_)) => {
+                                        bytes_written += write_zeros(writer, cu_need)?;
+                                        bad_bytes += cu_need;
+                                    }
+                                    Err(other) => {
+                                        return Err(ExtractError::Parse(other.to_string()));
+                                    }
+                                },
+                                Err(ReadFault::Disconnected { message }) => {
+                                    return Err(ExtractError::Disconnected(message));
+                                }
+                                Err(ReadFault::Cancelled) => {
+                                    return Err(ExtractError::Cancelled);
+                                }
+                                Err(_) => {
+                                    bytes_written += write_zeros(writer, cu_need)?;
+                                    bad_bytes += cu_need;
+                                }
+                            }
+                        }
+                    }
+
+                    file_pos += cu_need;
+                    cu_vcn = cu_vcn.saturating_add(cu_clusters);
+                    on_bytes_written(bytes_written);
+                }
+            } else {
+                let mut file_pos = 0u64;
+                let mut run_cursor = DataRunCursor::new(&runs);
+                while file_pos < valid_len {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    let Some((phys_opt, avail)) =
+                        run_cursor.map_offset(bpb.bytes_per_cluster, file_pos)
+                    else {
+                        break;
+                    };
+                    let step = (valid_len - file_pos).min(avail).min(chunk_cap as u64);
+                    let step_usize = usize::try_from(step).unwrap_or(chunk_cap);
+                    if let Some(phys_off) = phys_opt {
+                        let (w, bad) = write_phys_chunk_with_fallback(
+                            part_reader,
+                            phys_off,
+                            step_usize,
+                            &mut staging,
+                            writer,
+                        )?;
+                        bytes_written += w;
+                        bad_bytes += bad;
+                    } else {
+                        bytes_written += write_zeros(writer, step)?;
+                    }
+                    file_pos += step;
+                    on_bytes_written(bytes_written);
+                }
+            }
+
+            if bytes_written < target_size {
+                bytes_written += write_zeros(writer, target_size - bytes_written)?;
+                on_bytes_written(bytes_written);
+            }
+        }
+    }
+
+    Ok(LiveFileReadReport {
+        bytes_written,
+        bad_bytes,
+        fixup_degraded: resolved.fixup_degraded,
+    })
+}
+
+fn parse_exfat_bpb_with_backup(
+    part_reader: &mut dyn VolumeReader,
+    partition_length: u64,
+    disk_sector_size: u32,
+) -> Result<ExfatBpb, ExtractError> {
+    let mut boot = [0u8; 512];
+    if read_exact_unaligned(part_reader, 0, &mut boot).is_ok() {
+        if let Ok(bpb) = ExfatBpb::parse(&boot) {
+            return Ok(bpb);
+        }
+    }
+    let backup_off = 12u64.saturating_mul(u64::from(disk_sector_size));
+    if partition_length >= backup_off.saturating_add(512)
+        && read_exact_unaligned(part_reader, backup_off, &mut boot).is_ok()
+    {
+        if let Ok(bpb) = ExfatBpb::parse(&boot) {
+            return Ok(bpb);
+        }
+    }
+    Err(ExtractError::Parse(
+        "无法解析 exFAT 主或备份 VBR".to_string(),
+    ))
+}
+
+fn parse_fat32_bpb_with_backup(
+    part_reader: &mut dyn VolumeReader,
+    partition_length: u64,
+    disk_sector_size: u32,
+) -> Result<Fat32Bpb, ExtractError> {
+    let mut boot = [0u8; 512];
+    if read_exact_unaligned(part_reader, 0, &mut boot).is_ok() {
+        if let Ok(bpb) = Fat32Bpb::parse(&boot) {
+            return Ok(bpb);
+        }
+    }
+    let backup_off = 6u64.saturating_mul(u64::from(disk_sector_size));
+    if partition_length >= backup_off.saturating_add(512)
+        && read_exact_unaligned(part_reader, backup_off, &mut boot).is_ok()
+    {
+        if let Ok(bpb) = Fat32Bpb::parse(&boot) {
+            return Ok(bpb);
+        }
+    }
+    Err(ExtractError::Parse(
+        "无法解析 FAT32 主或备份 VBR".to_string(),
+    ))
+}
+
+struct ClusterStreamCtx<'a> {
+    bpc_u64: u64,
+    chunk_cap: usize,
+    staging: &'a mut AlignedBuffer,
+    target_size: u64,
+    bytes_written: u64,
+    bad_bytes: u64,
+    cancel_flag: &'a AtomicBool,
+}
+
+fn stream_cluster_batch<W: Write, F: FnMut(u64)>(
+    part_reader: &mut dyn VolumeReader,
+    batch: &[u32],
+    ctx: &mut ClusterStreamCtx<'_>,
+    cluster_to_offset: impl Fn(u32) -> Option<u64>,
+    writer: &mut W,
+    on_bytes_written: &mut F,
+) -> Result<bool, ExtractError> {
+    let mut idx = 0usize;
+    while idx < batch.len() && ctx.bytes_written < ctx.target_size {
+        if ctx.cancel_flag.load(Ordering::SeqCst) {
+            return Err(ExtractError::Cancelled);
+        }
+        let start_cluster = batch[idx];
+        let Some(start_off) = cluster_to_offset(start_cluster) else {
+            return Ok(false);
+        };
+        let mut run_clusters = 1u64;
+        while idx + (run_clusters as usize) < batch.len()
+            && batch[idx + (run_clusters as usize)]
+                == start_cluster.saturating_add(run_clusters as u32)
+            && run_clusters.saturating_add(1).saturating_mul(ctx.bpc_u64) <= ctx.chunk_cap as u64
+        {
+            run_clusters += 1;
+        }
+        let run_take =
+            (ctx.target_size - ctx.bytes_written).min(run_clusters.saturating_mul(ctx.bpc_u64));
+        let mut in_run = 0u64;
+        while in_run < run_take {
+            if ctx.cancel_flag.load(Ordering::SeqCst) {
+                return Err(ExtractError::Cancelled);
+            }
+            let step = (run_take - in_run).min(ctx.chunk_cap as u64);
+            let step_usize = usize::try_from(step).unwrap_or(ctx.chunk_cap);
+            let (w, bad) = write_phys_chunk_with_fallback(
+                part_reader,
+                start_off.saturating_add(in_run),
+                step_usize,
+                ctx.staging,
+                writer,
+            )?;
+            ctx.bytes_written += w;
+            ctx.bad_bytes += bad;
+            in_run += step;
+            on_bytes_written(ctx.bytes_written);
+        }
+        idx += run_clusters as usize;
+    }
+    Ok(true)
+}
+
+fn stream_exfat_live_file<W: Write, F: FnMut(u64)>(
+    part_reader: &mut dyn VolumeReader,
+    partition_length: u64,
+    disk_sector_size: u32,
+    target: &LiveFileReadTarget,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    mut on_bytes_written: F,
+) -> Result<LiveFileReadReport, ExtractError> {
+    if target.file_size > partition_length {
+        return Err(ExtractError::Parse(format!(
+            "exFAT 文件大小（{}）超出候选分区边界（{}）",
+            target.file_size, partition_length
+        )));
+    }
+    let bpb = parse_exfat_bpb_with_backup(part_reader, partition_length, disk_sector_size)?;
+    if target.file_size == 0 {
+        on_bytes_written(0);
+        return Ok(LiveFileReadReport {
+            bytes_written: 0,
+            bad_bytes: 0,
+            fixup_degraded: false,
+        });
+    }
+    let first_cluster = u32::try_from(target.node_id)
+        .map_err(|_| ExtractError::Parse(format!("无效的 exFAT 起始簇：{}", target.node_id)))?;
+    if !bpb.is_valid_cluster(first_cluster) {
+        return Err(ExtractError::MissingDataMapping);
+    }
+
+    let bpc_u64 = u64::from(bpb.bytes_per_cluster);
+    let needed_clusters = target.file_size.div_ceil(bpc_u64);
+    if needed_clusters > u64::from(bpb.cluster_count) {
+        return Err(ExtractError::Parse(
+            "exFAT 文件所需簇数超出卷总簇数".to_string(),
+        ));
+    }
+
+    let sector = part_reader.sector_size().max(512);
+    let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
+    let sector_usize = usize::try_from(sector).unwrap_or(512);
+    let chunk_cap = LIVE_STREAM_CHUNK_MAX_BYTES - (LIVE_STREAM_CHUNK_MAX_BYTES % sector_usize);
+    let mut staging =
+        AlignedBuffer::new(chunk_cap.max(sector_usize), align).map_err(ExtractError::Io)?;
+
+    let mut fat = LocalExfatFatCache::new();
+    let mut batch = Vec::with_capacity(LIVE_CLUSTER_BATCH_CAP);
+    let mut ctx = ClusterStreamCtx {
+        bpc_u64,
+        chunk_cap,
+        staging: &mut staging,
+        target_size: target.file_size,
+        bytes_written: 0,
+        bad_bytes: 0,
+        cancel_flag,
+    };
+    let mut yielded = 0u64;
+    let mut cur_opt = Some(first_cluster);
+    // Brent's cycle detector (O(1) RAM) guards against malformed cyclic FAT chains.
+    let mut tortoise = first_cluster;
+    let mut power = 1u64;
+    let mut lam = 0u64;
+
+    while ctx.bytes_written < target.file_size && yielded < needed_clusters {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(ExtractError::Cancelled);
+        }
+        batch.clear();
+        while batch.len() < LIVE_CLUSTER_BATCH_CAP && yielded < needed_clusters {
+            let Some(cur) = cur_opt else {
+                break;
+            };
+            if !bpb.is_valid_cluster(cur) {
+                cur_opt = None;
+                break;
+            }
+            batch.push(cur);
+            yielded = yielded.saturating_add(1);
+            if yielded >= needed_clusters {
+                cur_opt = None;
+                break;
+            }
+            let next = if target.no_fat_chain {
+                match cur.checked_add(1) {
+                    Some(n) if bpb.is_valid_cluster(n) => n,
+                    _ => {
+                        cur_opt = None;
+                        break;
+                    }
+                }
+            } else {
+                match fat.read_entry(part_reader, &bpb, cur) {
+                    Ok(n) if n >= EXFAT_FAT_EOC_MIN => {
+                        cur_opt = None;
+                        break;
+                    }
+                    Ok(EXFAT_FAT_FREE) | Ok(EXFAT_FAT_BAD) => {
+                        cur_opt = None;
+                        break;
+                    }
+                    Ok(n) => {
+                        if n == cur || n == tortoise {
+                            return Err(ExtractError::Parse(
+                                "检测到 exFAT 文件簇链环路，已安全拦截读取".to_string(),
+                            ));
+                        }
+                        if lam == power {
+                            tortoise = n;
+                            power = power.saturating_mul(2);
+                            lam = 0;
+                        }
+                        lam = lam.saturating_add(1);
+                        n
+                    }
+                    Err(ReadFault::Disconnected { message }) => {
+                        return Err(ExtractError::Disconnected(message));
+                    }
+                    Err(ReadFault::Cancelled) => {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    Err(other) => return Err(ExtractError::Io(other.to_string())),
+                }
+            };
+            cur_opt = Some(next);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let ok = stream_cluster_batch(
+            part_reader,
+            &batch,
+            &mut ctx,
+            |c| bpb.cluster_to_byte_offset(c),
+            writer,
+            &mut on_bytes_written,
+        )?;
+        if !ok {
+            break;
+        }
+    }
+
+    if ctx.bytes_written < target.file_size {
+        let missing = target.file_size - ctx.bytes_written;
+        ctx.bytes_written += write_zeros(writer, missing)?;
+        ctx.bad_bytes = ctx.bad_bytes.saturating_add(missing);
+        on_bytes_written(ctx.bytes_written);
+    }
+
+    Ok(LiveFileReadReport {
+        bytes_written: ctx.bytes_written,
+        bad_bytes: ctx.bad_bytes,
+        fixup_degraded: false,
+    })
+}
+
+fn stream_fat32_live_file<W: Write, F: FnMut(u64)>(
+    part_reader: &mut dyn VolumeReader,
+    partition_length: u64,
+    disk_sector_size: u32,
+    target: &LiveFileReadTarget,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    mut on_bytes_written: F,
+) -> Result<LiveFileReadReport, ExtractError> {
+    if target.file_size > partition_length || target.file_size > u64::from(u32::MAX) {
+        return Err(ExtractError::Parse(format!(
+            "FAT32 文件大小（{}）超出合法范围或候选分区边界（{}）",
+            target.file_size, partition_length
+        )));
+    }
+    let bpb = parse_fat32_bpb_with_backup(part_reader, partition_length, disk_sector_size)?;
+    if target.file_size == 0 {
+        on_bytes_written(0);
+        return Ok(LiveFileReadReport {
+            bytes_written: 0,
+            bad_bytes: 0,
+            fixup_degraded: false,
+        });
+    }
+    let first_cluster = u32::try_from(target.node_id)
+        .map_err(|_| ExtractError::Parse(format!("无效的 FAT32 起始簇：{}", target.node_id)))?;
+    if !bpb.is_valid_cluster(first_cluster) {
+        return Err(ExtractError::MissingDataMapping);
+    }
+
+    let bpc_u64 = u64::from(bpb.bytes_per_cluster);
+    let needed_clusters = target.file_size.div_ceil(bpc_u64);
+    if needed_clusters > u64::from(bpb.count_of_clusters) {
+        return Err(ExtractError::Parse(
+            "FAT32 文件所需簇数超出卷总簇数".to_string(),
+        ));
+    }
+
+    let sector = part_reader.sector_size().max(512);
+    let align = usize::try_from(sector.max(4096)).unwrap_or(4096);
+    let sector_usize = usize::try_from(sector).unwrap_or(512);
+    let chunk_cap = LIVE_STREAM_CHUNK_MAX_BYTES - (LIVE_STREAM_CHUNK_MAX_BYTES % sector_usize);
+    let mut staging =
+        AlignedBuffer::new(chunk_cap.max(sector_usize), align).map_err(ExtractError::Io)?;
+
+    let mut fat = Fat32FatCache::new();
+    let mut batch = Vec::with_capacity(LIVE_CLUSTER_BATCH_CAP);
+    let mut ctx = ClusterStreamCtx {
+        bpc_u64,
+        chunk_cap,
+        staging: &mut staging,
+        target_size: target.file_size,
+        bytes_written: 0,
+        bad_bytes: 0,
+        cancel_flag,
+    };
+    let mut yielded = 0u64;
+    let mut cur_opt = Some(first_cluster);
+    let mut tortoise = first_cluster;
+    let mut power = 1u64;
+    let mut lam = 0u64;
+
+    while ctx.bytes_written < target.file_size && yielded < needed_clusters {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(ExtractError::Cancelled);
+        }
+        batch.clear();
+        while batch.len() < LIVE_CLUSTER_BATCH_CAP && yielded < needed_clusters {
+            let Some(cur) = cur_opt else {
+                break;
+            };
+            if !bpb.is_valid_cluster(cur) {
+                cur_opt = None;
+                break;
+            }
+            batch.push(cur);
+            yielded = yielded.saturating_add(1);
+            if yielded >= needed_clusters {
+                cur_opt = None;
+                break;
+            }
+            let next = match fat.read_entry(part_reader, &bpb, cur) {
+                Ok(n) if n >= FAT32_FAT_EOC_MIN => {
+                    cur_opt = None;
+                    break;
+                }
+                Ok(FAT32_FAT_FREE) | Ok(FAT32_FAT_BAD) => {
+                    cur_opt = None;
+                    break;
+                }
+                Ok(n) => {
+                    if n == cur || n == tortoise {
+                        return Err(ExtractError::Parse(
+                            "检测到 FAT32 文件簇链环路，已安全拦截读取".to_string(),
+                        ));
+                    }
+                    if lam == power {
+                        tortoise = n;
+                        power = power.saturating_mul(2);
+                        lam = 0;
+                    }
+                    lam = lam.saturating_add(1);
+                    n
+                }
+                Err(ReadFault::Disconnected { message }) => {
+                    return Err(ExtractError::Disconnected(message));
+                }
+                Err(ReadFault::Cancelled) => {
+                    return Err(ExtractError::Cancelled);
+                }
+                Err(other) => return Err(ExtractError::Io(other.to_string())),
+            };
+            cur_opt = Some(next);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let ok = stream_cluster_batch(
+            part_reader,
+            &batch,
+            &mut ctx,
+            |c| bpb.cluster_to_byte_offset(c),
+            writer,
+            &mut on_bytes_written,
+        )?;
+        if !ok {
+            break;
+        }
+    }
+
+    if ctx.bytes_written < target.file_size {
+        let missing = target.file_size - ctx.bytes_written;
+        ctx.bytes_written += write_zeros(writer, missing)?;
+        ctx.bad_bytes = ctx.bad_bytes.saturating_add(missing);
+        on_bytes_written(ctx.bytes_written);
+    }
+
+    Ok(LiveFileReadReport {
+        bytes_written: ctx.bytes_written,
+        bad_bytes: ctx.bad_bytes,
+        fixup_degraded: false,
+    })
+}
+
+/// Streams a single active file from a candidate partition directly into `writer` without
+/// mounting the volume. Hard-bounded to `[starting_offset, starting_offset + partition_length)`
+/// via [`PartitionSliceReader`].
+#[allow(clippy::too_many_arguments)]
+pub fn stream_candidate_file_to_writer<W: Write, F: FnMut(u64)>(
+    reader: &mut dyn VolumeReader,
+    starting_offset: u64,
+    partition_length: u64,
+    disk_sector_size: u32,
+    fs_kind: CandidateFsKind,
+    target: &LiveFileReadTarget,
+    writer: &mut W,
+    cancel_flag: &AtomicBool,
+    on_bytes_written: F,
+) -> Result<LiveFileReadReport, ExtractError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(ExtractError::Cancelled);
+    }
+    if !matches!(
+        fs_kind,
+        CandidateFsKind::Ntfs | CandidateFsKind::Exfat | CandidateFsKind::Fat32
+    ) {
+        return Err(ExtractError::Parse(format!(
+            "该候选类型不支持文件导出：{fs_kind:?}"
+        )));
+    }
+    let mut part_reader = PartitionSliceReader::new(
+        BorrowedVolumeReader(reader),
+        starting_offset,
+        partition_length,
+        disk_sector_size,
+    )
+    .map_err(ExtractError::Parse)?;
+
+    match fs_kind {
+        CandidateFsKind::Ntfs => stream_ntfs_live_file(
+            &mut part_reader,
+            partition_length,
+            disk_sector_size,
+            target.node_id,
+            writer,
+            cancel_flag,
+            on_bytes_written,
+        ),
+        CandidateFsKind::Exfat => stream_exfat_live_file(
+            &mut part_reader,
+            partition_length,
+            disk_sector_size,
+            target,
+            writer,
+            cancel_flag,
+            on_bytes_written,
+        ),
+        CandidateFsKind::Fat32 => stream_fat32_live_file(
+            &mut part_reader,
+            partition_length,
+            disk_sector_size,
+            target,
+            writer,
+            cancel_flag,
+            on_bytes_written,
+        ),
+        _ => Err(ExtractError::Parse(format!(
+            "该候选类型不支持文件导出：{fs_kind:?}"
+        ))),
     }
 }

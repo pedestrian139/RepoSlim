@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use diskops_proto::{
+    check_delete_partition_snapshot_restore_eligibility,
     check_snapshot_restore_against_live_partitions, crc32_ieee, extract_snapshot_partition_spans,
     validate_shift_disk_serial_requirement, verify_journal_hardware_compat, BitLockerDiagnostics,
     BitLockerVolumeDiag, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, HelperBitLockerStatus,
@@ -164,6 +165,13 @@ fn extract_lightweight_target_offset(plan: &DiskOpPlan) -> Option<u64> {
     match &plan.operation {
         DiskOpKind::ChangeVolumeLabel { target, .. }
         | DiskOpKind::ChangeDriveLetter { target, .. } => Some(target.expected_starting_offset),
+        _ => None,
+    }
+}
+
+fn extract_format_target_offset(plan: &DiskOpPlan) -> Option<u64> {
+    match &plan.operation {
+        DiskOpKind::FormatPartition { target, .. } => Some(target.expected_starting_offset),
         _ => None,
     }
 }
@@ -885,6 +893,62 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                             diagnostics: None,
                         });
                     }
+                } else if ctx.snapshot.manifest.source_operation
+                    == Some(SnapshotSourceOp::DeletePartition)
+                {
+                    let live_all_spans: Vec<(u64, u64)> = live
+                        .partitions
+                        .iter()
+                        .filter(|p| {
+                            !p.is_mbr_extended_container
+                                && !p.is_mbr_ebr_link
+                                && p.starting_offset > 0
+                                && p.partition_length > 0
+                        })
+                        .map(|p| (p.starting_offset, p.partition_length))
+                        .collect();
+                    if let Err(msg) = check_delete_partition_snapshot_restore_eligibility(
+                        ctx.snapshot,
+                        &live_all_spans,
+                        live_matches_snapshot,
+                    ) {
+                        return Err(GuardRejection {
+                            stage: "restore",
+                            error_code: "SNAPSHOT_RESTORE_GAP_OCCUPIED_BLOCKED",
+                            message: msg,
+                            bitlocker_status: HelperBitLockerStatus::Unknown,
+                            diagnostics: None,
+                        });
+                    }
+                    let live_online_partitions =
+                        collect_live_online_partition_spans(device, &live);
+                    if let Err(conflict) = check_snapshot_restore_against_live_partitions(
+                        ctx.snapshot,
+                        live.fingerprint.partition_style,
+                        false,
+                        &live_online_partitions,
+                    ) {
+                        let error_code = match conflict {
+                            SnapshotRestoreConflict::TruncatesLivePartition { .. } => {
+                                "SNAPSHOT_RESTORE_TRUNCATION_BLOCKED"
+                            }
+                            SnapshotRestoreConflict::DisplacesLivePartition { .. } => {
+                                "SNAPSHOT_RESTORE_SHIFT_CONFLICT_BLOCKED"
+                            }
+                        };
+                        return Err(GuardRejection {
+                            stage: "restore",
+                            error_code,
+                            message: conflict.to_string(),
+                            bitlocker_status: HelperBitLockerStatus::Unknown,
+                            diagnostics: None,
+                        });
+                    }
+                    if !live_matches_snapshot {
+                        rescue_whitelist_used = true;
+                        rescue_whitelist_reason =
+                            Some("delete_partition_free_gap_verified_restore".to_string());
+                    }
                 } else {
                     let live_online_partitions =
                         collect_live_online_partition_spans(device, &live);
@@ -936,7 +1000,8 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
 
     let resize_target = extract_resize_target_locator(plan);
     let lightweight_target_off = extract_lightweight_target_offset(plan);
-    if let Some(off) = lightweight_target_off {
+    let format_target_off = extract_format_target_offset(plan);
+    if let Some(off) = lightweight_target_off.or(format_target_off) {
         check_offsets.insert(off);
     }
     if let Some((part_num, expected_off, expected_len)) = resize_target {
@@ -1129,7 +1194,10 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
                         layer1_hit = Some((part_off, sig));
                     }
                     layer1_hits_by_offset.push((part_off, sig));
-                    if resize_target.is_none() && lightweight_target_off.is_none() {
+                    if resize_target.is_none()
+                        && lightweight_target_off.is_none()
+                        && format_target_off.is_none()
+                    {
                         break;
                     }
                 } else {
@@ -1247,7 +1315,7 @@ pub fn run_preflight_phase2_topology_and_bitlocker<D: BlockDevice>(
     };
 
     let mut disk_has_other_encrypted_or_unknown_volume = false;
-    let bitlocker_status = if let Some(target_off) = lightweight_target_off {
+    let bitlocker_status = if let Some(target_off) = lightweight_target_off.or(format_target_off) {
         let target_layer1_hit = layer1_hits_by_offset.iter().any(|(off, _)| *off == target_off);
         let target_layer1_clean = layer1_verified_clean_offsets.contains(&target_off);
         let target_vol = live.volumes.iter().find(|v| v.starting_offset == target_off);

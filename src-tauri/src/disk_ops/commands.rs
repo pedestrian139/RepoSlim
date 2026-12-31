@@ -29,7 +29,8 @@ use diskops_proto::validate_assignable_drive_letter;
 use diskops_proto::{DiskOpProgress, PartitionStyle};
 #[cfg(windows)]
 use diskops_proto::{
-    check_snapshot_restore_against_live_partitions, LiveOnlinePartitionSpan,
+    check_delete_partition_snapshot_restore_eligibility,
+    check_snapshot_restore_against_live_partitions, LiveOnlinePartitionSpan, SnapshotSourceOp,
     MAX_SHIFT_JOURNAL_BYTES, MAX_SNAPSHOT_TOTAL_BYTES,
 };
 
@@ -347,7 +348,9 @@ fn validate_plan_paths(plan: &DiskOpPlan) -> Result<(), String> {
         }
         DiskOpKind::ConvertMbrToGpt { backup_path }
         | DiskOpKind::ConvertGptToMbr { backup_path }
-        | DiskOpKind::SetPartitionHidden { backup_path, .. } => {
+        | DiskOpKind::SetPartitionHidden { backup_path, .. }
+        | DiskOpKind::CreatePartition { backup_path, .. }
+        | DiskOpKind::DeletePartition { backup_path, .. } => {
             validate_safe_artifact_file_path(backup_path, SNAPSHOT_EXTENSION, false)?;
         }
         DiskOpKind::VerifyMetadataSnapshot | DiskOpKind::RestoreMetadataSnapshot => {
@@ -369,14 +372,16 @@ fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
         DiskOpKind::OnlineGrowPartition { .. } | DiskOpKind::ChangeDriveLetter { .. } => {
             DiskOpsRiskLevel::Medium
         }
-        DiskOpKind::OnlineShrinkPartition { .. } | DiskOpKind::SetPartitionHidden { .. } => {
-            DiskOpsRiskLevel::High
-        }
+        DiskOpKind::OnlineShrinkPartition { .. }
+        | DiskOpKind::SetPartitionHidden { .. }
+        | DiskOpKind::CreatePartition { .. } => DiskOpsRiskLevel::High,
         DiskOpKind::OnlineShiftPartitionRight { .. }
         | DiskOpKind::ResumePartitionShift { .. }
         | DiskOpKind::ReclaimRightPartitionToLeft { .. }
         | DiskOpKind::ConvertMbrToGpt { .. }
         | DiskOpKind::ConvertGptToMbr { .. }
+        | DiskOpKind::FormatPartition { .. }
+        | DiskOpKind::DeletePartition { .. }
         | DiskOpKind::RestoreMetadataSnapshot => DiskOpsRiskLevel::Critical,
     }
 }
@@ -395,9 +400,9 @@ pub fn collect_user_session_occupied_letters() -> Vec<String> {
 
 /// Returns `true` when `diskops_preflight_plan` should skip spawning an elevated
 /// `VerifyPlanDryRun` helper (avoids double UAC prompts and whole-disk BitLocker false rejects
-/// on lightweight volume label / drive letter updates).
+/// on lightweight volume label / drive letter updates and per-volume `FormatPartition`).
 pub fn should_skip_elevated_dry_run(op: &DiskOpKind) -> bool {
-    op.is_lightweight_volume_property_op()
+    op.is_lightweight_volume_property_op() || matches!(op, DiskOpKind::FormatPartition { .. })
 }
 
 /// Collects drive letters to audit against `migrator` journal/ledger state for a DiskOps plan.
@@ -438,18 +443,40 @@ pub fn collect_migrator_audit_drive_letters(
                 }
             }
         }
-        DiskOpKind::SetPartitionHidden { target, .. } => {
+        DiskOpKind::SetPartitionHidden { target, .. }
+        | DiskOpKind::FormatPartition { target, .. }
+        | DiskOpKind::DeletePartition { target, .. } => {
             if let Some(snap) = live {
-                for p in &snap.layout.partitions {
-                    if p.partition_number == target.partition_number
+                let matched_part = snap.layout.partitions.iter().find(|p| {
+                    p.partition_number == target.partition_number
                         || p.starting_offset == target.expected_starting_offset
+                });
+                if let Some(p) = matched_part {
+                    if let Some(drv) = p.drive_letter.as_deref().and_then(canonicalize_drive_letter)
                     {
-                        if let Some(drv) = p.drive_letter.as_deref().and_then(canonicalize_drive_letter)
-                        {
-                            drive_letters.insert(drv);
+                        drive_letters.insert(drv);
+                    }
+                    for v in &snap.layout.volumes {
+                        let same_guid = p.volume_guid.as_deref().is_some_and(|pg| {
+                            v.volume_guid
+                                .as_deref()
+                                .is_some_and(|vg| pg.eq_ignore_ascii_case(vg))
+                        });
+                        if same_guid && v.has_drive_letter {
+                            if let Some(drv) = canonicalize_drive_letter(&v.drive_letter) {
+                                drive_letters.insert(drv);
+                            }
                         }
                     }
                 }
+            }
+        }
+        DiskOpKind::CreatePartition { drive_letter, .. } => {
+            if let Some(drv) = drive_letter
+                .as_deref()
+                .and_then(canonicalize_drive_letter)
+            {
+                drive_letters.insert(drv);
             }
         }
         _ => {
@@ -616,7 +643,49 @@ pub fn evaluate_local_preflight(
     if let Some(snap) = live {
         let layout = &snap.layout;
         is_system_disk = is_system_disk_layout(layout);
-        bitlocker_status = merge_bitlocker_status(layout);
+        bitlocker_status = if let DiskOpKind::FormatPartition { target, .. } = &plan.operation {
+            let map_bl = |s: BitLockerStatus| match s {
+                BitLockerStatus::Locked => HelperBitLockerStatus::Locked,
+                BitLockerStatus::Unlocked => HelperBitLockerStatus::EncryptedOrUnlocked,
+                BitLockerStatus::NotEncrypted => HelperBitLockerStatus::NotEncrypted,
+                BitLockerStatus::Unknown => HelperBitLockerStatus::Unknown,
+            };
+            let target_part = layout.partitions.iter().find(|p| {
+                p.partition_number == target.partition_number
+                    && p.starting_offset == target.expected_starting_offset
+            });
+            target_part
+                .map(|p| {
+                    let vol_status = layout
+                        .volumes
+                        .iter()
+                        .find(|v| {
+                            let same_guid = p.volume_guid.as_deref().is_some_and(|pg| {
+                                v.volume_guid
+                                    .as_deref()
+                                    .is_some_and(|vg| pg.eq_ignore_ascii_case(vg))
+                            });
+                            let same_drv = p.drive_letter.as_deref().is_some_and(|pd| {
+                                !pd.trim().is_empty() && pd.eq_ignore_ascii_case(&v.drive_letter)
+                            });
+                            same_guid || same_drv
+                        })
+                        .map(|v| map_bl(v.bitlocker_status));
+                    match vol_status {
+                        Some(HelperBitLockerStatus::Locked) => HelperBitLockerStatus::Locked,
+                        Some(HelperBitLockerStatus::EncryptedOrUnlocked) => {
+                            HelperBitLockerStatus::EncryptedOrUnlocked
+                        }
+                        Some(HelperBitLockerStatus::NotEncrypted) => {
+                            HelperBitLockerStatus::NotEncrypted
+                        }
+                        _ => map_bl(p.bitlocker_status),
+                    }
+                })
+                .unwrap_or(HelperBitLockerStatus::Unknown)
+        } else {
+            merge_bitlocker_status(layout)
+        };
 
         if snap.requires_elevation {
             warnings.push(DiskOpsPreflightIssue {
@@ -793,6 +862,105 @@ pub fn evaluate_local_preflight(
                         });
                     }
                 }
+            }
+
+            // 5c. Batch 3A pure in-memory preflight checks (NEVER open PhysicalDriveN for unallocated VBR!)
+            match &plan.operation {
+                DiskOpKind::CreatePartition {
+                    starting_offset,
+                    partition_length,
+                    ..
+                } => {
+                    if matches!(
+                        layout.table_style,
+                        PartitionTableStyle::Raw | PartitionTableStyle::Unknown
+                    ) {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "UNSUPPORTED_PARTITION_STYLE".to_string(),
+                            title: "目标磁盘尚未初始化为 GPT 或 MBR".to_string(),
+                            detail: "请先初始化分区表后再新建分区。".to_string(),
+                            blocking: true,
+                        });
+                    } else if layout.table_style == PartitionTableStyle::Mbr {
+                        if layout.logical_sector_size.is_some_and(|s| s != 512) {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "MBR_4KN_UNSUPPORTED".to_string(),
+                                title: "4Kn MBR 磁盘不支持新建分区".to_string(),
+                                detail: "MBR 仅支持 512B 逻辑扇区。".to_string(),
+                                blocking: true,
+                            });
+                        }
+                        let primary_slots = layout
+                            .partitions
+                            .iter()
+                            .filter(|p| {
+                                !p.type_label.to_ascii_lowercase().contains("logical")
+                                    && !p.type_label.contains("逻辑")
+                            })
+                            .count();
+                        if primary_slots >= 4 {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "MBR_PRIMARY_SLOTS_FULL".to_string(),
+                                title: "MBR 主分区槽位已满（4/4）".to_string(),
+                                detail: "MBR 最多支持 4 个主分区槽位，无法再新建主分区。".to_string(),
+                                blocking: true,
+                            });
+                        }
+                    }
+                    let new_end = starting_offset.saturating_add(*partition_length);
+                    if layout.partitions.iter().any(|p| {
+                        p.size_bytes > 0
+                            && *starting_offset < p.starting_offset.saturating_add(p.size_bytes)
+                            && p.starting_offset < new_end
+                    }) {
+                        blockers.push(DiskOpsPreflightIssue {
+                            code: "PARTITION_OVERLAP_BLOCKED".to_string(),
+                            title: "新建分区区间与现存分区重叠".to_string(),
+                            detail: "请选择完全未分配的空闲区间。".to_string(),
+                            blocking: true,
+                        });
+                    }
+                    warnings.push(DiskOpsPreflightIssue {
+                        code: "UNALLOCATED_GAP_LEFTOVER_HINT".to_string(),
+                        title: "未分配区可能存在历史残留分区数据".to_string(),
+                        detail: "非提权预检不直接读取未分配区原始 VBR；若该区域曾存有重要分区，请先跳转「丢失分区搜索」确认后再建区。".to_string(),
+                        blocking: false,
+                    });
+                }
+                DiskOpKind::DeletePartition { target, .. } => {
+                    if let Some(part) = layout
+                        .partitions
+                        .iter()
+                        .find(|p| p.partition_number == target.partition_number)
+                    {
+                        let is_c = part
+                            .drive_letter
+                            .as_deref()
+                            .is_some_and(|d| d.trim().to_ascii_uppercase().starts_with("C:"));
+                        let is_protected = is_c
+                            || is_winre_partition_entry(part)
+                            || (part.gpt_attributes & 1) != 0
+                            || part.mbr_boot_indicator
+                            || matches!(part.mbr_type, Some(0x05 | 0x0F | 0x85 | 0x27 | 0xEF | 0xEE));
+                        if is_protected {
+                            blockers.push(DiskOpsPreflightIssue {
+                                code: "PROTECTED_SYSTEM_VOLUME_BLOCKED".to_string(),
+                                title: "目标分区受保护，严禁删除".to_string(),
+                                detail: "禁止删除系统卷、ESP/MSR/WinRE、PLATFORM_REQUIRED、MBR 活动引导或扩展容器分区。".to_string(),
+                                blocking: true,
+                            });
+                        }
+                    }
+                }
+                DiskOpKind::RestoreMetadataSnapshot if is_system_disk => {
+                    blockers.push(DiskOpsPreflightIssue {
+                        code: "SYSTEM_DISK_RESTORE_FORBIDDEN".to_string(),
+                        title: "禁止对系统盘原地整表恢复快照".to_string(),
+                        detail: "系统盘产生的分区快照仅供取证参考，严禁原地覆盖系统盘分区表。".to_string(),
+                        blocking: true,
+                    });
+                }
+                _ => {}
             }
 
             // 6. System disk MBR <-> GPT rule (always point users to official mbr2gpt.exe!)
@@ -1249,6 +1417,18 @@ fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTa
     let is_virtual_disk = snap.layout.disk_attributes.is_virtual_disk;
     let is_hybrid_or_corrupt = snap.layout.is_hybrid_mbr
         || matches!(partition_style, PartitionStyle::Raw | PartitionStyle::Unknown);
+    let is_system_disk = is_system_disk_layout(&snap.layout);
+    let live_all_partition_spans = snap
+        .layout
+        .partitions
+        .iter()
+        .filter(|p| {
+            p.starting_offset > 0
+                && p.size_bytes > 0
+                && !matches!(p.mbr_type, Some(0x05 | 0x0F | 0x85))
+        })
+        .map(|p| (p.starting_offset, p.size_bytes))
+        .collect();
     let live_online_partitions = snap
         .layout
         .partitions
@@ -1277,6 +1457,8 @@ fn resolve_live_disk_match_target(physical_index: u32) -> Option<LiveDiskMatchTa
         fingerprint: Some(fp),
         is_hybrid_or_corrupt,
         live_online_partitions,
+        is_system_disk,
+        live_all_partition_spans,
     })
 }
 
@@ -1412,6 +1594,7 @@ pub async fn diskops_preflight_plan(
                     assign_drive_letter_on_unhide,
                     ..
                 } => assign_drive_letter_on_unhide.as_deref(),
+                DiskOpKind::CreatePartition { drive_letter, .. } => drive_letter.as_deref(),
                 _ => None,
             };
             if let Some(new_ltr) = requested_new_letter {
@@ -1655,6 +1838,32 @@ pub async fn diskops_restore_disk_snapshot(
             let verified = decode_and_verify_snapshot(&bytes)
                 .map_err(|e| format!("SNAPSHOT_INVALID: {e}"))?;
             if let Some(live) = resolve_live_disk_match_target(request.target_disk_number) {
+                if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                    && live.is_system_disk
+                {
+                    return Err(
+                        "SNAPSHOT_RESTORE_SYSTEM_DISK_FORBIDDEN: 系统盘产生的 DeletePartition 快照禁止原地整表恢复（仅限取证参考）"
+                            .to_string(),
+                    );
+                }
+                if verified.manifest.source_operation == Some(SnapshotSourceOp::DeletePartition)
+                    && !live.is_hybrid_or_corrupt
+                    && !matches!(
+                        live.partition_style,
+                        PartitionStyle::Raw | PartitionStyle::Unknown
+                    )
+                {
+                    let live_matches_exact = live
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|fp| verified.manifest.fingerprint.verify_against(fp).is_ok());
+                    check_delete_partition_snapshot_restore_eligibility(
+                        &verified,
+                        &live.live_all_partition_spans,
+                        live_matches_exact,
+                    )
+                    .map_err(|e| format!("SNAPSHOT_RESTORE_CONFLICT: {e}"))?;
+                }
                 check_snapshot_restore_against_live_partitions(
                     &verified,
                     live.partition_style,
@@ -2617,5 +2826,109 @@ mod tests {
         mbr_snap.layout.table_style = PartitionTableStyle::Mbr;
         let hide_report = evaluate_local_preflight(&hide_plan, Some(&mbr_snap), Ok(Path::new("h.exe")), None);
         assert!(hide_report.blockers.iter().any(|b| b.code == "MBR_HIDE_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn batch3a_format_skips_whole_disk_dry_run_allows_unencrypted_d_and_audits_migrator() {
+        let fp = DiskFingerprint {
+            serial_number: Some("SN-SYS-0".to_string()),
+            disk_length_bytes: 200 * 1024 * 1024,
+            partition_style: PartitionStyle::Gpt,
+            disk_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            raw_layout_sha256: "c".repeat(64),
+        };
+        let target_d = PartitionLocator {
+            partition_number: 2,
+            expected_starting_offset: 66 * 1024 * 1024,
+            expected_partition_length: 64 * 1024 * 1024,
+        };
+        let fmt_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "b3a-fmt-d".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp.clone(),
+            operation: DiskOpKind::FormatPartition {
+                target: target_d,
+                format: diskops_proto::QuickFormatSpec {
+                    filesystem: diskops_proto::TargetFileSystem::Ntfs,
+                    volume_label: "DATA".to_string(),
+                    allocation_unit_size: None,
+                },
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::NoSnapshotRequired,
+            require_virtual_disk_only: false,
+        })
+        .expect("seal format");
+        assert!(should_skip_elevated_dry_run(&fmt_plan.operation));
+
+        // Same-disk C: is BitLocker Unlocked, D: is NotEncrypted -> D: preflight must pass!
+        let snap = LocalDiskPreflightSnapshot {
+            physical_index: 0,
+            disk_model: "NVMe System".to_string(),
+            disk_length_bytes: 200 * 1024 * 1024,
+            logical_sector_size: Some(512),
+            physical_sector_size: Some(4096),
+            layout: sample_layout(
+                PartitionTableStyle::Gpt,
+                vec![
+                    sample_part(
+                        1,
+                        1024 * 1024,
+                        64 * 1024 * 1024,
+                        "Basic Data",
+                        Some("C:"),
+                        None,
+                        BitLockerStatus::Unlocked,
+                    ),
+                    sample_part(
+                        2,
+                        66 * 1024 * 1024,
+                        64 * 1024 * 1024,
+                        "Basic Data",
+                        Some("D:"),
+                        None,
+                        BitLockerStatus::NotEncrypted,
+                    ),
+                ],
+                Vec::new(),
+            ),
+            raw_layout: None,
+            partition_free_bytes: BTreeMap::new(),
+            requires_elevation: false,
+            fingerprint: Some(fp.clone()),
+            backup_physical_disks: None,
+        };
+        let report = evaluate_local_preflight(&fmt_plan, Some(&snap), Ok(Path::new("h.exe")), None);
+        assert!(
+            report.can_proceed,
+            "formatting unencrypted D: must not be blocked by encrypted C: {:?}",
+            report.blockers
+        );
+        assert_eq!(report.bitlocker_status, HelperBitLockerStatus::NotEncrypted);
+
+        // Migrator audit collects D: for FormatPartition & DeletePartition.
+        assert_eq!(
+            collect_migrator_audit_drive_letters(&fmt_plan, Some(&snap)),
+            vec!["D:".to_string()]
+        );
+        let del_plan = DiskOpPlan::seal(DiskOpPlanDraft {
+            op_id: "b3a-del-d".to_string(),
+            target_disk_number: 0,
+            expected_fingerprint: fp,
+            operation: DiskOpKind::DeletePartition {
+                target: target_d,
+                backup_path: r"E:\bak\d.rslim-diskbak".to_string(),
+            },
+            backup_path: None,
+            expected_snapshot_sha256: None,
+            rollback_scope: RollbackScope::SinglePartitionTableChange,
+            require_virtual_disk_only: false,
+        })
+        .expect("seal delete");
+        assert_eq!(
+            collect_migrator_audit_drive_letters(&del_plan, Some(&snap)),
+            vec!["D:".to_string()]
+        );
     }
 }

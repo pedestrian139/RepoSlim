@@ -53,9 +53,10 @@ pub use rollback::{
     RollbackScope,
 };
 pub use snapshot::{
-    build_and_encode_snapshot, check_snapshot_restore_against_live_partitions,
-    decode_and_verify_snapshot, extract_snapshot_partition_spans,
-    verify_snapshot_fingerprint_exact, verify_snapshot_hardware_compat, LiveOnlinePartitionSpan,
+    build_and_encode_snapshot, check_delete_partition_snapshot_restore_eligibility,
+    check_snapshot_restore_against_live_partitions, decode_and_verify_snapshot,
+    extract_snapshot_partition_spans, verify_snapshot_fingerprint_exact,
+    verify_snapshot_hardware_compat, LiveOnlinePartitionSpan,
     MetadataSnapshot, SectorSegmentMeta, SegmentKind, SnapshotError, SnapshotManifest,
     SnapshotPartitionGeometry, SnapshotRestoreConflict, SnapshotSegment, SnapshotSourceOp,
     MAX_SNAPSHOT_MANIFEST_BYTES, MAX_SNAPSHOT_SEGMENTS, MAX_SNAPSHOT_TOTAL_BYTES,
