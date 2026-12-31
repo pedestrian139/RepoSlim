@@ -20,13 +20,13 @@ use diskops_proto::{
     canonicalize_drive_letter, constant_time_eq, decode_and_verify_shift_journal,
     decode_and_verify_snapshot, validate_shift_disk_serial_requirement, BitLockerDiagnostics,
     DiskFingerprint, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt, HelperBitLockerStatus,
-    RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION,
+    PartitionStyle, RollbackScope, ShiftJournalPhase, ShrinkBlockerInfo, SHIFT_JOURNAL_EXTENSION,
     SNAPSHOT_EXTENSION,
 };
 #[cfg(windows)]
 use diskops_proto::validate_assignable_drive_letter;
 #[cfg(any(windows, test))]
-use diskops_proto::{DiskOpProgress, PartitionStyle};
+use diskops_proto::DiskOpProgress;
 #[cfg(windows)]
 use diskops_proto::{
     check_delete_partition_snapshot_restore_eligibility,
