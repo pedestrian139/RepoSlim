@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::recovery::image::partition::crc32_ieee;
 
@@ -67,6 +66,7 @@ pub struct RawPartitionEntryInfo {
     pub mbr_boot_indicator: bool,
     pub gpt_type_guid: Option<(u32, u16, u16, [u8; 8])>,
     pub gpt_partition_id: Option<(u32, u16, u16, [u8; 8])>,
+    pub gpt_attributes: u64,
 }
 
 /// Unfiltered parsed view of raw `DRIVE_LAYOUT_INFORMATION_EX` bytes.
@@ -78,6 +78,7 @@ pub struct ParsedRawDriveLayout {
     pub raw_layout_sha256: String,
     pub entries: Vec<RawPartitionEntryInfo>,
     pub has_ldm_partition: bool,
+    pub gpt_usable_start_bytes: Option<u64>,
     pub gpt_usable_end_bytes: Option<u64>,
 }
 
@@ -178,6 +179,10 @@ pub struct DiskPartitionEntry {
     pub mbr_type: Option<u8>,
     #[serde(default)]
     pub mbr_boot_indicator: bool,
+    #[serde(default)]
+    pub gpt_type_guid: Option<String>,
+    #[serde(default)]
+    pub gpt_attributes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +207,8 @@ pub struct DiskPartitionLayout {
     #[serde(default)]
     pub hardware_fingerprint: Option<DiskHardwareFingerprint>,
     #[serde(default)]
+    pub usable_start_bytes: Option<u64>,
+    #[serde(default)]
     pub usable_end_bytes: Option<u64>,
 }
 
@@ -221,6 +228,7 @@ impl DiskPartitionLayout {
             has_spanned_volume: false,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_start_bytes: None,
             usable_end_bytes: None,
         }
     }
@@ -245,6 +253,7 @@ impl DiskPartitionLayout {
             has_spanned_volume,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_start_bytes: None,
             usable_end_bytes: None,
         }
     }
@@ -270,6 +279,7 @@ impl DiskPartitionLayout {
             has_spanned_volume,
             disk_attributes: DiskAttributesInfo::default(),
             hardware_fingerprint: None,
+            usable_start_bytes: None,
             usable_end_bytes: None,
         }
     }
@@ -284,13 +294,7 @@ pub fn sanitize_sector_size(bytes: u32) -> Option<u32> {
     }
 }
 
-/// Computes the exclusive GPT usable byte ceiling `(last_usable_lba + 1) * logical_sector_size`
-/// from a validated primary GPT header (LBA 1). Returns `None` on invalid signature/CRC/bounds.
-pub fn parse_gpt_usable_end_bytes(
-    lba1: &[u8],
-    logical_sector_size: u32,
-    disk_length_bytes: u64,
-) -> Option<u64> {
+fn parse_validated_gpt_usable_lbas(lba1: &[u8], logical_sector_size: u32) -> Option<(u64, u64, u64)> {
     let sec = u64::from(sanitize_sector_size(logical_sector_size)?);
     if lba1.len() < 92 || &lba1[0..8] != b"EFI PART" {
         return None;
@@ -305,7 +309,35 @@ pub fn parse_gpt_usable_end_bytes(
     if crc32_ieee(&crc_buf) != stored_crc {
         return None;
     }
+    let first_usable_lba = u64::from_le_bytes(lba1[40..48].try_into().ok()?);
     let last_usable_lba = u64::from_le_bytes(lba1[48..56].try_into().ok()?);
+    Some((sec, first_usable_lba, last_usable_lba))
+}
+
+/// Computes the inclusive GPT usable byte floor `first_usable_lba * logical_sector_size`
+/// from a validated primary GPT header (LBA 1). Returns `None` on invalid signature/CRC/bounds.
+pub fn parse_gpt_usable_start_bytes(
+    lba1: &[u8],
+    logical_sector_size: u32,
+    disk_length_bytes: u64,
+) -> Option<u64> {
+    let (sec, first_usable_lba, last_usable_lba) =
+        parse_validated_gpt_usable_lbas(lba1, logical_sector_size)?;
+    if first_usable_lba == 0 || first_usable_lba > last_usable_lba {
+        return None;
+    }
+    let start = first_usable_lba.checked_mul(sec)?;
+    (start > 0 && start <= disk_length_bytes).then_some(start)
+}
+
+/// Computes the exclusive GPT usable byte ceiling `(last_usable_lba + 1) * logical_sector_size`
+/// from a validated primary GPT header (LBA 1). Returns `None` on invalid signature/CRC/bounds.
+pub fn parse_gpt_usable_end_bytes(
+    lba1: &[u8],
+    logical_sector_size: u32,
+    disk_length_bytes: u64,
+) -> Option<u64> {
+    let (sec, _, last_usable_lba) = parse_validated_gpt_usable_lbas(lba1, logical_sector_size)?;
     let end = last_usable_lba.checked_add(1)?.checked_mul(sec)?;
     (end > 0 && end <= disk_length_bytes).then_some(end)
 }
@@ -598,24 +630,15 @@ pub fn format_guid_rfc4122(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -
     )
 }
 
-/// Computes lowercase hex SHA-256 digest of arbitrary bytes.
+/// Computes lowercase hex SHA-256 digest of arbitrary bytes (delegated to `diskops-proto`).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    diskops_proto::compute_raw_layout_sha256(bytes)
 }
 
-/// Normalizes a hardware serial string identically to `diskops-helper`'s `read_ascii_at`:
+/// Normalizes a hardware serial string identically to `diskops-proto::normalize_disk_serial`:
 /// trims surrounding whitespace and converts empty strings to `None`.
 pub fn normalize_serial_number(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
+    diskops_proto::normalize_disk_serial(raw.as_deref())
 }
 
 /// Builds the 5-tuple hardware fingerprint for a physical disk.
@@ -696,19 +719,22 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
         _ => None,
     };
 
-    let gpt_usable_end_bytes = if table_style == PartitionTableStyle::Gpt {
+    let (gpt_usable_start_bytes, gpt_usable_end_bytes) = if table_style == PartitionTableStyle::Gpt {
         let start_usable = i64::from_le_bytes(raw[24..32].try_into().ok()?);
         let usable_len = i64::from_le_bytes(raw[32..40].try_into().ok()?);
-        if start_usable > 0 && usable_len > 0 {
-            u64::try_from(start_usable)
-                .ok()
+        let start = (start_usable > 0)
+            .then(|| u64::try_from(start_usable).ok())
+            .flatten();
+        let end = if start_usable > 0 && usable_len > 0 {
+            start
                 .zip(u64::try_from(usable_len).ok())
                 .and_then(|(s, l)| s.checked_add(l))
         } else {
             None
-        }
+        };
+        (start, end)
     } else {
-        None
+        (None, None)
     };
 
     let max_fit = raw.len().saturating_sub(HEADER_SIZE) / ENTRY_SIZE;
@@ -736,6 +762,7 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
         let mut mbr_boot_indicator = false;
         let mut gpt_type_guid = None;
         let mut gpt_partition_id = None;
+        let mut gpt_attributes = 0u64;
 
         match entry_style {
             PartitionTableStyle::Mbr => {
@@ -755,6 +782,7 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
                 let id2 = u16::from_le_bytes(slice[52..54].try_into().ok()?);
                 let id3 = u16::from_le_bytes(slice[54..56].try_into().ok()?);
                 let id4: [u8; 8] = slice[56..64].try_into().ok()?;
+                gpt_attributes = u64::from_le_bytes(slice[64..72].try_into().ok()?);
                 gpt_type_guid = Some((t1, t2, t3, t4));
                 gpt_partition_id = Some((id1, id2, id3, id4));
                 if is_gpt_ldm_type(t1, t2, t3, t4) && partition_length > 0 {
@@ -773,6 +801,7 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
             mbr_boot_indicator,
             gpt_type_guid,
             gpt_partition_id,
+            gpt_attributes,
         });
     }
 
@@ -780,9 +809,10 @@ pub fn parse_raw_drive_layout_ex_bytes(raw: &[u8]) -> Option<ParsedRawDriveLayou
         table_style,
         partition_count,
         disk_id,
-        raw_layout_sha256: sha256_hex(raw),
+        raw_layout_sha256: diskops_proto::compute_raw_layout_sha256(raw),
         entries,
         has_ldm_partition,
+        gpt_usable_start_bytes,
         gpt_usable_end_bytes,
     })
 }
@@ -1187,5 +1217,52 @@ mod tests {
         let mut bad = lba1;
         bad[16] ^= 0xFF;
         assert_eq!(parse_gpt_usable_end_bytes(&bad, 512, DISK_4GIB), None);
+    }
+
+    #[test]
+    fn batch1_extracts_gpt_type_guid_attributes_and_usable_start_bytes() {
+        const DISK_4GIB: u64 = 4_294_967_296;
+        let first_usable_lba: u64 = 34;
+        let last_usable_lba: u64 = (DISK_4GIB / 512) - 34;
+        let mut lba1 = [0u8; 512];
+        lba1[0..8].copy_from_slice(b"EFI PART");
+        lba1[12..16].copy_from_slice(&92u32.to_le_bytes());
+        lba1[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
+        lba1[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        let crc = crc32_ieee(&lba1[..92]);
+        lba1[16..20].copy_from_slice(&crc.to_le_bytes());
+
+        assert_eq!(
+            parse_gpt_usable_start_bytes(&lba1, 512, DISK_4GIB),
+            Some(34 * 512)
+        );
+        // Invalid ordering (first > last) must return None.
+        let mut bad_order = lba1;
+        bad_order[40..48].copy_from_slice(&(last_usable_lba + 1).to_le_bytes());
+        bad_order[16..20].fill(0);
+        let bad_crc = crc32_ieee(&bad_order[..92]);
+        bad_order[16..20].copy_from_slice(&bad_crc.to_le_bytes());
+        assert_eq!(parse_gpt_usable_start_bytes(&bad_order, 512, DISK_4GIB), None);
+
+        // DRIVE_LAYOUT_INFORMATION_EX GPT header + 1 entry with attributes at entry offset 64..72.
+        let mut raw = vec![0u8; 48 + 144];
+        raw[0..4].copy_from_slice(&1u32.to_le_bytes()); // GPT
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes()); // 1 entry
+        raw[24..32].copy_from_slice(&(17_408i64).to_le_bytes()); // StartingUsableOffset
+        raw[32..40].copy_from_slice(&((DISK_4GIB - 34_304) as i64).to_le_bytes()); // UsableLength
+        let e = &mut raw[48..48 + 144];
+        e[0..4].copy_from_slice(&1u32.to_le_bytes());
+        e[8..16].copy_from_slice(&(1_048_576i64).to_le_bytes());
+        e[16..24].copy_from_slice(&(16_777_216i64).to_le_bytes());
+        e[24..28].copy_from_slice(&1u32.to_le_bytes());
+        e[64..72].copy_from_slice(&0x8000_0000_0000_0001u64.to_le_bytes());
+
+        let parsed = parse_raw_drive_layout_ex_bytes(&raw).expect("valid raw layout");
+        assert_eq!(parsed.gpt_usable_start_bytes, Some(17_408));
+        assert_eq!(parsed.entries[0].gpt_attributes, 0x8000_0000_0000_0001);
+        assert_eq!(
+            parsed.raw_layout_sha256,
+            diskops_proto::compute_raw_layout_sha256(&raw)
+        );
     }
 }

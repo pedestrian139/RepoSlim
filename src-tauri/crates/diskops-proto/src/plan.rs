@@ -60,7 +60,40 @@ impl fmt::Display for FingerprintMismatch {
 
 impl std::error::Error for FingerprintMismatch {}
 
+/// Normalizes a physical disk serial number by trimming surrounding whitespace and mapping
+/// blank strings to `None`. Shared across `disk_smart`, `diskops-helper`, and recovery paths
+/// to prevent 5-tuple fingerprint drift and false TOCTOU rejections.
+pub fn normalize_disk_serial(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// Computes the canonical lowercase 64-char hex SHA-256 of unfiltered raw partition layout bytes.
+pub fn compute_raw_layout_sha256(raw_bytes: &[u8]) -> String {
+    sha256_hex(raw_bytes)
+}
+
 impl DiskFingerprint {
+    /// Constructs a canonical 5-tuple [`DiskFingerprint`] using the shared serial normalization
+    /// and raw-layout SHA-256 helpers.
+    pub fn from_raw_layout(
+        serial_number: Option<&str>,
+        disk_length_bytes: u64,
+        partition_style: PartitionStyle,
+        disk_id: Option<String>,
+        raw_layout_bytes: &[u8],
+    ) -> Self {
+        Self {
+            serial_number: normalize_disk_serial(serial_number),
+            disk_length_bytes,
+            partition_style,
+            disk_id,
+            raw_layout_sha256: compute_raw_layout_sha256(raw_layout_bytes),
+        }
+    }
+
     /// Compares all 5 hardware identity fields strictly against `actual`.
     pub fn verify_against(&self, actual: &Self) -> Result<(), FingerprintMismatch> {
         let mut mismatched = Vec::new();
@@ -193,6 +226,30 @@ impl DiskOpKind {
                 | Self::ConvertMbrToGpt { .. }
                 | Self::ConvertGptToMbr { .. }
         )
+    }
+
+    /// Returns `true` if this operation must hold the cross-process DiskOps mutex.
+    pub const fn requires_cross_process_mutex(&self) -> bool {
+        self.is_disk_write()
+    }
+
+    /// Returns `true` if this operation opens the target `PhysicalDriveN` handle writable.
+    pub const fn opens_physical_disk_writable(&self) -> bool {
+        self.is_disk_write()
+    }
+
+    /// Returns `true` if this operation modifies the disk's partition table (MBR/GPT).
+    pub const fn mutates_partition_table(&self) -> bool {
+        self.is_disk_write()
+    }
+
+    /// Returns `true` if this operation destroys existing volume filesystem data.
+    ///
+    /// All current `DiskOpKind` variants are lossless/metadata-only (snapshot, online resize,
+    /// shift, resume, convert); future destructive CRUD variants (e.g. format/delete) will
+    /// return `true` here while keeping the other policy axes orthogonal.
+    pub const fn is_destructive_to_volume_data(&self) -> bool {
+        false
     }
 
     /// Returns `true` for Stage 3A online single-partition shrink/grow operations.

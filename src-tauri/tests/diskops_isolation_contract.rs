@@ -253,4 +253,23 @@ fn main_crate_is_physically_isolated_from_diskops_helper_and_write_primitives() 
         cmds_rs.contains("ERR_UNSUPPORTED_PLATFORM") && cmds_rs.contains("#[cfg(not(windows))]"),
         "disk_ops/commands.rs must guard non-Windows targets with UNSUPPORTED_PLATFORM"
     );
+
+    // 12. Batch 1 CRUD isolation red line: main crate must NEVER call mount/label/format APIs.
+    for file in &main_src_files {
+        let code = strip_line_comments(&fs::read_to_string(file).expect("read src file"))
+            .to_ascii_lowercase();
+        for forbidden in [
+            "setvolumemountpointw",
+            "deletevolumemountpointw",
+            "setvolumelabelw",
+            "format.com",
+            "fmifs.dll",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "forbidden CRUD/format token `{forbidden}` found in main crate file {}",
+                file.display()
+            );
+        }
+    }
 }

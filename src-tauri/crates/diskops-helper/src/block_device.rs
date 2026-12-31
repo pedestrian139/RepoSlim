@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use diskops_proto::{
-    crc32_ieee, sanitize_sector_size, sha256_hex, BitLockerVolumeDiag, DiskFingerprint,
-    PartitionStyle, RollbackPathContext,
+    crc32_ieee, sanitize_sector_size, BitLockerVolumeDiag, DiskFingerprint, PartitionStyle,
+    RollbackPathContext,
 };
 
 /// Sector-aligned heap buffer for direct physical disk I/O (cross-platform, zero Win32 FFI).
@@ -297,6 +297,8 @@ pub struct LiveDiskInspection {
     pub partition_offsets: Vec<u64>,
     /// Detailed partition table entries (including MBR extended containers & logical partitions).
     pub partitions: Vec<LivePartitionInfo>,
+    /// `FirstUsableLba` from primary GPT header (LBA 1 bytes `40..48`), if GPT header is valid.
+    pub gpt_first_usable_lba: Option<u64>,
     /// `LastUsableLba` from primary GPT header (LBA 1 bytes `48..56`), if GPT header is valid.
     pub gpt_last_usable_lba: Option<u64>,
     /// All volumes (drive-letter + folder-mounted + letterless) having extents on this disk.
@@ -496,6 +498,7 @@ impl MemoryBlockDevice {
         let sec = self.config.logical_sector_size as usize;
         let mut partition_offsets = Vec::new();
         let mut partitions = Vec::new();
+        let mut gpt_first_usable_lba: Option<u64> = None;
         let mut gpt_last_usable_lba: Option<u64> = None;
         let mut is_ldm_dynamic = self.config.is_ldm_dynamic;
 
@@ -516,6 +519,8 @@ impl MemoryBlockDevice {
                     if crc32_ieee(&crc_buf) == stored_crc {
                         parsed_gpt = true;
                         table_style = PartitionStyle::Gpt;
+                        gpt_first_usable_lba =
+                            Some(u64::from_le_bytes(hdr[40..48].try_into().unwrap()));
                         gpt_last_usable_lba =
                             Some(u64::from_le_bytes(hdr[48..56].try_into().unwrap()));
                         let g = &hdr[56..72];
@@ -763,13 +768,13 @@ impl MemoryBlockDevice {
         }
 
         LiveDiskInspection {
-            fingerprint: DiskFingerprint {
-                serial_number: self.config.serial_number.clone(),
-                disk_length_bytes: bytes.len() as u64,
-                partition_style: table_style,
+            fingerprint: DiskFingerprint::from_raw_layout(
+                self.config.serial_number.as_deref(),
+                bytes.len() as u64,
+                table_style,
                 disk_id,
-                raw_layout_sha256: sha256_hex(&layout_digest_input),
-            },
+                &layout_digest_input,
+            ),
             logical_sector_size: self.config.logical_sector_size,
             physical_sector_size: self.config.physical_sector_size,
             is_virtual_disk: self.config.is_virtual_disk,
@@ -792,6 +797,7 @@ impl MemoryBlockDevice {
             wmi_total_volumes: self.config.wmi_total_volumes,
             partition_offsets,
             partitions,
+            gpt_first_usable_lba,
             gpt_last_usable_lba,
             volumes: self.config.volumes.clone(),
         }

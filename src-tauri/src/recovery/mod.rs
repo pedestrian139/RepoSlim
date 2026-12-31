@@ -9,6 +9,7 @@ pub mod export_policy;
 pub mod fat32;
 pub mod image;
 pub mod ntfs;
+pub mod part_search;
 pub mod reader;
 pub mod recycle_bin;
 pub mod win_volume;

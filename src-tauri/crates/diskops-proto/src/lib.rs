@@ -4,6 +4,7 @@
 //! Compile-time isolation invariant:
 //! This crate contains ZERO Win32 FFI, ZERO physical disk handles, and ZERO write-to-disk IOCTLs.
 
+pub mod crud;
 pub mod ipc;
 pub mod journal;
 pub mod plan;
@@ -11,6 +12,13 @@ pub mod rollback;
 pub mod snapshot;
 
 use sha2::{Digest, Sha256};
+
+pub use crud::{
+    validate_assignable_drive_letter, validate_new_partition_geometry, validate_volume_label,
+    NewPartitionGeometryInput, QuickFormatSpec, TargetFileSystem, MAX_FAT32_PARTITION_BYTES,
+    MAX_MBR_PRIMARY_SLOTS, MIN_FAT32_4KN_PARTITION_BYTES, MIN_FAT32_512B_PARTITION_BYTES,
+    MIN_NTFS_EXFAT_PARTITION_BYTES, ONE_MIB,
+};
 
 pub use ipc::{
     is_valid_diskops_pipe_name, is_valid_session_nonce, read_helper_pipe_message, read_ipc_frame,
@@ -32,11 +40,12 @@ pub use journal::{
     SHIFT_JOURNAL_TRAILER_LEN,
 };
 pub use plan::{
-    validate_journal_path_syntax, BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus,
-    ConvertOpResult, DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft,
-    DiskOpReceipt, FingerprintMismatch, HelperBitLockerStatus, PartitionLocator,
-    PartitionShrinkPath, PartitionStyle, PlanValidationError, ResizeOpResult, ShiftOpResult,
-    ShrinkBlockerInfo, PLAN_VERSION,
+    compute_raw_layout_sha256, normalize_disk_serial, validate_journal_path_syntax,
+    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult,
+    DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpReceipt,
+    FingerprintMismatch, HelperBitLockerStatus, PartitionLocator, PartitionShrinkPath,
+    PartitionStyle, PlanValidationError, ResizeOpResult, ShiftOpResult, ShrinkBlockerInfo,
+    PLAN_VERSION,
 };
 pub use rollback::{
     evaluate_rollback_policy, RollbackPathContext, RollbackPolicyDecision, RollbackPolicyError,
