@@ -1,6 +1,6 @@
 [package]
 name = "diskops-helper"
-version = "1.8.0"
+version = "1.8.5"
 edition = "2021"
 description = "Physically isolated one-shot elevated disk-ops helper binary (reposlim-diskops)"
 
