@@ -21,9 +21,11 @@ pub mod rebuild_ops;
 pub mod resize_ops;
 pub mod shift_ops;
 pub mod snapshot_ops;
+pub mod win_vss;
 
 #[cfg(windows)]
 pub mod win_backend;
+pub mod win_clone_io;
 
 /// Returns physical disk numbers sorted in strict ascending order with duplicates removed,
 /// enforcing a canonical lock-acquisition order to prevent AB-BA deadlocks in multi-disk ops.
