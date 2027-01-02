@@ -972,5 +972,6 @@ where
             added_partitions,
             verified_live_style,
         }),
+        clone_result: None,
     }
 }

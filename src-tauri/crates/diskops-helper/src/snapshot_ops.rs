@@ -410,7 +410,8 @@ fn capture_metadata_snapshot_inner<D: BlockDevice>(
         | DiskOpKind::RestoreMetadataSnapshot
         | DiskOpKind::ChangeVolumeLabel { .. }
         | DiskOpKind::ChangeDriveLetter { .. }
-        | DiskOpKind::FormatPartition { .. } => SnapshotSourceOp::ManualSnapshot,
+        | DiskOpKind::FormatPartition { .. }
+        | DiskOpKind::CloneDisk(_) => SnapshotSourceOp::ManualSnapshot,
     });
     let partition_geometries = live
         .partitions
@@ -718,6 +719,7 @@ pub(crate) fn make_error_receipt(
         convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -834,6 +836,15 @@ where
                 progress,
             )
         }
+        DiskOpKind::CloneDisk(_) => make_error_receipt(
+            plan,
+            "dispatch",
+            "CLONE_REQUIRES_DUAL_DISK_EXECUTOR",
+            "CloneDisk 必须通过双盘执行引擎 execute_clone_disk 调度".to_string(),
+            HelperBitLockerStatus::Unknown,
+            Vec::new(),
+            None,
+        ),
         DiskOpKind::VerifyPlanDryRun => {
             let preflight = match run_preflight_guards_with_snapshot(plan, device, None) {
                 Ok(outcome) => outcome,
@@ -870,6 +881,7 @@ where
                 convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
             }
         }
 
@@ -987,6 +999,7 @@ where
                 convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
             }
         }
 
@@ -1123,6 +1136,7 @@ where
                 convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
             }
         }
 
@@ -1473,6 +1487,7 @@ where
                 convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
             }
         }
     }

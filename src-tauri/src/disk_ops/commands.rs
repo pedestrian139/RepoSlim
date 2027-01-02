@@ -388,7 +388,8 @@ fn base_risk_level(op: &DiskOpKind) -> DiskOpsRiskLevel {
         | DiskOpKind::FormatPartition { .. }
         | DiskOpKind::DeletePartition { .. }
         | DiskOpKind::RebuildPartitionTable { .. }
-        | DiskOpKind::RestoreMetadataSnapshot => DiskOpsRiskLevel::Critical,
+        | DiskOpKind::RestoreMetadataSnapshot
+        | DiskOpKind::CloneDisk(_) => DiskOpsRiskLevel::Critical,
     }
 }
 
@@ -2883,6 +2884,7 @@ mod tests {
             convert_result: None,
             crud_result: None,
             rebuild_result: None,
+            clone_result: None,
         };
 
         // Case 2: DryRun still reports Unknown -> warning remains.

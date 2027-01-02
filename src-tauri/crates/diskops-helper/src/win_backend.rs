@@ -4860,6 +4860,7 @@ fn execute_windows_plan(
                     convert_result: None,
                     crud_result: None,
                     rebuild_result: None,
+                clone_result: None,
                 };
             }
             Err(DiskMutexError::OsError(msg)) => {
@@ -4883,6 +4884,7 @@ fn execute_windows_plan(
                     convert_result: None,
                     crud_result: None,
                     rebuild_result: None,
+                clone_result: None,
                 };
             }
         }
@@ -4912,6 +4914,7 @@ fn execute_windows_plan(
                 convert_result: None,
                 crud_result: None,
                 rebuild_result: None,
+                clone_result: None,
             };
         }
     };
@@ -4938,6 +4941,7 @@ fn execute_windows_plan(
                 convert_result: None,
                 crud_result: None,
                 rebuild_result: None,
+                clone_result: None,
             };
         }
     };
@@ -4964,6 +4968,7 @@ fn execute_windows_plan(
                 convert_result: None,
                 crud_result: None,
                 rebuild_result: None,
+                clone_result: None,
             };
         }
     };
@@ -4990,6 +4995,7 @@ fn execute_windows_plan(
                 convert_result: None,
                 crud_result: None,
                 rebuild_result: None,
+                clone_result: None,
             };
         }
     };
@@ -5016,6 +5022,7 @@ fn execute_windows_plan(
                 convert_result: None,
                 crud_result: None,
                 rebuild_result: None,
+                clone_result: None,
             };
         }
     };

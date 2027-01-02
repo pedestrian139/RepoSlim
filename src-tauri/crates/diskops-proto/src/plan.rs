@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::clone::{validate_clone_disk_spec, CloneDiskSpec, CloneOpResult};
 use crate::crud::{
     canonicalize_drive_letter, validate_assignable_drive_letter, validate_new_partition_geometry,
     validate_volume_label, CrudOpResult, NewPartitionGeometryInput, QuickFormatSpec,
@@ -345,6 +346,8 @@ pub enum DiskOpKind {
         partitions_to_add: Vec<RebuildPartitionSpec>,
         backup_path: String,
     },
+    /// Batch C1: Whole-disk clone (data disk or bootable Windows OS migration).
+    CloneDisk(CloneDiskSpec),
 }
 
 impl DiskOpKind {
@@ -365,6 +368,7 @@ impl DiskOpKind {
                 | Self::FormatPartition { .. }
                 | Self::DeletePartition { .. }
                 | Self::RebuildPartitionTable { .. }
+                | Self::CloneDisk(_)
         )
     }
 
@@ -396,8 +400,13 @@ impl DiskOpKind {
     pub const fn is_destructive_to_volume_data(&self) -> bool {
         matches!(
             self,
-            Self::FormatPartition { .. } | Self::DeletePartition { .. }
+            Self::FormatPartition { .. } | Self::DeletePartition { .. } | Self::CloneDisk(_)
         )
+    }
+
+    /// Returns `true` for whole-disk clone operations (`CloneDisk`).
+    pub const fn is_clone_disk(&self) -> bool {
+        matches!(self, Self::CloneDisk(_))
     }
 
     /// Returns `true` for Stage 3A online single-partition shrink/grow operations.
@@ -632,9 +641,11 @@ impl DiskOpPlan {
             ));
         }
 
-        // Prevent table-mutating or backup-requiring operations from downgrading to NoSnapshotRequired.
+        // Prevent table-mutating or backup-requiring operations from downgrading to NoSnapshotRequired
+        // (except CloneDisk, which overwrites a target disk cleanly without a `.rslim-diskbak` file).
         if self.rollback_scope == RollbackScope::NoSnapshotRequired
             && (self.operation.mutates_partition_table() || self.operation.requires_backup_path())
+            && !self.operation.is_clone_disk()
         {
             return Err(PlanValidationError::InvalidOperationParams(
                 "分区表变更或需要快照的操作严禁降级为 NoSnapshotRequired 回滚策略",
@@ -1315,6 +1326,13 @@ impl DiskOpPlan {
                     }
                 }
             }
+            DiskOpKind::CloneDisk(spec) => {
+                validate_clone_disk_spec(
+                    spec,
+                    self.target_disk_number,
+                    self.expected_fingerprint.disk_length_bytes,
+                )?;
+            }
             _ => {}
         }
 
@@ -1696,4 +1714,6 @@ pub struct DiskOpReceipt {
     pub crud_result: Option<CrudOpResult>,
     #[serde(default)]
     pub rebuild_result: Option<RebuildOpResult>,
+    #[serde(default)]
+    pub clone_result: Option<CloneOpResult>,
 }

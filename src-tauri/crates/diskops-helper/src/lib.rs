@@ -11,6 +11,8 @@
 //!   in-memory `Cursor<Vec<u8>>` disk images and `TempDir` files.
 
 pub mod block_device;
+pub mod clone_codec;
+pub mod clone_ops;
 pub mod convert_codec;
 pub mod convert_ops;
 pub mod crud_codec;

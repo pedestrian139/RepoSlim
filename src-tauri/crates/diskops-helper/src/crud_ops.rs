@@ -422,6 +422,7 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -741,6 +742,7 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -1273,6 +1275,7 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -2394,6 +2397,7 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -2673,6 +2677,7 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }
 
@@ -3044,5 +3049,6 @@ where
             compensation_detail: None,
         }),
         rebuild_result: None,
+        clone_result: None,
     }
 }

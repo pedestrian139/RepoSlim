@@ -489,6 +489,7 @@ fn oneshot_ipc_roundtrip_nonce_check_and_frame_cap() {
             convert_result: None,
             crud_result: None,
             rebuild_result: None,
+            clone_result: None,
         })
     });
 
@@ -624,6 +625,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     convert_result: None,
                     crud_result: None,
                     rebuild_result: None,
+            clone_result: None,
                 }
             },
         )
@@ -678,6 +680,7 @@ fn streaming_ipc_delivers_progress_heartbeats_and_oneshot_drains_them() {
                     convert_result: None,
                     crud_result: None,
                     rebuild_result: None,
+            clone_result: None,
                 }
             },
         )
@@ -1791,6 +1794,7 @@ fn c0_plan_exec_message_cancel_event_name_backward_compat_and_round_trip() {
                     convert_result: None,
                     crud_result: None,
                     rebuild_result: None,
+            clone_result: None,
                 }
             },
         )
