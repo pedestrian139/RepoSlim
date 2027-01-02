@@ -24,6 +24,7 @@ pub mod resize_ops;
 pub mod shift_ops;
 pub mod snapshot_ops;
 pub mod win_vss;
+pub mod win_os_repair;
 
 #[cfg(windows)]
 pub mod win_backend;
