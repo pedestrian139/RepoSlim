@@ -61,6 +61,7 @@ pub fn run() {
         .manage(space_analyzer::SpaceAnalyzerState::default())
         .manage(duplicate_finder::DuplicateScanState::default())
         .manage(disk_gate::DiskTaskGate::default())
+        .manage(disk_ops::ActiveDiskOpCancelRegistry::default())
         .manage(disk_smart::surface_scan::SurfaceScanState::default())
         .manage(recovery_state)
         .manage(part_search_state)
@@ -140,6 +141,7 @@ pub fn run() {
             disk_ops::commands::diskops_preflight_plan,
             disk_ops::commands::diskops_list_user_session_drive_letters,
             disk_ops::commands::diskops_execute_plan_streaming,
+            disk_ops::commands::diskops_cancel_active_plan,
             disk_ops::commands::diskops_scan_recovery_artifacts,
             disk_ops::commands::diskops_resume_shift_journal,
             disk_ops::commands::diskops_restore_disk_snapshot,

@@ -1713,3 +1713,139 @@ fn rebuild_partition_spec_gpt_attributes_hex_serde_roundtrip_and_compat() {
         serde_json::from_value(omitted).expect("deserialize omitted");
     assert_eq!(rt_omitted.gpt_attributes, None);
 }
+
+#[test]
+fn c0_plan_exec_message_cancel_event_name_backward_compat_and_round_trip() {
+    use diskops_proto::ipc::{
+        is_valid_cancel_event_name, run_client_streaming_with_cancel,
+        run_helper_streaming_with_cancel, PlanExecMessage, CANCEL_EVENT_NAME_PREFIX,
+        ERR_USER_CANCELLED,
+    };
+
+    assert_eq!(ERR_USER_CANCELLED, "USER_CANCELLED");
+
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let plan = sample_plan(DiskOpKind::VerifyPlanDryRun);
+
+    // 1. Legacy JSON payload WITHOUT `cancelEventName` must deserialize cleanly to `None`.
+    let legacy_json = serde_json::json!({
+        "sessionNonce": nonce,
+        "plan": plan,
+    });
+    let decoded_legacy: PlanExecMessage =
+        serde_json::from_value(legacy_json).expect("legacy PlanExecMessage without cancelEventName");
+    assert_eq!(decoded_legacy.cancel_event_name, None);
+    let reserialized_none =
+        serde_json::to_value(&decoded_legacy).expect("serialize PlanExecMessage with None");
+    assert!(
+        reserialized_none.get("cancelEventName").is_none(),
+        "None cancel_event_name must be omitted for wire backward compatibility"
+    );
+
+    // 2. Payload WITH `cancelEventName` round-trips cleanly.
+    let event_name = format!("{CANCEL_EVENT_NAME_PREFIX}4242_op_stage2_test_01_{nonce}");
+    assert!(is_valid_cancel_event_name(&event_name));
+    assert!(!is_valid_cancel_event_name(r"Global\RepoSlim_DiskOps_Cancel_1_a_b"));
+    assert!(!is_valid_cancel_event_name(r"Local\RepoSlim_DiskOps_Cancel_bad\path"));
+
+    let with_cancel = PlanExecMessage {
+        session_nonce: nonce.to_string(),
+        plan: plan.clone(),
+        cancel_event_name: Some(event_name.clone()),
+    };
+    let encoded = serde_json::to_string(&with_cancel).expect("serialize with cancelEventName");
+    assert!(encoded.contains("cancelEventName"));
+    let decoded: PlanExecMessage =
+        serde_json::from_str(&encoded).expect("deserialize with cancelEventName");
+    assert_eq!(decoded, with_cancel);
+
+    // 3. End-to-end streaming IPC propagates cancel_event_name to helper callback.
+    let (mut client_stream, mut helper_stream) = duplex_pair();
+    let expected_ev = event_name.clone();
+    let helper = thread::spawn(move || {
+        run_helper_streaming_with_cancel(
+            &mut helper_stream,
+            4242,
+            8888,
+            nonce,
+            std::time::Duration::from_millis(50),
+            move |p, cancel_ev, _reporter| {
+                assert_eq!(cancel_ev, Some(expected_ev.as_str()));
+                DiskOpReceipt {
+                    plan_version: PLAN_VERSION,
+                    op_id: p.op_id.clone(),
+                    plan_sha256: p.plan_sha256.clone(),
+                    ok: true,
+                    stage: "completed".to_string(),
+                    error_code: None,
+                    message: "cancel_ev propagated".to_string(),
+                    warnings: Vec::new(),
+                    bitlocker_status: HelperBitLockerStatus::NotEncrypted,
+                    snapshot_sha256: None,
+                    snapshot_matches_live_layout: None,
+                    restored_segment_count: None,
+                    verified_virtual_disk: Some(true),
+                    diagnostics: None,
+                    resize_result: None,
+                    shift_result: None,
+                    convert_result: None,
+                    crud_result: None,
+                    rebuild_result: None,
+                }
+            },
+        )
+    });
+    let rcpt = run_client_streaming_with_cancel(
+        &mut client_stream,
+        4242,
+        nonce,
+        &plan,
+        Some(event_name),
+        |_| {},
+    )
+    .expect("streaming client with cancel_event_name succeeds");
+    assert!(rcpt.ok);
+    helper.join().expect("join").expect("helper ok");
+}
+
+#[test]
+fn c0_cancellation_token_trigger_and_poller_are_monotonic() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use diskops_proto::CancellationToken;
+
+    let none_tok = CancellationToken::none();
+    assert!(!none_tok.is_cancelled());
+    let cloned = none_tok.clone();
+    none_tok.trigger();
+    assert!(none_tok.is_cancelled());
+    assert!(cloned.is_cancelled());
+
+    let manual = CancellationToken::new();
+    assert!(!manual.is_cancelled());
+    manual.trigger();
+    assert!(manual.is_cancelled());
+    assert!(manual.is_cancelled());
+
+    // Poller-backed token latches true monotonically even if the external signal flips back.
+    let external = Arc::new(AtomicBool::new(false));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let ext_cb = Arc::clone(&external);
+    let cnt_cb = Arc::clone(&poll_count);
+    let polled = CancellationToken::with_poller(move || {
+        cnt_cb.fetch_add(1, Ordering::SeqCst);
+        ext_cb.load(Ordering::SeqCst)
+    });
+
+    assert!(!polled.is_cancelled());
+    assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+
+    external.store(true, Ordering::SeqCst);
+    assert!(polled.is_cancelled());
+    assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+
+    // Flip external back to false: token must remain latched true without even re-polling.
+    external.store(false, Ordering::SeqCst);
+    assert!(polled.is_cancelled());
+    assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+}

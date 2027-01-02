@@ -78,15 +78,19 @@ use windows::Win32::System::Wmi::{
 use windows_core::{w, BSTR, PCWSTR};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, ReleaseMutex, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, ReleaseMutex,
+    ResetEvent, WaitForSingleObject,
 };
 
 use diskops_proto::{
-    crc32_ieee, is_valid_diskops_pipe_name, is_valid_session_nonce, normalize_disk_serial,
-    run_helper_streaming, sanitize_sector_size, BitLockerVolumeDiag, DiskFingerprint, DiskOpPlan,
-    DiskOpReceipt, HelperBitLockerStatus, PartitionLocator, PartitionStyle, ProgressReporter,
-    RollbackPathContext, TargetFileSystem, IPC_HANDSHAKE_TIMEOUT_MS, PLAN_VERSION,
+    crc32_ieee, is_valid_cancel_event_name, is_valid_diskops_pipe_name, is_valid_session_nonce,
+    normalize_disk_serial, run_helper_streaming_with_cancel, sanitize_sector_size,
+    BitLockerVolumeDiag, CancellationToken, DiskFingerprint, DiskOpPlan, DiskOpReceipt,
+    HelperBitLockerStatus, PartitionLocator, PartitionStyle, ProgressReporter, RollbackPathContext,
+    TargetFileSystem, IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEARTBEAT_INTERVAL_MS, PLAN_VERSION,
 };
+
+pub use crate::canonicalize_lock_disk_numbers;
 
 use crate::block_device::{
     bitlocker_probe_label, classify_wmi_volume_record, normalize_volume_device_id,
@@ -4670,7 +4674,163 @@ impl Drop for CrossProcessDiskMutex {
     }
 }
 
-fn execute_windows_plan(plan: &DiskOpPlan, progress: &ProgressReporter) -> DiskOpReceipt {
+/// Multi-disk cross-process mutex set that strictly acquires disk mutexes in canonical ascending
+/// order (`canonicalize_lock_disk_numbers`) and releases them in reverse order on drop or partial
+/// failure, mathematically preventing AB-BA deadlocks across dual-disk helper runs.
+pub struct CrossProcessDiskMutexSet {
+    disks: Vec<u32>,
+    guards: Vec<CrossProcessDiskMutex>,
+}
+
+impl CrossProcessDiskMutexSet {
+    pub fn acquire_for_disks(disks: &[u32]) -> Result<Self, String> {
+        Self::acquire_for_disks_with_wait(disks, DISK_MUTEX_WAIT_MS)
+    }
+
+    pub fn acquire_for_disks_with_wait(disks: &[u32], wait_ms: u32) -> Result<Self, String> {
+        let ordered = canonicalize_lock_disk_numbers(disks);
+        let mut set = Self {
+            disks: Vec::with_capacity(ordered.len()),
+            guards: Vec::with_capacity(ordered.len()),
+        };
+        for disk in ordered {
+            match CrossProcessDiskMutex::acquire_for_disk(disk, wait_ms) {
+                Ok(guard) => {
+                    set.disks.push(disk);
+                    set.guards.push(guard);
+                }
+                Err(DiskMutexError::AlreadyHeld) => {
+                    // `set` drops here and releases any previously acquired mutexes in reverse order.
+                    return Err(format!(
+                        "DISK_CROSS_PROCESS_BUSY: 物理磁盘 PhysicalDrive{disk} 正被另一个提权写盘助手实例占用，已拒绝并发写入"
+                    ));
+                }
+                Err(DiskMutexError::OsError(msg)) => {
+                    return Err(format!("DISK_MUTEX_CREATE_FAILED: {msg}"));
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn locked_disks(&self) -> &[u32] {
+        &self.disks
+    }
+
+    pub fn any_abandoned(&self) -> bool {
+        self.guards.iter().any(CrossProcessDiskMutex::was_abandoned)
+    }
+}
+
+impl Drop for CrossProcessDiskMutexSet {
+    fn drop(&mut self) {
+        // Release acquired disk mutexes strictly in reverse (LIFO) order.
+        while self.guards.pop().is_some() {}
+    }
+}
+
+struct CancelMonitorHandles {
+    cancel_event: Option<OwnedHandle>,
+    parent_process: Option<OwnedHandle>,
+}
+
+// SAFETY: Win32 Event and Process synchronization handles are safe to poll concurrently via
+// `WaitForSingleObject(..., 0)`; `OwnedHandle::drop` closes them once when the last Arc drops.
+unsafe impl Sync for CancelMonitorHandles {}
+
+impl CancelMonitorHandles {
+    fn is_signaled(&self) -> bool {
+        if let Some(ref ev) = self.cancel_event {
+            // SAFETY: ev is a valid owned Event handle; timeout 0 is non-blocking.
+            if unsafe { WaitForSingleObject(ev.raw(), 0) } == WAIT_OBJECT_0 {
+                return true;
+            }
+        }
+        if let Some(ref proc_h) = self.parent_process {
+            // SAFETY: proc_h is a valid owned Process handle; timeout 0 is non-blocking.
+            if unsafe { WaitForSingleObject(proc_h.raw(), 0) } == WAIT_OBJECT_0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Helper-side out-of-band cooperative cancellation monitor combining:
+/// 1. Optional Named Event created by the parent app (`OpenEventW(SYNCHRONIZE, ...)`),
+/// 2. Parent process synchronization handle (`OpenProcess(SYNCHRONIZE, ..., parent_pid)`).
+///
+/// Any `OpenEventW` / `OpenProcess` failure (e.g., cross-account UAC session boundary) degrades
+/// gracefully without aborting existing operations.
+pub struct WinCancelMonitor {
+    handles: CancelMonitorHandles,
+    attach_warning: Option<String>,
+}
+
+impl WinCancelMonitor {
+    pub fn attach(cancel_event_name: Option<&str>, parent_pid: u32) -> Self {
+        let mut attach_warning = None;
+        let cancel_event = if let Some(name) = cancel_event_name {
+            if !is_valid_cancel_event_name(name) {
+                attach_warning = Some(format!(
+                    "忽略格式非法的带外取消事件名（{name}），已优雅退化为仅依赖父进程存活监测"
+                ));
+                None
+            } else {
+                let wide = to_wide_null(name);
+                // SAFETY: wide is NUL-terminated; requests SYNCHRONIZE-only wait access.
+                let raw = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+                match OwnedHandle::from_raw(raw) {
+                    Some(h) => Some(h),
+                    None => {
+                        // SAFETY: immediate call after failure.
+                        let err = unsafe { GetLastError() };
+                        attach_warning = Some(format!(
+                            "无法打开主进程带外取消事件（Win32 错误码 {err}，可能处于跨账户 UAC 隔离边界），已优雅退化为仅依赖父进程存活监测"
+                        ));
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let parent_process = if parent_pid > 0 {
+            // SAFETY: requests SYNCHRONIZE-only access to detect parent process termination.
+            let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+            OwnedHandle::from_raw(raw)
+        } else {
+            None
+        };
+
+        Self {
+            handles: CancelMonitorHandles {
+                cancel_event,
+                parent_process,
+            },
+            attach_warning,
+        }
+    }
+
+    pub fn attach_warning(&self) -> Option<&str> {
+        self.attach_warning.as_deref()
+    }
+
+    pub fn into_cancellation_token(self) -> CancellationToken {
+        let handles = self.handles;
+        if handles.cancel_event.is_none() && handles.parent_process.is_none() {
+            return CancellationToken::none();
+        }
+        CancellationToken::with_poller(move || handles.is_signaled())
+    }
+}
+
+fn execute_windows_plan(
+    plan: &DiskOpPlan,
+    progress: &ProgressReporter,
+    _cancel: &CancellationToken,
+) -> DiskOpReceipt {
     let need_mutex = plan.operation.requires_cross_process_mutex();
     let writable = plan.operation.opens_physical_disk_writable();
     let disk_mutex = if need_mutex {
@@ -4933,12 +5093,23 @@ pub fn run_windows_cli(args: &[OsString]) -> i32 {
     };
 
     let helper_pid = std::process::id();
-    let res = run_helper_streaming(
+    let parent_pid = cli.parent_pid;
+    let res = run_helper_streaming_with_cancel(
         &mut stream,
-        cli.parent_pid,
+        parent_pid,
         helper_pid,
         &cli.session_nonce,
-        execute_windows_plan,
+        Duration::from_millis(IPC_HEARTBEAT_INTERVAL_MS),
+        move |plan, cancel_event_name, progress| {
+            let monitor = WinCancelMonitor::attach(cancel_event_name, parent_pid);
+            let attach_warning = monitor.attach_warning().map(str::to_string);
+            let cancel = monitor.into_cancellation_token();
+            let mut receipt = execute_windows_plan(plan, progress, &cancel);
+            if let Some(warn) = attach_warning {
+                receipt.warnings.push(warn);
+            }
+            receipt
+        },
     );
 
     // Explicitly drop pipe stream before exiting (zero persistence).
@@ -5080,5 +5251,124 @@ mod win_abi_tests {
         .join()
         .expect("join thread");
         assert!(reacquired);
+    }
+
+    #[test]
+    fn c0_cross_process_disk_mutex_set_acquires_ascending_and_releases_on_drop() {
+        // Uses high synthetic disk numbers (98/99) — creates named kernel mutexes only, never touches any disk.
+        let set = CrossProcessDiskMutexSet::acquire_for_disks(&[99, 98, 99])
+            .expect("acquire_for_disks(&[99, 98, 99]) must succeed");
+        assert_eq!(set.locked_disks(), &[98, 99]);
+
+        // Another thread attempting to lock either 98, 99, or [99, 98] must fail with busy.
+        let busy_98 = thread::spawn(|| {
+            CrossProcessDiskMutexSet::acquire_for_disks_with_wait(&[98], 50).err()
+        })
+        .join()
+        .expect("join thread");
+        assert!(
+            busy_98
+                .as_deref()
+                .is_some_and(|e| e.contains("DISK_CROSS_PROCESS_BUSY")),
+            "expected busy error on disk 98, got {busy_98:?}"
+        );
+
+        let busy_pair = thread::spawn(|| {
+            CrossProcessDiskMutexSet::acquire_for_disks_with_wait(&[99, 98], 50).err()
+        })
+        .join()
+        .expect("join thread");
+        assert!(
+            busy_pair
+                .as_deref()
+                .is_some_and(|e| e.contains("DISK_CROSS_PROCESS_BUSY")),
+            "expected busy error on [99, 98], got {busy_pair:?}"
+        );
+
+        // Drop releases both 99 and 98 (reverse order).
+        drop(set);
+
+        // Verify partial-failure rollback: hold only disk 99, then another thread requesting
+        // &[99, 98] acquires 98, fails on 99, and MUST release 98 immediately.
+        let hold_99 =
+            CrossProcessDiskMutex::acquire_for_disk(99, 50).expect("hold disk 99 directly");
+        let partial_err = thread::spawn(|| {
+            CrossProcessDiskMutexSet::acquire_for_disks_with_wait(&[99, 98], 50).err()
+        })
+        .join()
+        .expect("join thread");
+        assert!(
+            partial_err
+                .as_deref()
+                .is_some_and(|e| e.contains("DISK_CROSS_PROCESS_BUSY")),
+            "expected partial acquire failure on 99, got {partial_err:?}"
+        );
+
+        // Disk 98 MUST NOT be leaked after partial failure.
+        let disk98_free = thread::spawn(|| {
+            CrossProcessDiskMutexSet::acquire_for_disks_with_wait(&[98], 50).is_ok()
+        })
+        .join()
+        .expect("join thread");
+        assert!(disk98_free, "disk 98 must be released on partial acquisition failure");
+
+        drop(hold_99);
+
+        let reacquired = thread::spawn(|| {
+            CrossProcessDiskMutexSet::acquire_for_disks(&[99, 98, 99]).map(|s| s.locked_disks().to_vec())
+        })
+        .join()
+        .expect("join thread")
+        .expect("reacquire after full release");
+        assert_eq!(reacquired, vec![98, 99]);
+    }
+
+    #[test]
+    fn c0_win_cancel_monitor_signals_monotonically_and_degrades_gracefully() {
+        use windows_sys::Win32::System::Threading::SetEvent;
+
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).expect("rand");
+        let rand_hex = u64::from_le_bytes(rand_bytes);
+        let event_name = format!(
+            "{}{}_c0_test_{rand_hex:016x}",
+            diskops_proto::CANCEL_EVENT_NAME_PREFIX,
+            std::process::id()
+        );
+        let wide = to_wide_null(&event_name);
+        // SAFETY: wide is NUL-terminated; creates manual-reset initially non-signaled local event.
+        let raw_ev = unsafe { CreateEventW(ptr::null(), 1, 0, wide.as_ptr()) };
+        let ev_owner = OwnedHandle::from_raw(raw_ev).expect("create local cancel test event");
+
+        let monitor = WinCancelMonitor::attach(Some(&event_name), std::process::id());
+        assert!(monitor.attach_warning().is_none());
+        let token = monitor.into_cancellation_token();
+        assert!(!token.is_cancelled());
+
+        // Signal event -> token detects WAIT_OBJECT_0 and latches true monotonically.
+        // SAFETY: ev_owner is valid.
+        assert_ne!(unsafe { SetEvent(ev_owner.raw()) }, 0);
+        assert!(token.is_cancelled());
+
+        // Even after resetting the OS event, token stays monotonically cancelled.
+        // SAFETY: ev_owner is valid.
+        assert_ne!(unsafe { ResetEvent(ev_owner.raw()) }, 0);
+        assert!(token.is_cancelled());
+        drop(token);
+        drop(ev_owner);
+
+        // Missing event degrades gracefully with warning and does not false-cancel while parent is alive.
+        let missing_name = format!(
+            "{}{}_missing_{rand_hex:016x}",
+            diskops_proto::CANCEL_EVENT_NAME_PREFIX,
+            std::process::id()
+        );
+        let degraded = WinCancelMonitor::attach(Some(&missing_name), std::process::id());
+        assert!(
+            degraded.attach_warning().is_some(),
+            "missing cancel event must record a degradation warning"
+        );
+        let degraded_tok = degraded.into_cancellation_token();
+        assert!(!degraded_tok.is_cancelled());
     }
 }

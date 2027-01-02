@@ -6,8 +6,14 @@
 //! - Acquires `DiskTaskGate` before spawning the One-Shot UAC helper and holds the RAII guard
 //!   until execution completes, fails, times out, or panics.
 
+#[cfg(any(windows, test))]
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::{Arc, Mutex};
 
 pub mod artifacts;
 pub mod commands;
@@ -15,11 +21,12 @@ pub mod commands;
 mod win_client;
 
 pub use diskops_proto::{
-    BitLockerDiagnostics, BitLockerVolumeDiag, CompensationStatus, ConvertOpResult, CrudOpResult,
-    DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan, DiskOpPlanDraft, DiskOpProgress,
-    DiskOpReceipt, HelperBitLockerStatus, HelperPipeMessage, PartitionLocator, PartitionShrinkPath,
-    PartitionStyle, ResizeOpResult, RollbackScope, ShiftJournalPhase, ShiftJournalRecord,
-    ShiftOpResult, ShrinkBlockerInfo, SnapshotManifest, IPC_HEARTBEAT_TIMEOUT_MS,
+    BitLockerDiagnostics, BitLockerVolumeDiag, CancellationToken, CompensationStatus,
+    ConvertOpResult, CrudOpResult, DiskFingerprint, DiskOpDiagnostics, DiskOpKind, DiskOpPlan,
+    DiskOpPlanDraft, DiskOpProgress, DiskOpReceipt, HelperBitLockerStatus, HelperPipeMessage,
+    PartitionLocator, PartitionShrinkPath, PartitionStyle, ResizeOpResult, RollbackScope,
+    ShiftJournalPhase, ShiftJournalRecord, ShiftOpResult, ShrinkBlockerInfo, SnapshotManifest,
+    ERR_USER_CANCELLED, IPC_HEARTBEAT_TIMEOUT_MS,
 };
 
 use crate::disk_gate::{key_for_physical_disk, DiskLockKey, DiskTaskGate, DiskTaskGuard, DiskTaskKind};
@@ -54,6 +61,126 @@ pub fn diskops_lock_keys(target_disk_number: u32) -> [DiskLockKey; 2] {
         key_for_physical_disk(target_disk_number),
         key_for_diskops_global(),
     ]
+}
+
+/// Returns deduplicated lock keys for a dual-disk operation in strict ascending physical-disk
+/// order, followed by the global DiskOps lock key (`key_for_diskops_global()`), ready to feed
+/// directly into `DiskTaskGate::try_acquire`.
+pub fn diskops_dual_disk_lock_keys(source_disk: u32, target_disk: u32) -> Vec<DiskLockKey> {
+    if source_disk == target_disk {
+        vec![
+            key_for_physical_disk(source_disk),
+            key_for_diskops_global(),
+        ]
+    } else {
+        let low = source_disk.min(target_disk);
+        let high = source_disk.max(target_disk);
+        vec![
+            key_for_physical_disk(low),
+            key_for_physical_disk(high),
+            key_for_diskops_global(),
+        ]
+    }
+}
+
+#[cfg(any(windows, test))]
+type CancelTriggerFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ActiveDiskOpCancelRegistryInner {
+    entries: Mutex<HashMap<String, (u64, CancelTriggerFn)>>,
+    next_token: AtomicU64,
+}
+
+/// Thread-safe registry mapping in-flight DiskOps `op_id`s to their out-of-band cancel triggers.
+/// Windows (and cross-platform unit tests) store active triggers with RAII auto-unregister;
+/// non-Windows runtime builds keep a zero-overhead empty stub.
+#[derive(Clone, Default)]
+pub struct ActiveDiskOpCancelRegistry {
+    #[cfg(any(windows, test))]
+    inner: Arc<ActiveDiskOpCancelRegistryInner>,
+}
+
+/// RAII guard that unregisters an `op_id` from [`ActiveDiskOpCancelRegistry`] on drop
+/// (normal return, error propagation, or thread panic).
+#[cfg(any(windows, test))]
+pub struct ActiveCancelRegistration {
+    inner: Arc<ActiveDiskOpCancelRegistryInner>,
+    op_id: String,
+    token: u64,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for ActiveCancelRegistration {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = guard
+            .get(&self.op_id)
+            .is_some_and(|(tok, _)| *tok == self.token);
+        if matches {
+            guard.remove(&self.op_id);
+        }
+    }
+}
+
+impl ActiveDiskOpCancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn register<F>(&self, op_id: impl Into<String>, trigger: F) -> ActiveCancelRegistration
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        let op_id = op_id.into();
+        let token = self
+            .inner
+            .next_token
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let mut guard = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(op_id.clone(), (token, Arc::new(trigger)));
+        ActiveCancelRegistration {
+            inner: Arc::clone(&self.inner),
+            op_id,
+            token,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn cancel(&self, op_id: &str) -> Result<bool, String> {
+        let trigger = {
+            let guard = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(op_id).map(|(_, cb)| Arc::clone(cb))
+        };
+        match trigger {
+            Some(cb) => cb().map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
 }
 
 /// Binary name of the physically isolated DiskOps helper executable.
@@ -217,6 +344,7 @@ pub(crate) fn execute_sealed_plan_streaming_with_lease<F>(
     lease: DiskTaskGuard,
     plan: &DiskOpPlan,
     helper_override: Option<&Path>,
+    cancel_registry: Option<&ActiveDiskOpCancelRegistry>,
     on_progress: F,
 ) -> Result<DiskOpReceipt, String>
 where
@@ -227,11 +355,17 @@ where
     #[cfg(windows)]
     {
         let helper_path = resolve_diskops_helper_path(helper_override)?;
-        win_client::run_oneshot_elevated_helper_streaming(&helper_path, plan, lease, on_progress)
+        win_client::run_oneshot_elevated_helper_streaming(
+            &helper_path,
+            plan,
+            lease,
+            cancel_registry,
+            on_progress,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (lease, helper_override, on_progress);
+        let _ = (lease, helper_override, cancel_registry, on_progress);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 独立写盘底座 reposlim-diskops"
         ))
@@ -267,7 +401,13 @@ where
 
     #[cfg(windows)]
     {
-        win_client::run_oneshot_elevated_helper_streaming(&helper_path, &plan, lease, on_progress)
+        win_client::run_oneshot_elevated_helper_streaming(
+            &helper_path,
+            &plan,
+            lease,
+            None,
+            on_progress,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -551,5 +691,93 @@ mod tests {
         let corrupt = audit_migrator_state_for_drives(tmp.path(), &["D:".to_string()], Some(1));
         assert!(corrupt.has_incomplete_journal);
         assert!(corrupt.incomplete_journal_tx_id.is_none());
+    }
+
+    #[test]
+    fn c0_dual_disk_lock_keys_sorted_deduplicated_and_gate_compatible() {
+        assert_eq!(
+            diskops_dual_disk_lock_keys(3, 1),
+            vec![
+                DiskLockKey::PhysicalDisk(1),
+                DiskLockKey::PhysicalDisk(3),
+                key_for_diskops_global(),
+            ]
+        );
+        assert_eq!(
+            diskops_dual_disk_lock_keys(1, 3),
+            vec![
+                DiskLockKey::PhysicalDisk(1),
+                DiskLockKey::PhysicalDisk(3),
+                key_for_diskops_global(),
+            ]
+        );
+        assert_eq!(
+            diskops_dual_disk_lock_keys(2, 2),
+            vec![DiskLockKey::PhysicalDisk(2), key_for_diskops_global()]
+        );
+
+        let gate = DiskTaskGate::new();
+        let dual_guard = gate
+            .try_acquire(
+                diskops_dual_disk_lock_keys(3, 1),
+                DiskTaskKind::DiskOpsHelper,
+                "dual 3->1",
+            )
+            .expect("dual-disk acquire succeeds");
+        assert_eq!(
+            dual_guard.keys(),
+            &[
+                DiskLockKey::PhysicalDisk(1),
+                DiskLockKey::PhysicalDisk(3),
+                key_for_diskops_global(),
+            ]
+        );
+        let conflict = gate
+            .try_acquire(
+                diskops_lock_keys(5),
+                DiskTaskKind::DiskOpsHelper,
+                "single 5",
+            )
+            .err()
+            .expect("global key must serialize single-disk ops against dual-disk ops");
+        assert_eq!(conflict.key, key_for_diskops_global());
+        drop(dual_guard);
+        assert!(gate.active_locks().is_empty());
+    }
+
+    #[test]
+    fn c0_cancel_registry_register_trigger_and_raii_auto_unregister() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::AtomicUsize;
+
+        let registry = ActiveDiskOpCancelRegistry::new();
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.cancel("missing-op"), Ok(false));
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_cb = Arc::clone(&fired);
+        let reg = registry.register("op-c0-active", move || {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(registry.cancel("other-op"), Ok(false));
+        assert_eq!(registry.cancel("op-c0-active"), Ok(true));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        drop(reg);
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.cancel("op-c0-active"), Ok(false));
+
+        // Verify RAII guard also unregisters cleanly on unwind/panic.
+        let reg_clone = registry.clone();
+        let panic_res = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = reg_clone.register("op-c0-panic", || Ok(()));
+            assert_eq!(reg_clone.active_count(), 1);
+            panic!("simulated panic during streaming execution");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.cancel("op-c0-panic"), Ok(false));
     }
 }

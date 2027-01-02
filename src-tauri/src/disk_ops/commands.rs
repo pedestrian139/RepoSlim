@@ -48,6 +48,7 @@ use crate::disk_ops::artifacts::{
 };
 #[cfg(not(windows))]
 use crate::disk_ops::ERR_UNSUPPORTED_PLATFORM;
+use crate::disk_ops::ActiveDiskOpCancelRegistry;
 #[cfg(windows)]
 use crate::disk_ops::{
     diskops_lock_keys, execute_sealed_plan_streaming_with_lease, fingerprint_from_stage1,
@@ -1716,25 +1717,32 @@ fn emit_streaming_plan_with_lease(
     plan: &DiskOpPlan,
     app: &tauri::AppHandle,
     request_id: &str,
+    cancel_registry: &ActiveDiskOpCancelRegistry,
 ) -> Result<DiskOpReceipt, String> {
     let mut emit_disconnected = false;
     let mut throttler = ProgressEventThrottler::new(PROGRESS_THROTTLE_MIN_INTERVAL_MS);
     let started_at = std::time::Instant::now();
     let req_id = request_id.to_string();
-    execute_sealed_plan_streaming_with_lease(lease, plan, None, move |progress| {
-        if emit_disconnected {
-            return;
-        }
-        let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if !throttler.should_emit(&progress, now_ms) {
-            return;
-        }
-        let evt = make_progress_event(&req_id, progress);
-        if app.emit(DISKOPS_PROGRESS_EVENT, evt).is_err() {
-            // Window closed or listener gone: stop forwarding events without disturbing lease/helper.
-            emit_disconnected = true;
-        }
-    })
+    execute_sealed_plan_streaming_with_lease(
+        lease,
+        plan,
+        None,
+        Some(cancel_registry),
+        move |progress| {
+            if emit_disconnected {
+                return;
+            }
+            let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if !throttler.should_emit(&progress, now_ms) {
+                return;
+            }
+            let evt = make_progress_event(&req_id, progress);
+            if app.emit(DISKOPS_PROGRESS_EVENT, evt).is_err() {
+                // Window closed or listener gone: stop forwarding events without disturbing lease/helper.
+                emit_disconnected = true;
+            }
+        },
+    )
 }
 
 #[cfg(windows)]
@@ -2053,6 +2061,7 @@ pub async fn diskops_preflight_plan(
                             exec_lease,
                             &dry_plan,
                             None,
+                            None,
                             |_| {},
                         ) {
                             Ok(receipt) => {
@@ -2086,10 +2095,11 @@ pub async fn diskops_execute_plan_streaming(
     request: DiskOpsExecuteRequest,
     app: tauri::AppHandle,
     gate: tauri::State<'_, DiskTaskGate>,
+    cancel_registry: tauri::State<'_, ActiveDiskOpCancelRegistry>,
 ) -> Result<DiskOpReceipt, String> {
     #[cfg(not(windows))]
     {
-        let _ = (request, app, gate);
+        let _ = (request, app, gate, cancel_registry);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 底层写盘执行"
         ))
@@ -2114,12 +2124,37 @@ pub async fn diskops_execute_plan_streaming(
             sealed.target_disk_number,
             format!("Execute PhysicalDrive{} ({})", sealed.target_disk_number, sealed.op_id),
         )?;
+        let cancel_reg = cancel_registry.inner().clone();
 
         tauri::async_runtime::spawn_blocking(move || {
-            emit_streaming_plan_with_lease(lease, &sealed, &app, &request_id)
+            emit_streaming_plan_with_lease(lease, &sealed, &app, &request_id, &cancel_reg)
         })
         .await
         .map_err(|e| format!("写盘执行任务异常终止：{e}"))?
+    }
+}
+
+/// Signals the out-of-band cooperative cancellation event for an active DiskOps plan (`op_id`).
+/// Returns `Ok(true)` if an active operation matched and was signaled, or `Ok(false)` otherwise.
+#[tauri::command]
+pub fn diskops_cancel_active_plan(
+    state: tauri::State<'_, ActiveDiskOpCancelRegistry>,
+    op_id: String,
+) -> Result<bool, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (state, op_id);
+        Err(format!(
+            "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持取消 Windows 底层写盘任务"
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let trimmed = op_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        state.cancel(trimmed)
     }
 }
 
@@ -2177,10 +2212,11 @@ pub async fn diskops_resume_shift_journal(
     request: ResumeShiftJournalRequest,
     app: tauri::AppHandle,
     gate: tauri::State<'_, DiskTaskGate>,
+    cancel_registry: tauri::State<'_, ActiveDiskOpCancelRegistry>,
 ) -> Result<DiskOpReceipt, String> {
     #[cfg(not(windows))]
     {
-        let _ = (request, app, gate);
+        let _ = (request, app, gate, cancel_registry);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 分区平移断点续传"
         ))
@@ -2201,6 +2237,7 @@ pub async fn diskops_resume_shift_journal(
             request.target_disk_number,
             format!("ResumeShiftJournal PhysicalDrive{}", request.target_disk_number),
         )?;
+        let cancel_reg = cancel_registry.inner().clone();
 
         tauri::async_runtime::spawn_blocking(move || {
             let (bytes, _, _) = read_artifact_bytes_bounded(&journal_path, MAX_SHIFT_JOURNAL_BYTES)
@@ -2214,7 +2251,7 @@ pub async fn diskops_resume_shift_journal(
                 request.rollback_scope,
                 request.require_virtual_disk_only,
             )?;
-            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id)
+            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id, &cancel_reg)
         })
         .await
         .map_err(|e| format!("断点续传任务异常终止：{e}"))?
@@ -2227,10 +2264,11 @@ pub async fn diskops_restore_disk_snapshot(
     request: RestoreDiskSnapshotRequest,
     app: tauri::AppHandle,
     gate: tauri::State<'_, DiskTaskGate>,
+    cancel_registry: tauri::State<'_, ActiveDiskOpCancelRegistry>,
 ) -> Result<DiskOpReceipt, String> {
     #[cfg(not(windows))]
     {
-        let _ = (request, app, gate);
+        let _ = (request, app, gate, cancel_registry);
         Err(format!(
             "{ERR_UNSUPPORTED_PLATFORM}: 当前平台不支持 Windows 磁盘元数据快照恢复"
         ))
@@ -2251,6 +2289,7 @@ pub async fn diskops_restore_disk_snapshot(
             request.target_disk_number,
             format!("RestoreSnapshot PhysicalDrive{}", request.target_disk_number),
         )?;
+        let cancel_reg = cancel_registry.inner().clone();
 
         tauri::async_runtime::spawn_blocking(move || {
             let (bytes, _, _) = read_artifact_bytes_bounded(&backup_path, MAX_SNAPSHOT_TOTAL_BYTES)
@@ -2324,7 +2363,7 @@ pub async fn diskops_restore_disk_snapshot(
                 request.expected_fingerprint,
                 request.require_virtual_disk_only,
             )?;
-            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id)
+            emit_streaming_plan_with_lease(lease, &plan, &app, &request_id, &cancel_reg)
         })
         .await
         .map_err(|e| format!("快照恢复任务异常终止：{e}"))?
