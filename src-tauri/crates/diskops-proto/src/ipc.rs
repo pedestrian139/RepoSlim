@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +31,10 @@ pub const IPC_EXECUTION_TIMEOUT_MS: u32 = IPC_HEARTBEAT_TIMEOUT_MS;
 pub const IPC_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
 /// Strict Windows Named Pipe prefix for One-Shot DiskOps sessions.
 pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\RepoSlim_DiskOps_";
+/// Strict Windows Named Event prefix for out-of-band cooperative cancellation.
+pub const CANCEL_EVENT_NAME_PREFIX: &str = r"Local\RepoSlim_DiskOps_Cancel_";
+/// Standard structured error code emitted when an operation halts at a safe cooperative checkpoint.
+pub const ERR_USER_CANCELLED: &str = "USER_CANCELLED";
 
 pub const FRAME_KIND_HANDSHAKE_INIT: u16 = 1;
 pub const FRAME_KIND_PLAN_EXEC: u16 = 2;
@@ -57,6 +62,93 @@ pub fn is_valid_session_nonce(nonce: &str) -> bool {
     nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Validates a Windows out-of-band cancellation event name:
+/// `Local\RepoSlim_DiskOps_Cancel_<parent_pid>_<op_id_sanitized>_<nonce>`.
+pub fn is_valid_cancel_event_name(name: &str) -> bool {
+    if name.len() > 240 {
+        return false;
+    }
+    let Some(suffix) = name.strip_prefix(CANCEL_EVENT_NAME_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+type CancelPollerFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Lightweight, monotonic cross-platform cooperative cancellation token.
+///
+/// Once triggered (either explicitly via [`CancellationToken::trigger`] or when an attached
+/// out-of-band poller observes cancellation), the cancelled state latches permanently to `true`.
+#[derive(Clone)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    poller: Option<CancelPollerFn>,
+}
+
+impl fmt::Debug for CancellationToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancellationToken")
+            .field("cancelled", &self.cancelled.load(Ordering::Acquire))
+            .field("has_poller", &self.poller.is_some())
+            .finish()
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    /// Creates an inactive token with no external poller.
+    pub fn none() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            poller: None,
+        }
+    }
+
+    /// Creates a new manually triggerable cancellation token.
+    pub fn new() -> Self {
+        Self::none()
+    }
+
+    /// Creates a token backed by a non-blocking out-of-band poller callback.
+    pub fn with_poller<F>(poller: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            poller: Some(Arc::new(poller)),
+        }
+    }
+
+    /// Latches the token into the cancelled state monotonically.
+    pub fn trigger(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if cancellation was triggered or detected; once `true`, latches forever.
+    pub fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(poller) = &self.poller {
+            if poller() {
+                self.cancelled.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandshakeInit {
@@ -71,6 +163,8 @@ pub struct HandshakeInit {
 pub struct PlanExecMessage {
     pub session_nonce: String,
     pub plan: DiskOpPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_event_name: Option<String>,
 }
 
 /// Streaming progress & keepalive heartbeat emitted while the helper executes a plan.
@@ -491,17 +585,18 @@ impl ProgressReporter {
     }
 }
 
-/// Parent-side streaming IPC exchange:
+/// Parent-side streaming IPC exchange with optional out-of-band cancellation event name:
 /// 1. Receives & verifies `HandshakeInit` (`parent_pid` + `session_nonce`),
-/// 2. Verifies local `plan` integrity and sends `PlanExecMessage`,
+/// 2. Verifies local `plan` integrity and sends `PlanExecMessage` (carrying `cancel_event_name`),
 /// 3. Loops consuming zero or more `Progress` frames (calling `on_progress`, resetting the pipe's
 ///    read timeout on every valid frame),
 /// 4. Returns verified terminal `Receipt` (`session_nonce` + `plan_sha256`).
-pub fn run_client_streaming<S, F>(
+pub fn run_client_streaming_with_cancel<S, F>(
     stream: &mut S,
     expected_parent_pid: u32,
     expected_session_nonce: &str,
     plan: &DiskOpPlan,
+    cancel_event_name: Option<String>,
     mut on_progress: F,
 ) -> Result<DiskOpReceipt, IpcError>
 where
@@ -536,6 +631,7 @@ where
     let exec_msg = PlanExecMessage {
         session_nonce: expected_session_nonce.to_string(),
         plan: plan.clone(),
+        cancel_event_name,
     };
     let exec_bytes =
         serde_json::to_vec(&exec_msg).map_err(|e| IpcError::JsonError(e.to_string()))?;
@@ -567,6 +663,28 @@ where
     }
 }
 
+/// Parent-side streaming IPC exchange without an out-of-band cancellation event.
+pub fn run_client_streaming<S, F>(
+    stream: &mut S,
+    expected_parent_pid: u32,
+    expected_session_nonce: &str,
+    plan: &DiskOpPlan,
+    on_progress: F,
+) -> Result<DiskOpReceipt, IpcError>
+where
+    S: Read + Write,
+    F: FnMut(DiskOpProgress),
+{
+    run_client_streaming_with_cancel(
+        stream,
+        expected_parent_pid,
+        expected_session_nonce,
+        plan,
+        None,
+        on_progress,
+    )
+}
+
 /// Parent-side One-Shot IPC compatibility wrapper: transparently drains any `Progress`
 /// frames and returns only the verified terminal [`DiskOpReceipt`].
 pub fn run_client_oneshot<S: Read + Write>(
@@ -578,18 +696,8 @@ pub fn run_client_oneshot<S: Read + Write>(
     run_client_streaming(stream, expected_parent_pid, expected_session_nonce, plan, |_| {})
 }
 
-/// Helper-side streaming IPC exchange with configurable keepalive heartbeat interval.
-///
-/// Concurrency & shutdown invariant:
-/// - Handshake and `PlanExecMessage` read complete on the calling thread BEFORE spawning.
-/// - Inside `std::thread::scope`, a SINGLE dedicated writer thread exclusively owns `&mut S`
-///   (zero concurrent pipe writes, zero dangling `OVERLAPPED` pointers).
-/// - Every `heartbeat_interval` of worker silence emits a keepalive `Progress` frame with
-///   `is_heartbeat_only = true` and monotonically increasing `heartbeat_seq`.
-/// - The terminal `Receipt` is queued strictly AFTER `execute_once` returns, so FIFO channel
-///   ordering guarantees all queued `Progress` frames flush first, then the single `Receipt`
-///   is written, and the writer thread exits immediately (zero sleep on shutdown).
-pub fn run_helper_streaming_with_interval<S, F>(
+/// Helper-side streaming IPC exchange passing `PlanExecMessage.cancel_event_name` to `execute_once`.
+pub fn run_helper_streaming_with_cancel<S, F>(
     stream: &mut S,
     expected_parent_pid: u32,
     helper_pid: u32,
@@ -599,7 +707,7 @@ pub fn run_helper_streaming_with_interval<S, F>(
 ) -> Result<DiskOpReceipt, IpcError>
 where
     S: Read + Write + Send,
-    F: FnOnce(&DiskOpPlan, &ProgressReporter) -> DiskOpReceipt,
+    F: FnOnce(&DiskOpPlan, Option<&str>, &ProgressReporter) -> DiskOpReceipt,
 {
     if !is_valid_session_nonce(expected_session_nonce) {
         return Err(IpcError::NonceMismatch);
@@ -704,7 +812,11 @@ where
             op_id: exec_msg.plan.op_id.clone(),
             scope: None,
         };
-        let receipt = execute_once(&exec_msg.plan, &reporter);
+        let receipt = execute_once(
+            &exec_msg.plan,
+            exec_msg.cancel_event_name.as_deref(),
+            &reporter,
+        );
         // Drop reporter so no progress can ever be queued after Receipt.
         drop(reporter);
         let _ = tx.send(PipeWriterMsg::Receipt(Box::new(receipt.clone())));
@@ -717,6 +829,39 @@ where
     });
 
     writer_res.map(|()| receipt)
+}
+
+/// Helper-side streaming IPC exchange with configurable keepalive heartbeat interval.
+///
+/// Concurrency & shutdown invariant:
+/// - Handshake and `PlanExecMessage` read complete on the calling thread BEFORE spawning.
+/// - Inside `std::thread::scope`, a SINGLE dedicated writer thread exclusively owns `&mut S`
+///   (zero concurrent pipe writes, zero dangling `OVERLAPPED` pointers).
+/// - Every `heartbeat_interval` of worker silence emits a keepalive `Progress` frame with
+///   `is_heartbeat_only = true` and monotonically increasing `heartbeat_seq`.
+/// - The terminal `Receipt` is queued strictly AFTER `execute_once` returns, so FIFO channel
+///   ordering guarantees all queued `Progress` frames flush first, then the single `Receipt`
+///   is written, and the writer thread exits immediately (zero sleep on shutdown).
+pub fn run_helper_streaming_with_interval<S, F>(
+    stream: &mut S,
+    expected_parent_pid: u32,
+    helper_pid: u32,
+    expected_session_nonce: &str,
+    heartbeat_interval: Duration,
+    execute_once: F,
+) -> Result<DiskOpReceipt, IpcError>
+where
+    S: Read + Write + Send,
+    F: FnOnce(&DiskOpPlan, &ProgressReporter) -> DiskOpReceipt,
+{
+    run_helper_streaming_with_cancel(
+        stream,
+        expected_parent_pid,
+        helper_pid,
+        expected_session_nonce,
+        heartbeat_interval,
+        |plan, _cancel_event_name, reporter| execute_once(plan, reporter),
+    )
 }
 
 /// Helper-side streaming IPC exchange using the default 1,000 ms keepalive interval.

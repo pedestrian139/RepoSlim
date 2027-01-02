@@ -24,3 +24,12 @@ pub mod snapshot_ops;
 
 #[cfg(windows)]
 pub mod win_backend;
+
+/// Returns physical disk numbers sorted in strict ascending order with duplicates removed,
+/// enforcing a canonical lock-acquisition order to prevent AB-BA deadlocks in multi-disk ops.
+pub fn canonicalize_lock_disk_numbers(disks: &[u32]) -> Vec<u32> {
+    let mut sorted = disks.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}

@@ -10,11 +10,12 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_BROKEN_PIPE, ERROR_CANCELLED,
-    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
+    ERROR_CANCELLED, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -30,19 +31,19 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetExitCodeProcess, ResetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    INFINITE,
+    CreateEventW, GetExitCodeProcess, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use diskops_proto::{
-    run_client_streaming, DiskOpPlan, DiskOpProgress, DiskOpReceipt, IPC_HANDSHAKE_TIMEOUT_MS,
-    IPC_HEARTBEAT_TIMEOUT_MS, PIPE_NAME_PREFIX,
+    run_client_streaming_with_cancel, DiskOpPlan, DiskOpProgress, DiskOpReceipt,
+    CANCEL_EVENT_NAME_PREFIX, IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEARTBEAT_TIMEOUT_MS, PIPE_NAME_PREFIX,
 };
 
 use crate::disk_gate::DiskTaskGuard;
-use crate::disk_ops::ERR_IPC_DISCONNECTED_HELPER_RUNNING;
+use crate::disk_ops::{ActiveDiskOpCancelRegistry, ERR_IPC_DISCONNECTED_HELPER_RUNNING};
 use crate::migrator::elevated::USER_CANCELLED_UAC_CODE;
 use crate::rules::strip_verbatim_prefix;
 
@@ -176,6 +177,84 @@ fn create_manual_reset_event() -> Result<OwnedHandle, String> {
     let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     OwnedHandle::from_raw(raw)
         .ok_or_else(|| format!("创建异步管道事件失败：{}", io::Error::last_os_error()))
+}
+
+fn sanitize_op_id_for_event_name(op_id: &str) -> String {
+    let sanitized: String = op_id
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "op".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// RAII owner of a Windows manual-reset Named Event (`Local\RepoSlim_DiskOps_Cancel_<pid>_<op>_<nonce>`)
+/// protected by `DISKOPS_IPC_SDDL` for out-of-band cooperative cancellation without touching the
+/// half-duplex Named Pipe frame engine.
+pub(crate) struct CancelEventGuard {
+    handle: OwnedHandle,
+    event_name: String,
+}
+
+// SAFETY: Win32 Event handles support concurrent `SetEvent` calls safely; `CloseHandle` runs
+// exclusively once inside `OwnedHandle::drop` when the final reference drops.
+unsafe impl Sync for CancelEventGuard {}
+
+impl CancelEventGuard {
+    pub(crate) fn create(op_id: &str) -> Result<Self, String> {
+        let parent_pid = std::process::id();
+        let nonce = generate_random_hex_128()?;
+        let op_sanitized = sanitize_op_id_for_event_name(op_id);
+        let event_name = format!("{CANCEL_EVENT_NAME_PREFIX}{parent_pid}_{op_sanitized}_{nonce}");
+        let sd = build_restricted_sd()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let wide_name = to_wide_null(&event_name);
+        // SAFETY: wide_name is NUL-terminated; sa/sd outlive CreateEventW.
+        // bManualReset = 1 (manual-reset), bInitialState = 0 (initially non-signaled).
+        let raw = unsafe { CreateEventW(&sa, 1, 0, wide_name.as_ptr()) };
+        let Some(handle) = OwnedHandle::from_raw(raw) else {
+            return Err(format!(
+                "创建带外取消命名事件失败：{}",
+                io::Error::last_os_error()
+            ));
+        };
+        // SAFETY: immediate check after CreateEventW to reject event-name squatting.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err(format!(
+                "带外取消命名事件已意外存在，拒绝复用：{event_name}"
+            ));
+        }
+        Ok(Self { handle, event_name })
+    }
+
+    pub(crate) fn event_name(&self) -> &str {
+        &self.event_name
+    }
+
+    pub(crate) fn signal(&self) -> Result<(), String> {
+        // SAFETY: handle is a valid manual-reset Event exclusively owned by this guard.
+        if unsafe { SetEvent(self.handle.raw()) } == 0 {
+            return Err(format!(
+                "触发带外取消事件 SetEvent 失败：{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn wait_overlapped_pipe(
@@ -465,12 +544,20 @@ pub(super) fn run_oneshot_elevated_helper_streaming<F>(
     helper_path: &Path,
     plan: &DiskOpPlan,
     lease: DiskTaskGuard,
+    cancel_registry: Option<&ActiveDiskOpCancelRegistry>,
     on_progress: F,
 ) -> Result<DiskOpReceipt, String>
 where
     F: FnMut(DiskOpProgress),
 {
     plan.verify_integrity().map_err(|e| e.to_string())?;
+
+    let cancel_guard = Arc::new(CancelEventGuard::create(&plan.op_id)?);
+    let cancel_guard_cb = Arc::clone(&cancel_guard);
+    let _cancel_registration = cancel_registry.map(|registry| {
+        registry.register(plan.op_id.clone(), move || cancel_guard_cb.signal())
+    });
+    let cancel_event_name = Some(cancel_guard.event_name().to_string());
 
     let parent_pid = std::process::id();
     let pipe_rand = generate_random_hex_128()?;
@@ -505,8 +592,14 @@ where
         timeout_ms: IPC_HEARTBEAT_TIMEOUT_MS,
     };
 
-    let receipt =
-        match run_client_streaming(&mut stream, parent_pid, &session_nonce, plan, on_progress) {
+    let receipt = match run_client_streaming_with_cancel(
+        &mut stream,
+        parent_pid,
+        &session_nonce,
+        plan,
+        cancel_event_name,
+        on_progress,
+    ) {
             Ok(r) => r,
             Err(e) => {
                 // Tear down pipe/event handles cleanly while retaining `child_proc` (NEVER TerminateProcess).
@@ -583,5 +676,56 @@ pub(super) fn run_oneshot_elevated_helper(
     plan: &DiskOpPlan,
     lease: DiskTaskGuard,
 ) -> Result<DiskOpReceipt, String> {
-    run_oneshot_elevated_helper_streaming(helper_path, plan, lease, |_| {})
+    run_oneshot_elevated_helper_streaming(helper_path, plan, lease, None, |_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::OpenEventW;
+
+    #[test]
+    fn c0_cancel_event_guard_named_event_open_signal_and_registry_raii() {
+        let registry = ActiveDiskOpCancelRegistry::new();
+        let guard = Arc::new(
+            CancelEventGuard::create("op/c0:win_event").expect("create named cancel event"),
+        );
+        let name = guard.event_name().to_string();
+        assert!(
+            diskops_proto::is_valid_cancel_event_name(&name),
+            "generated event name must satisfy protocol validator: {name}"
+        );
+        assert!(name.contains(&format!("_{}_", std::process::id())));
+        assert!(name.contains("op_c0_win_event"));
+
+        let wide = to_wide_null(&name);
+        // SAFETY: wide is NUL-terminated; opens the live named event created above with SYNCHRONIZE.
+        let opened_raw = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        let opened = OwnedHandle::from_raw(opened_raw)
+            .expect("OpenEventW(SYNCHRONIZE) must succeed in same process");
+
+        // Initially non-signaled.
+        // SAFETY: opened is a valid owned Event handle; timeout 0 is non-blocking.
+        assert_eq!(unsafe { WaitForSingleObject(opened.raw(), 0) }, WAIT_TIMEOUT);
+
+        let guard_for_cb = Arc::clone(&guard);
+        let reg = registry.register("op-c0-live", move || guard_for_cb.signal());
+        assert_eq!(registry.active_count(), 1);
+
+        // Triggering through registry must invoke SetEvent and flip wait state to WAIT_OBJECT_0.
+        assert_eq!(registry.cancel("op-c0-live"), Ok(true));
+        // SAFETY: opened is a valid owned Event handle; manual-reset event remains signaled.
+        assert_eq!(unsafe { WaitForSingleObject(opened.raw(), 0) }, WAIT_OBJECT_0);
+        // Manual-reset event stays signaled on repeated polls.
+        assert_eq!(unsafe { WaitForSingleObject(opened.raw(), 0) }, WAIT_OBJECT_0);
+
+        // Dropping RAII registration removes op_id cleanly.
+        drop(reg);
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.cancel("op-c0-live"), Ok(false));
+
+        drop(opened);
+        drop(guard);
+    }
 }

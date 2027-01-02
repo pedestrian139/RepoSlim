@@ -238,6 +238,7 @@ fn main_crate_is_physically_isolated_from_diskops_helper_and_write_primitives() 
     for cmd in [
         "disk_ops::commands::diskops_preflight_plan",
         "disk_ops::commands::diskops_execute_plan_streaming",
+        "disk_ops::commands::diskops_cancel_active_plan",
         "disk_ops::commands::diskops_scan_recovery_artifacts",
         "disk_ops::commands::diskops_resume_shift_journal",
         "disk_ops::commands::diskops_restore_disk_snapshot",
@@ -268,6 +269,27 @@ fn main_crate_is_physically_isolated_from_diskops_helper_and_write_primitives() 
             assert!(
                 !code.contains(forbidden),
                 "forbidden CRUD/format token `{forbidden}` found in main crate file {}",
+                file.display()
+            );
+        }
+    }
+
+    // 13. Batch C0 pre-hardening: clone / offline-hive / VSS / BCD / WIM / extended-DASD tokens
+    //     are permanently forbidden in the main crate (allowed exclusively in `diskops-helper`).
+    for file in &main_src_files {
+        let code = strip_line_comments(&fs::read_to_string(file).expect("read src file"))
+            .to_ascii_lowercase();
+        for forbidden in [
+            "regloadkeyw",
+            "regunloadkeyw",
+            "win32_shadowcopy",
+            "bcdboot",
+            "wimgapi",
+            "fsctl_allow_extended_dasd_io",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "forbidden clone/helper-only token `{forbidden}` found in main crate file {}",
                 file.display()
             );
         }

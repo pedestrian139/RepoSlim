@@ -1737,3 +1737,17 @@ fn clean_empty_gpt_and_mbr_disks_allow_not_encrypted_when_wmi_unavailable_while_
         Some("BITLOCKER_UNKNOWN_FAIL_CLOSED")
     );
 }
+
+#[test]
+fn c0_canonicalize_lock_disk_numbers_sorts_and_deduplicates() {
+    use diskops_helper::canonicalize_lock_disk_numbers;
+
+    assert_eq!(canonicalize_lock_disk_numbers(&[]), Vec::<u32>::new());
+    assert_eq!(canonicalize_lock_disk_numbers(&[7]), vec![7]);
+    assert_eq!(canonicalize_lock_disk_numbers(&[99, 98, 99]), vec![98, 99]);
+    assert_eq!(
+        canonicalize_lock_disk_numbers(&[5, 1, 3, 1, 5, 2, 0]),
+        vec![0, 1, 2, 3, 5]
+    );
+    assert_eq!(canonicalize_lock_disk_numbers(&[2, 2, 2]), vec![2]);
+}

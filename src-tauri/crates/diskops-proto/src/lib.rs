@@ -22,14 +22,17 @@ pub use crud::{
 };
 
 pub use ipc::{
-    is_valid_diskops_pipe_name, is_valid_session_nonce, read_helper_pipe_message, read_ipc_frame,
-    read_ipc_frame_any, run_client_oneshot, run_client_streaming, run_helper_oneshot,
-    run_helper_streaming, run_helper_streaming_with_interval, write_helper_pipe_message,
-    write_ipc_frame, DiskOpProgress, HandshakeInit, HelperPipeMessage, IpcError, PlanExecMessage,
-    ProgressMessage, ProgressReporter, ReceiptMessage, DISKOPS_IPC_MAGIC, DISKOPS_IPC_VERSION,
-    FRAME_KIND_HANDSHAKE_INIT, FRAME_KIND_PLAN_EXEC, FRAME_KIND_PROGRESS, FRAME_KIND_RECEIPT,
-    IPC_EXECUTION_TIMEOUT_MS, IPC_HANDSHAKE_TIMEOUT_MS, IPC_HEARTBEAT_INTERVAL_MS,
-    IPC_HEARTBEAT_TIMEOUT_MS, MAX_DISKOPS_FRAME_BYTES, PIPE_NAME_PREFIX,
+    is_valid_cancel_event_name, is_valid_diskops_pipe_name, is_valid_session_nonce,
+    read_helper_pipe_message, read_ipc_frame, read_ipc_frame_any, run_client_oneshot,
+    run_client_streaming, run_client_streaming_with_cancel, run_helper_oneshot,
+    run_helper_streaming, run_helper_streaming_with_cancel, run_helper_streaming_with_interval,
+    write_helper_pipe_message, write_ipc_frame, CancellationToken, DiskOpProgress, HandshakeInit,
+    HelperPipeMessage, IpcError, PlanExecMessage, ProgressMessage, ProgressReporter,
+    ReceiptMessage, CANCEL_EVENT_NAME_PREFIX, DISKOPS_IPC_MAGIC, DISKOPS_IPC_VERSION,
+    ERR_USER_CANCELLED, FRAME_KIND_HANDSHAKE_INIT, FRAME_KIND_PLAN_EXEC, FRAME_KIND_PROGRESS,
+    FRAME_KIND_RECEIPT, IPC_EXECUTION_TIMEOUT_MS, IPC_HANDSHAKE_TIMEOUT_MS,
+    IPC_HEARTBEAT_INTERVAL_MS, IPC_HEARTBEAT_TIMEOUT_MS, MAX_DISKOPS_FRAME_BYTES,
+    PIPE_NAME_PREFIX,
 };
 pub use journal::{
     compute_shift_chunk_size, decode_and_verify_shift_journal, encode_shift_journal,
