@@ -1683,6 +1683,7 @@ where
             convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
         },
         Err(err_receipt) => *err_receipt,
     }
@@ -1970,6 +1971,7 @@ where
                 convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
             }
         }
         Err(err_receipt) => *err_receipt,
@@ -3046,6 +3048,7 @@ where
         convert_result: None,
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
     }
 }
 

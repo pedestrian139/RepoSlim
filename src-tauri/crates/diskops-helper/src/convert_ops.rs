@@ -603,6 +603,7 @@ where
         }),
         crud_result: None,
         rebuild_result: None,
+        clone_result: None,
     }
 }
 

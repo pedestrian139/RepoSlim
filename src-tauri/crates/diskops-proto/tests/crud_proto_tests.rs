@@ -539,6 +539,7 @@ fn batch2_ops_predicates_rollback_scopes_and_crud_receipt_serde() {
             compensation_detail: Some("rebound E:".to_string()),
         }),
         rebuild_result: None,
+        clone_result: None,
     };
     let json = serde_json::to_string(&receipt).unwrap();
     let decoded: DiskOpReceipt = serde_json::from_str(&json).unwrap();

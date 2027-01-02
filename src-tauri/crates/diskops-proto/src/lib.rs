@@ -4,6 +4,7 @@
 //! Compile-time isolation invariant:
 //! This crate contains ZERO Win32 FFI, ZERO physical disk handles, and ZERO write-to-disk IOCTLs.
 
+pub mod clone;
 pub mod crud;
 pub mod ipc;
 pub mod journal;
@@ -12,6 +13,11 @@ pub mod rollback;
 pub mod snapshot;
 
 use sha2::{Digest, Sha256};
+
+pub use clone::{
+    CloneDiskSpec, CloneMode, CloneOpResult, ClonePartitionPlan, ClonePartitionStrategy,
+    VssCleanupJournalRecord, VSS_CLEANUP_JOURNAL_VERSION,
+};
 
 pub use crud::{
     canonicalize_drive_letter, validate_assignable_drive_letter, validate_new_partition_geometry,
